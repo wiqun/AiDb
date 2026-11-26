@@ -1,0 +1,558 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="claude">
+<head>
+<meta charset="utf-8">
+<meta name="generator" content="docascode-board">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DocAsCode 工程看板</title>
+<style>
+  :root, [data-theme="claude"] {
+    --bg: #FAF9F5;
+    --surface: #FFFFFF;
+    --subtle: #F3F1EA;
+    --hud-bg: rgba(250, 249, 245, 0.86);
+    --border: #E8E6DC;
+    --text: #141413;
+    --muted: #5E5D59;
+    --faint: #8C8A84;
+    --accent: #D97757;
+    --accent-soft: #FDF2EE;
+    --accent-border: #F5C9BA;
+    --ok: #2E7D5B;
+    --ok-soft: #EDF7F2;
+    --ok-border: #B7E0CC;
+    --warn: #B45309;
+    --warn-soft: #FEF6E7;
+    --warn-border: #F5D49B;
+    --err: #B91C1C;
+    --err-soft: #FEF2F2;
+    --err-border: #FECACA;
+    --code-bg: #262523;
+    --code-fg: #F7F5EE;
+    --shadow: 0 2px 10px rgba(20, 20, 19, 0.04), 0 1px 2px rgba(20, 20, 19, 0.03);
+  }
+  [data-theme="apple"] {
+    --bg: #F5F5F7;
+    --surface: #FFFFFF;
+    --subtle: #EEEEF0;
+    --hud-bg: rgba(255, 255, 255, 0.82);
+    --border: #E5E5EA;
+    --text: #1D1D1F;
+    --muted: #6E6E73;
+    --faint: #86868B;
+    --accent: #0071E3;
+    --accent-soft: #EBF5FF;
+    --accent-border: #B8DBFF;
+    --ok: #248A3D;
+    --ok-soft: #EAF7ED;
+    --ok-border: #B4E2BE;
+    --warn: #C93400;
+    --warn-soft: #FFF3ED;
+    --warn-border: #F8C9B4;
+    --err: #D70015;
+    --err-soft: #FFEBEF;
+    --err-border: #FFBDC6;
+    --code-bg: #1D1D1F;
+    --code-fg: #F5F5F7;
+    --shadow: 0 2px 12px rgba(0, 0, 0, 0.05), 0 1px 2px rgba(0, 0, 0, 0.04);
+  }
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+    --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", monospace;
+    --r-sm: 8px;
+    --r-md: 12px;
+    --r-lg: 16px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 15px/1.75 var(--font-sans); min-height: 100vh;
+    transition: background-color .2s ease, color .2s ease;
+    -webkit-font-smoothing: antialiased;
+  }
+  header.hud {
+    position: sticky; top: 0; z-index: 50; height: 64px;
+    background: var(--hud-bg); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+    border-bottom: 1px solid var(--border); padding: 0 28px;
+    display: flex; align-items: center; gap: 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: -0.2px; }
+  .brand-mark { width: 26px; height: 26px; border-radius: 8px; background: var(--accent); display: grid; place-items: center; color: #FFFFFF; font: 700 13px var(--font-mono); }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px; font: 600 11.5px/1.2 var(--font-mono);
+    padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border);
+    background: var(--subtle); color: var(--muted); white-space: nowrap;
+  }
+  .badge.ok { background: var(--ok-soft); color: var(--ok); border-color: var(--ok-border); }
+  .badge.err { background: var(--err-soft); color: var(--err); border-color: var(--err-border); }
+  .badge.warn { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-border); }
+  .badge.accent { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+  .seg {
+    display: inline-flex; gap: 2px; background: var(--subtle); padding: 3px;
+    border-radius: 999px; border: 1px solid var(--border);
+  }
+  .seg-btn {
+    border: 0; background: transparent; color: var(--muted); font: 600 13px/1.3 var(--font-sans);
+    padding: 6px 14px; border-radius: 999px; cursor: pointer; transition: all .16s ease;
+  }
+  .seg-btn:hover { color: var(--text); }
+  .seg-btn.active { background: var(--surface); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+  .grow { flex: 1; }
+  .search-box { position: relative; width: 230px; }
+  .search-box input {
+    width: 100%; height: 36px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 999px; padding: 0 32px 0 14px; font: 13px var(--font-sans); color: var(--text); outline: none; transition: all .2s;
+  }
+  .search-box input:focus { width: 290px; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .search-key {
+    position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+    font: 11px var(--font-mono); color: var(--faint); pointer-events: none;
+  }
+  .search-pop {
+    position: absolute; top: calc(100% + 8px); right: 0; width: 400px; max-height: 380px;
+    overflow-y: auto; background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--r-md); box-shadow: 0 16px 36px rgba(0,0,0,0.12); display: none; z-index: 90;
+  }
+  .search-pop.open { display: block; }
+  .pop-item { padding: 10px 14px; border-bottom: 1px solid var(--subtle); cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .pop-item:hover { background: var(--accent-soft); }
+  .pop-title { font-weight: 600; font-size: 13.5px; }
+  .pop-sub { font-size: 12px; color: var(--muted); }
+  main { max-width: 1360px; margin: 0 auto; padding: 24px 28px 64px; }
+  .view { display: none; }
+  .view.active { display: block; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 20px; }
+  .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md); padding: 16px 20px; box-shadow: var(--shadow); }
+  .kpi-label { font-size: 12.5px; color: var(--muted); margin-bottom: 4px; }
+  .kpi-val { font: 700 24px/1.2 var(--font-mono); }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-bottom: 18px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md); padding: 20px 24px; margin-bottom: 18px; box-shadow: var(--shadow); }
+  .card-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
+  .card-title { font-size: 16px; font-weight: 700; }
+  .budget-row { display: grid; grid-template-columns: 190px 1fr 78px; align-items: center; gap: 12px; padding: 6px 0; font-size: 13px; }
+  .bar-track { height: 7px; background: var(--subtle); border-radius: 99px; overflow: hidden; }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 99px; }
+  .bar-fill.over { background: var(--err); }
+  .split { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 20px; align-items: start; }
+  .sidebar { position: sticky; top: 84px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md); padding: 14px; box-shadow: var(--shadow); }
+  .nav-item {
+    width: 100%; text-align: left; border: 0; background: transparent; color: var(--text);
+    padding: 10px 12px; border-radius: var(--r-sm); cursor: pointer; display: block; margin-bottom: 4px; transition: background .15s;
+  }
+  .nav-item:hover { background: var(--subtle); }
+  .nav-item.active { background: var(--accent-soft); color: var(--accent); }
+  .nav-item-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-weight: 600; font-size: 13.5px; }
+  .nav-item-sub { font-size: 12px; color: var(--muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .reader { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); padding: 28px 34px; box-shadow: var(--shadow); min-height: 520px; }
+  .reader-hd { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; padding-bottom: 16px; margin-bottom: 20px; border-bottom: 1px solid var(--border); }
+  .filter-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; align-items: center; }
+  .pill {
+    border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+    padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .pill.active { background: var(--accent); color: #FFFFFF; border-color: var(--accent); }
+  .ladder { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 18px; }
+  .ladder-step { background: var(--surface); border: 1px solid var(--border); padding: 7px 14px; border-radius: 999px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+  .ladder-step.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+  .ladder-arrow { color: var(--faint); font-family: var(--font-mono); }
+  .cmd-box {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--code-bg); color: var(--code-fg); padding: 10px 14px; border-radius: var(--r-sm);
+    font: 12.5px var(--font-mono); margin: 8px 0 14px;
+  }
+  .settings-wrap { position: relative; }
+  .icon-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 32px; height: 32px; padding: 0; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
+    cursor: pointer; transition: color .15s, border-color .15s, background .15s;
+  }
+  .icon-btn:hover, .icon-btn[aria-expanded="true"] { color: var(--text); border-color: var(--border-strong); background: var(--surface); }
+  .settings-pop {
+    display: none; position: absolute; right: 0; top: calc(100% + 8px); width: 220px; z-index: 60;
+    background: var(--surface); border: 1px solid var(--border-strong); border-radius: 12px;
+    box-shadow: var(--shadow); padding: 12px;
+  }
+  .settings-pop.open { display: block; }
+  .settings-label { font-size: 11px; color: var(--muted); margin-bottom: 8px; font-weight: 500; }
+  .copy-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 28px; height: 28px; padding: 0; border-radius: 6px;
+    border: 1px solid rgba(255,255,255,0.16); background: rgba(255,255,255,0.08); color: #FFFFFF;
+    cursor: pointer; flex-shrink: 0; transition: background .15s, border-color .15s;
+  }
+  .copy-btn:hover { background: var(--accent); border-color: var(--accent); }
+  .pitfall-card { border-left: 3px solid var(--warn); cursor: pointer; }
+  .md h1, .md h2, .md h3 { margin: 18px 0 10px; line-height: 1.35; letter-spacing: -0.2px; }
+  .md h1 { font-size: 20px; } .md h2 { font-size: 16px; border-bottom: 1px solid var(--subtle); padding-bottom: 6px; } .md h3 { font-size: 14.5px; }
+  .md p { margin: 8px 0; color: var(--text); }
+  .md ul, .md ol { margin: 8px 0 10px 22px; }
+  .md li { margin: 4px 0; }
+  .md code { font-family: var(--font-mono); font-size: 13px; background: var(--subtle); padding: 2px 6px; border-radius: 5px; color: var(--accent); }
+  .md pre { background: var(--code-bg); color: var(--code-fg); padding: 14px 16px; border-radius: var(--r-sm); overflow-x: auto; margin: 12px 0; }
+  .md pre code { background: transparent; color: inherit; padding: 0; }
+  .md table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 13.5px; }
+  .md th, .md td { border: 1px solid var(--border); padding: 8px 12px; text-align: left; }
+  .md th { background: var(--subtle); font-weight: 600; }
+  .mermaid-wrap { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 14px; margin: 12px 0; overflow-x: auto; }
+  @media (max-width: 960px) {
+    .kpi-grid, .grid-2, .split { grid-template-columns: 1fr; }
+    .sidebar { position: static; }
+    header.hud { flex-wrap: wrap; height: auto; padding: 12px 16px; }
+  }
+</style>
+</head>
+<body>
+<header class="hud">
+  <div class="brand">
+    <div class="brand-mark">D</div>
+    <span id="project-title">DocAsCode 工程看板</span>
+    <span class="badge" id="gate-pill">检测中</span>
+  </div>
+  <nav class="seg" id="main-tabs">
+    <button class="seg-btn active" data-tab="overview">架构总览</button>
+    <button class="seg-btn" data-tab="components">组件契约</button>
+    <button class="seg-btn" data-tab="adrs">决策与避坑</button>
+    <button class="seg-btn" data-tab="tests">分层测试</button>
+  </nav>
+  <div class="grow"></div>
+  <div class="search-box">
+    <input id="search-input" type="text" placeholder="搜索组件, ADR, 用例...">
+    <span class="search-key">/</span>
+    <div class="search-pop" id="search-pop"></div>
+  </div>
+  <div class="settings-wrap">
+    <button class="icon-btn" id="settings-btn" title="设置" aria-label="设置" aria-expanded="false">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="3"></circle>
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+      </svg>
+    </button>
+    <div class="settings-pop" id="settings-pop" role="dialog" aria-label="设置">
+      <div class="settings-label">界面风格</div>
+      <div class="seg" id="theme-switch" style="width:100%">
+        <button class="seg-btn" data-th="claude" style="flex:1">Claude</button>
+        <button class="seg-btn" data-th="apple" style="flex:1">Apple</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main>
+  <section class="view active" id="view-overview"></section>
+  <section class="view" id="view-components"></section>
+  <section class="view" id="view-adrs"></section>
+  <section class="view" id="view-tests"></section>
+</main>
+
+<script>
+window.__DOCASCODE_DATA__ = null;
+
+(function () {
+  const DATA = window.__DOCASCODE_DATA__ || { project: "DocAsCode", defaultTheme: "claude", gate: { passed: true, errors: [], budgets: [] }, overview: {}, components: [], adrs: [], tests: [] };
+  const esc = (s) => String(s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" }[c]));
+
+  function applyTheme(th) {
+    const valid = th === "apple" ? "apple" : "claude";
+    document.documentElement.setAttribute("data-theme", valid);
+    try { localStorage.setItem("docascode_theme", valid); } catch (_) {}
+    document.querySelectorAll("[data-th]").forEach((b) => b.classList.toggle("active", b.dataset.th === valid));
+  }
+  const savedTheme = (() => { try { return localStorage.getItem("docascode_theme"); } catch (_) { return null; } })();
+  applyTheme(savedTheme || DATA.defaultTheme || "claude");
+  document.querySelectorAll("[data-th]").forEach((b) => { b.onclick = () => applyTheme(b.dataset.th); });
+
+  const COPY_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>`;
+  const CHECK_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
+
+  function copyText(text, btn) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => {
+        btn.innerHTML = CHECK_ICON;
+        btn.title = "已复制";
+        setTimeout(() => { btn.innerHTML = COPY_ICON; btn.title = "复制命令"; }, 1200);
+      }).catch(() => {});
+    }
+  }
+
+  function inlineMd(s) {
+    return esc(s)
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "<span class=\"badge accent\">$1</span>");
+  }
+
+  function renderMd(md) {
+    if (!md) return "<p style=\"color:var(--faint)\">暂无内容</p>";
+    const lines = String(md).replace(/\r\n?/g, "\n").split("\n");
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (line.trim().startsWith("```")) {
+        const lang = line.trim().slice(3).trim();
+        const block = []; i++;
+        while (i < lines.length && !lines[i].trim().startsWith("```")) { block.push(lines[i]); i++; }
+        i++;
+        const code = block.join("\n");
+        out.push(lang === "mermaid"
+          ? `<div class="mermaid-wrap"><div class="mermaid">${esc(code)}</div></div>`
+          : `<pre><code>${esc(code)}</code></pre>`);
+        continue;
+      }
+      if (/^#{1,4}\s+/.test(line)) {
+        const lvl = line.match(/^(#+)/)[1].length;
+        out.push(`<h${lvl}>${inlineMd(line.replace(/^#+\s+/, ""))}</h${lvl}>`);
+        i++; continue;
+      }
+      if (line.trim().startsWith("|") && i + 1 < lines.length && /^\s*\|[:\s-|]+\|\s*$/.test(lines[i + 1])) {
+        const parseRow = (r) => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+        const headers = parseRow(line); i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim().startsWith("|")) { rows.push(parseRow(lines[i])); i++; }
+        out.push(`<table><thead><tr>${headers.map((h) => `<th>${inlineMd(h)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${inlineMd(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
+        continue;
+      }
+      if (/^\s*[-*]\s+/.test(line) || /^\s*\d+\.\s+/.test(line)) {
+        const tag = /^\s*\d+\.\s+/.test(line) ? "ol" : "ul";
+        const items = [];
+        while (i < lines.length && (/^\s*[-*]\s+/.test(lines[i]) || /^\s*\d+\.\s+/.test(lines[i]))) {
+          items.push(`<li>${inlineMd(lines[i].replace(/^\s*(?:[-*]|\d+\.)\s+/, ""))}</li>`);
+          i++;
+        }
+        out.push(`<${tag}>${items.join("")}</${tag}>`);
+        continue;
+      }
+      if (line.trim()) out.push(`<p>${inlineMd(line)}</p>`);
+      i++;
+    }
+    return `<div class="md">${out.join("")}</div>`;
+  }
+
+  let mermaidReady = false;
+  function renderMermaid(scope) {
+    if (!mermaidReady || !window.mermaid) return;
+    (scope || document).querySelectorAll(".mermaid").forEach((el) => {
+      if (el.dataset.rendered) return;
+      el.dataset.rendered = "1";
+      try { window.mermaid.run({ nodes: [el] }); } catch (_) {}
+    });
+  }
+  function loadMermaid() {
+    const s = document.createElement("script");
+    s.src = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js";
+    s.async = true;
+    s.onload = () => {
+      if (window.mermaid) {
+        window.mermaid.initialize({ startOnLoad: false, theme: "neutral", securityLevel: "loose" });
+        mermaidReady = true;
+        renderMermaid(document);
+      }
+    };
+    document.head.appendChild(s);
+  }
+
+  function renderOverview() {
+    const g = DATA.gate || { passed: true, errors: [], budgets: [] };
+    const ov = DATA.overview || {};
+    const el = document.getElementById("view-overview");
+    const budgetHtml = (g.budgets || []).map((b) => {
+      const pct = Math.min(100, Math.round((b.lines / Math.max(1, b.ceiling)) * 100));
+      return `<div class="budget-row"><code>${esc(b.path)}</code><div class="bar-track"><div class="bar-fill ${b.over ? "over" : ""}" style="width:${pct}%"></div></div><span style="font-family:var(--font-mono);text-align:right">${b.lines}/${b.ceiling}</span></div>`;
+    }).join("");
+    const errHtml = (g.errors || []).length
+      ? `<div class="card" style="border-color:var(--err-border)"><div class="card-hd"><span class="card-title" style="color:var(--err)">门禁异常明细</span></div><ul>${g.errors.map((e) => `<li>${esc(e)}</li>`).join("")}</ul></div>`
+      : "";
+    el.innerHTML = `
+      <div class="kpi-grid">
+        <div class="kpi"><div class="kpi-label">文档门禁状态</div><div class="kpi-val" style="color:${g.passed ? "var(--ok)" : "var(--err)"}">${g.passed ? "通过" : "未通过"}</div></div>
+        <div class="kpi"><div class="kpi-label">组件数量</div><div class="kpi-val">${(DATA.components || []).length}</div></div>
+        <div class="kpi"><div class="kpi-label">历史决策记录</div><div class="kpi-val">${(DATA.adrs || []).length}</div></div>
+        <div class="kpi"><div class="kpi-label">测试套件</div><div class="kpi-val">${(DATA.tests || []).length}</div></div>
+      </div>
+      ${errHtml}
+      <div class="card" style="margin-bottom:18px"><div class="card-hd"><span class="card-title">系统架构图与组件目录</span></div>${renderMd(ov.architecture || "")}</div>
+      <div class="card" style="margin-bottom:18px"><div class="card-hd"><span class="card-title">重构装配顺序与更优判定</span></div>${renderMd(ov.roadmap || "")}</div>
+      <div class="card" style="margin-bottom:18px"><div class="card-hd"><span class="card-title">专业术语词典</span></div>${renderMd(ov.context || "")}</div>
+      <div class="card"><div class="card-hd"><span class="card-title">文档行数预算</span><span class="badge ${g.passed ? "ok" : "err"}">${(g.budgets || []).length} 个受控文件</span></div>${budgetHtml || "<p>暂无预算配置</p>"}</div>`;
+  }
+
+  let compFilter = "全部";
+  let selectedComp = (DATA.components && DATA.components[0]) ? DATA.components[0].name : "";
+  let compSubTab = "readme";
+
+  function renderComponents() {
+    const el = document.getElementById("view-components");
+    const types = ["全部", "基础组件", "原子组件", "编排组件"];
+    const list = (DATA.components || []).filter((c) => compFilter === "全部" || c.type === compFilter);
+    if (!list.some((c) => c.name === selectedComp) && list.length) selectedComp = list[0].name;
+    const cur = list.find((c) => c.name === selectedComp);
+    const subTabs = cur ? [{ key: "readme", label: "组件概览", body: cur.readme }] : [];
+    if (cur) cur.specs.forEach((s) => {
+      subTabs.push({ key: `spec-${s.name}`, label: `契约: ${s.name}`, body: s.contract });
+      if (s.test) subTabs.push({ key: `test-${s.name}`, label: `测试: ${s.name}`, body: s.test });
+    });
+    const activeSub = subTabs.find((t) => t.key === compSubTab) || subTabs[0];
+
+    el.innerHTML = `<div class="split">
+      <aside class="sidebar">
+        <div class="filter-bar">${types.map((t) => `<button class="pill ${t === compFilter ? "active" : ""}" data-cf="${t}">${t}</button>`).join("")}</div>
+        ${list.map((c) => `
+          <button class="nav-item ${c.name === selectedComp ? "active" : ""}" data-comp="${esc(c.name)}">
+            <div class="nav-item-top"><span>${esc(c.name)}</span><span class="badge ${c.pair_ok ? "ok" : "warn"}">${c.type || "组件"}</span></div>
+            <div class="nav-item-sub">${esc(c.summary || c.path)}</div>
+          </button>`).join("") || "<p style=\"color:var(--muted);font-size:13px\">暂无组件</p>"}
+      </aside>
+      <section class="reader">
+        ${cur ? `
+          <div class="reader-hd">
+            <div><strong style="font-size:18px">${esc(cur.name)}</strong> <code style="margin-left:8px">${esc(cur.path)}</code></div>
+            <div class="seg">${subTabs.map((t) => `<button class="seg-btn ${t.key === activeSub.key ? "active" : ""}" data-cs="${esc(t.key)}">${esc(t.label)}</button>`).join("")}</div>
+          </div>
+          ${renderMd(activeSub.body)}` : "<p style=\"color:var(--muted)\">请选择左侧组件查看契约</p>"}
+      </section>
+    </div>`;
+    el.querySelectorAll("[data-cf]").forEach((b) => { b.onclick = () => { compFilter = b.dataset.cf; compSubTab = "readme"; renderComponents(); }; });
+    el.querySelectorAll("[data-comp]").forEach((b) => { b.onclick = () => { selectedComp = b.dataset.comp; compSubTab = "readme"; renderComponents(); }; });
+    el.querySelectorAll("[data-cs]").forEach((b) => { b.onclick = () => { compSubTab = b.dataset.cs; renderComponents(); }; });
+    renderMermaid(el);
+  }
+
+  let adrMode = "list";
+  let adrComp = "全部";
+  let selectedAdr = (DATA.adrs && DATA.adrs[0]) ? DATA.adrs[0].id : "";
+
+  function renderAdrs() {
+    const el = document.getElementById("view-adrs");
+    const comps = ["全部", ...new Set((DATA.adrs || []).flatMap((a) => a.components || []))];
+    const list = (DATA.adrs || []).filter((a) => adrComp === "全部" || (a.components || []).includes(adrComp));
+    if (!list.some((a) => a.id === selectedAdr) && list.length) selectedAdr = list[0].id;
+    const cur = list.find((a) => a.id === selectedAdr);
+
+    const topBar = `<div class="filter-bar">
+      <div class="seg"><button class="seg-btn ${adrMode === "list" ? "active" : ""}" data-am="list">决策清单</button><button class="seg-btn ${adrMode === "pitfalls" ? "active" : ""}" data-am="pitfalls">避坑红线墙</button></div>
+      <span style="width:10px"></span>
+      ${comps.map((c) => `<button class="pill ${c === adrComp ? "active" : ""}" data-ac="${esc(c)}">${esc(c)}</button>`).join("")}
+    </div>`;
+
+    if (adrMode === "pitfalls") {
+      el.innerHTML = `${topBar}${list.map((a) => `
+        <div class="card pitfall-card" data-adr-jump="${esc(a.id)}">
+          <div class="card-hd"><span class="card-title">${esc(a.id)} 否决方案: ${esc(a.title)}</span><span class="badge warn">点击查看完整决策</span></div>
+          ${renderMd(a.alternatives || "暂无记录")}
+        </div>`).join("") || "<div class=\"card\">暂无历史决策记录</div>"}`;
+      el.querySelectorAll("[data-adr-jump]").forEach((c) => { c.onclick = () => { adrMode = "list"; selectedAdr = c.dataset.adrJump; renderAdrs(); }; });
+    } else {
+      el.innerHTML = `${topBar}<div class="split">
+        <aside class="sidebar">
+          ${list.map((a) => `
+            <button class="nav-item ${a.id === selectedAdr ? "active" : ""}" data-adr="${esc(a.id)}">
+              <div class="nav-item-top"><span>${esc(a.id)}</span><span class="badge ok">${esc(a.status.split(" ")[0])}</span></div>
+              <div class="nav-item-sub">${esc(a.title)}</div>
+            </button>`).join("") || "<p style=\"color:var(--muted);font-size:13px\">暂无记录</p>"}
+        </aside>
+        <section class="reader">${cur ? renderMd(cur.raw) : "<p style=\"color:var(--muted)\">请选择左侧历史决策</p>"}</section>
+      </div>`;
+      el.querySelectorAll("[data-adr]").forEach((b) => { b.onclick = () => { selectedAdr = b.dataset.adr; renderAdrs(); }; });
+    }
+    el.querySelectorAll("[data-am]").forEach((b) => { b.onclick = () => { adrMode = b.dataset.am; renderAdrs(); }; });
+    el.querySelectorAll("[data-ac]").forEach((b) => { b.onclick = () => { adrComp = b.dataset.ac; renderAdrs(); }; });
+    renderMermaid(el);
+  }
+
+  let testTier = "全部";
+  let selectedTestPath = (DATA.tests && DATA.tests[0]) ? DATA.tests[0].path : "";
+
+  function renderTests() {
+    const el = document.getElementById("view-tests");
+    const tiers = ["全部", "组内白盒", "跨组件白盒", "常规功能黑盒", "破坏性黑盒", "性能基准"];
+    const list = (DATA.tests || []).filter((t) => testTier === "全部" || t.tier === testTier);
+    if (!list.some((t) => t.path === selectedTestPath) && list.length) selectedTestPath = list[0].path;
+    const cur = list.find((t) => t.path === selectedTestPath);
+
+    el.innerHTML = `
+      <div class="ladder">${tiers.map((t, idx) => `${idx > 1 ? "<span class=\"ladder-arrow\">-></span>" : ""}<button class="ladder-step ${t === testTier ? "active" : ""}" data-tt="${t}">${t}</button>`).join("")}</div>
+      <div class="split">
+        <aside class="sidebar">
+          ${list.map((t) => `
+            <button class="nav-item ${t.path === selectedTestPath ? "active" : ""}" data-tp="${esc(t.path)}">
+              <div class="nav-item-top"><span>${esc(t.title)}</span>${t.has_regression ? "<span class=\"badge warn\">回归</span>" : ""}</div>
+              <div class="nav-item-sub">${esc(t.tier)} · ${esc(t.path)}</div>
+            </button>`).join("") || "<p style=\"color:var(--muted);font-size:13px\">暂无测试套件</p>"}
+        </aside>
+        <section class="reader">
+          ${cur ? `
+            <div class="reader-hd">
+              <div><strong style="font-size:17px">${esc(cur.title)}</strong> <code style="margin-left:8px">${esc(cur.path)}</code></div>
+              <span class="badge accent">${esc(cur.tier)}</span>
+            </div>
+            ${cur.commands.map((cmd) => `<div class="cmd-box"><span>${esc(cmd)}</span><button class="copy-btn" data-copy="${esc(cmd)}" title="复制命令" aria-label="复制命令">${COPY_ICON}</button></div>`).join("")}
+            ${renderMd(cur.raw)}` : "<p style=\"color:var(--muted)\">请选择左侧测试套件</p>"}
+        </section>
+      </div>`;
+    el.querySelectorAll("[data-tt]").forEach((b) => { b.onclick = () => { testTier = b.dataset.tt; renderTests(); }; });
+    el.querySelectorAll("[data-tp]").forEach((b) => { b.onclick = () => { selectedTestPath = b.dataset.tp; renderTests(); }; });
+    el.querySelectorAll("[data-copy]").forEach((b) => { b.onclick = () => copyText(b.dataset.copy, b); });
+    renderMermaid(el);
+  }
+
+  function switchTab(tab) {
+    document.querySelectorAll("#main-tabs .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${tab}`));
+    renderMermaid(document.getElementById(`view-${tab}`));
+  }
+  document.querySelectorAll("#main-tabs .seg-btn").forEach((b) => { b.onclick = () => switchTab(b.dataset.tab); });
+
+  const searchInput = document.getElementById("search-input");
+  const searchPop = document.getElementById("search-pop");
+  const searchItems = [];
+  (DATA.components || []).forEach((c) => searchItems.push({ kind: "组件", title: c.name, sub: c.summary || c.path, text: `${c.name} ${c.summary} ${c.readme}`, act: () => { compFilter = "全部"; selectedComp = c.name; compSubTab = "readme"; renderComponents(); switchTab("components"); } }));
+  (DATA.adrs || []).forEach((a) => searchItems.push({ kind: "ADR", title: `${a.id}: ${a.title}`, sub: (a.components || []).join(", "), text: `${a.id} ${a.title} ${a.raw}`, act: () => { adrMode = "list"; adrComp = "全部"; selectedAdr = a.id; renderAdrs(); switchTab("adrs"); } }));
+  (DATA.tests || []).forEach((t) => searchItems.push({ kind: t.tier, title: t.title, sub: t.path, text: `${t.title} ${t.path} ${t.raw}`, act: () => { testTier = "全部"; selectedTestPath = t.path; renderTests(); switchTab("tests"); } }));
+
+  searchInput.addEventListener("input", () => {
+    const q = searchInput.value.trim().toLowerCase();
+    if (!q) { searchPop.classList.remove("open"); return; }
+    const hits = searchItems.filter((it) => it.text.toLowerCase().includes(q)).slice(0, 10);
+    searchPop.innerHTML = hits.length
+      ? hits.map((h, i) => `<div class="pop-item" data-hi="${i}"><div><div class="pop-title">${esc(h.title)}</div><div class="pop-sub">${esc(h.sub)}</div></div><span class="badge accent">${esc(h.kind)}</span></div>`).join("")
+      : "<div class=\"pop-item\"><span class=\"pop-sub\">未找到匹配条目</span></div>";
+    searchPop.classList.add("open");
+    searchPop.querySelectorAll("[data-hi]").forEach((row) => {
+      row.onclick = () => { hits[Number(row.dataset.hi)].act(); searchPop.classList.remove("open"); };
+    });
+  });
+  const settingsBtn = document.getElementById("settings-btn");
+  const settingsPop = document.getElementById("settings-pop");
+  function setSettingsOpen(open) {
+    settingsPop.classList.toggle("open", open);
+    settingsBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+  settingsBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setSettingsOpen(!settingsPop.classList.contains("open"));
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "/" && document.activeElement !== searchInput) { e.preventDefault(); searchInput.focus(); }
+    if (e.key === "Escape") { searchPop.classList.remove("open"); setSettingsOpen(false); }
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".search-box")) searchPop.classList.remove("open");
+    if (!e.target.closest(".settings-wrap")) setSettingsOpen(false);
+  });
+
+  document.getElementById("project-title").textContent = DATA.project || "DocAsCode 工程看板";
+  const pill = document.getElementById("gate-pill");
+  const ok = DATA.gate && DATA.gate.passed;
+  pill.textContent = ok ? "门禁通过" : `异常 ${(DATA.gate.errors || []).length}`;
+  pill.className = `badge ${ok ? "ok" : "err"}`;
+
+  renderOverview();
+  renderComponents();
+  renderAdrs();
+  renderTests();
+  loadMermaid();
+})();
+</script>
+</body>
+</html>

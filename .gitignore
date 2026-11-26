@@ -1,0 +1,6 @@
+/target/
+board.html
+.DS_Store
+__pycache__/
+.agents/tests/.venv/
+.agents/tests/.pytest_cache/

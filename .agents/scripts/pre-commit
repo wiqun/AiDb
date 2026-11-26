@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Git pre-commit Hook: 提交前自动执行 DocAsCode 文档门禁与代码静态检查
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+echo "=== pre-commit: DocAsCode checks ==="
+
+# 1. 运行文档自动化门禁 (预算, 相对死链, 契约/测试配对, ADR 格式, 图表与标题规范)
+if command -v uv >/dev/null 2>&1; then
+    uv run python .agents/scripts/check_docs.py
+else
+    python3 .agents/scripts/check_docs.py
+fi
+
+staged="$(git diff --cached --name-only --diff-filter=ACM)"
+
+# 2. 实践反哺温和提醒 (非阻塞): 当修改了 src/ 下源码但未包含任何 .md 契约变更时提示确认
+if echo "$staged" | grep -q '^src/' && ! echo "$staged" | grep -q '\.md$'; then
+    echo "Notice: 本次提交修改了 src/ 源码但未包含 .md 文档变更, 请确认是否需要同步更新组件 specs/ 契约或 CONTEXT.md."
+fi
+
+# 3. 按项目语言触发代码格式化与静态检查 (示例: Rust Cargo 项目自动检测)
+if [ -f "Cargo.toml" ] && echo "$staged" | grep -qE '(\.rs$|Cargo\.(toml|lock)$)'; then
+    cargo fmt --check
+    RUSTFLAGS='-D warnings' cargo clippy --all-targets --all-features
+fi
+
+echo "=== pre-commit: all checks passed ==="

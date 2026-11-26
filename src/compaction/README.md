@@ -1,0 +1,27 @@
+# compaction 组件
+
+协同压实组件, 负责 Leveled Compaction 多信号文件挑选, 多路归并执行, `MergeOperator` 折叠与 `CompactionFilter` 过滤.
+
+## 1. 职责边界
+
+- **做什么**:
+  - 实现 `CompactionPicker` 多信号评分: `L0` 文件数与总字节双信号, `L1+` `dynamic_level_bytes` 层目标, 以及基于 `SstProperties` 的墓碑密度与周期压实补偿;
+  - 判定单文件无重叠且无需语义处理时的 `TrivialMove`, 以及大任务按 Key 边界并行切分的 `Subcompaction`;
+  - 执行 `CompactionJob` 多路归并, 严格按 `Snapshot` 序列边界分段调用 `MergeOperator` (`full_merge`/`partial_merge`), 先折叠再执行 `CompactionFilter::filter_with_reader`;
+  - 收集被过滤移除的最新 `Put` 键集合与 `VersionEdit` 变更清单返回编排层安装.
+- **不做什么**:
+  - 不管理后台线程池生命周期, 不直接写 `MANIFEST`, 不在归并热路径回调 `CompactionRemovalListener`.
+
+## 2. 依赖关系
+
+- **下游依赖**: [common](../common/README.md), [sstable](../sstable/README.md), [manifest](../manifest/README.md).
+
+## 3. 核心对外抽象
+
+- 挑选与执行: `CompactionPicker`, `CompactionTask`, `CompactionJob`, `CompactionOutput`
+- 子任务与过滤: `SubcompactionRange`, `CompactionExecutionContext`
+
+## 4. 关联决策与契约状态
+
+- 关联决策: [ADR-0007](../../.agents/adr/0007-compaction-merge-and-write-stall.md).
+- 组件契约状态: 契约文档 `src/compaction/specs/` 与白盒测试待组件契约阶段补齐.
