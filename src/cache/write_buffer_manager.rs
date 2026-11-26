@@ -84,14 +84,9 @@ fn saturating_sub(target: &AtomicUsize, bytes: usize) {
     if bytes == 0 {
         return;
     }
-    let mut cur = target.load(Ordering::Relaxed);
-    loop {
-        let next = cur.saturating_sub(bytes);
-        match target.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => break,
-            Err(actual) => cur = actual,
-        }
-    }
+    let _ = target.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_sub(bytes))
+    });
 }
 
 #[cfg(test)]
