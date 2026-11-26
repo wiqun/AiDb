@@ -7,7 +7,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 
 use crate::common::{ReadOptions, Result, SequenceNumber};
-use crate::db::db_impl::DbInner;
+use crate::db::inner::DbInner;
 use crate::db::iterator::DBIterator;
 use crate::db::options::{ColumnFamilyHandle, PinnableSlice};
 

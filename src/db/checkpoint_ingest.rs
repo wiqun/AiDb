@@ -10,7 +10,8 @@ use crate::common::{
     Error, FileSystem, ReadOptions, Result, SequenceNumber, ValueType, encode_internal_key,
     extract_user_key,
 };
-use crate::db::db_impl::{DB, DbInner};
+use crate::db::db_impl::DB;
+use crate::db::inner::DbInner;
 use crate::db::options::{ColumnFamilyHandle, IngestExternalFileOptions};
 use crate::manifest::{FileMetaData, Version, VersionEdit, current_path, manifest_path};
 use crate::sstable::{SSTableOpenOptions, SSTableReader, sst_path};
@@ -223,11 +224,18 @@ pub(crate) fn ingest_external_files(
 }
 
 fn advance_committed_seq(inner: &DbInner, target: SequenceNumber) {
-    let _ = inner
-        .committed_seq
-        .try_update(Ordering::Release, Ordering::Relaxed, |cur| {
-            if cur < target { Some(target) } else { None }
-        });
+    let mut cur = inner.committed_seq.load(Ordering::Acquire);
+    while cur < target {
+        match inner.committed_seq.compare_exchange_weak(
+            cur,
+            target,
+            Ordering::Release,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
 }
 
 fn read_sst_user_bounds(reader: &Arc<SSTableReader>) -> Result<(Vec<u8>, Vec<u8>)> {

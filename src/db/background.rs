@@ -11,14 +11,14 @@ use crate::common::{CompactionPointReader, InternalIterator, Result, extract_use
 use crate::compaction::{
     CompactionExecutionContext, CompactionJob, CompactionPicker, CompactionTask,
 };
-use crate::db::db_impl::DbInner;
+use crate::db::inner::DbInner;
 use crate::db::super_version::{ColumnFamilyData, DbCompactionPointReader};
 use crate::manifest::{FileMetaData, Version, VersionEdit};
 use crate::sstable::{
     BlockedBloomFilterPolicy, FilterPolicy, SSTableBuilder, SSTableBuilderOptions, sst_path,
 };
 
-struct QueueInner {
+pub(crate) struct QueueInner {
     queue: VecDeque<u32>,
     in_flight: usize,
     shutting_down: bool,
@@ -113,6 +113,10 @@ impl BackgroundScheduler {
         wait_idle(&self.comp_state);
     }
 
+    pub(crate) fn comp_idle_signal(&self) -> Arc<(Mutex<QueueInner>, Condvar, Condvar)> {
+        Arc::clone(&self.comp_state)
+    }
+
     pub fn shutdown(&mut self) {
         for state in [&self.flush_state, &self.comp_state] {
             let (lock, work_cv, idle_cv) = &**state;
@@ -130,7 +134,7 @@ impl BackgroundScheduler {
     }
 }
 
-fn wait_idle(state: &(Mutex<QueueInner>, Condvar, Condvar)) {
+pub(crate) fn wait_idle(state: &(Mutex<QueueInner>, Condvar, Condvar)) {
     let (lock, _, idle_cv) = state;
     let mut g = lock.lock();
     while !g.shutting_down && (!g.queue.is_empty() || g.in_flight > 0) {
@@ -406,7 +410,16 @@ pub(crate) fn execute_compaction_one(
         let mut busy = db.compacting_files.lock();
         let version = Arc::clone(&cf.load_super_version().version);
         let picked = match manual_task {
-            Some(t) => Some(t),
+            Some(t) => {
+                let all_present_and_free = t
+                    .input_files
+                    .iter()
+                    .chain(t.output_level_files.iter())
+                    .all(|f| {
+                        !busy.contains(&f.file_number) && version.contains_file(f.file_number)
+                    });
+                if all_present_and_free { Some(t) } else { None }
+            }
             None => CompactionPicker::pick_compaction(cf_id, &version, &cf.options, &busy, now),
         };
         let Some(task) = picked else {
