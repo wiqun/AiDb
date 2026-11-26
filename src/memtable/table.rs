@@ -70,16 +70,15 @@ impl MemTableCore {
     }
 
     fn note_sequence(&self, seq: SequenceNumber) {
-        let mut cur = self.min_seq.load(Ordering::Relaxed);
-        while cur == 0 || seq < cur {
-            match self
-                .min_seq
-                .compare_exchange_weak(cur, seq, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
+        let _ = self
+            .min_seq
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                if cur == 0 || seq < cur {
+                    Some(seq)
+                } else {
+                    None
+                }
+            });
         self.max_seq.fetch_max(seq, Ordering::Relaxed);
     }
 

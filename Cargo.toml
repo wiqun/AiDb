@@ -2,7 +2,7 @@
 name = "aidb"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 description = "Pure synchronous embedded LSM-Tree storage engine in Rust"
 license = "MIT OR Apache-2.0"
 

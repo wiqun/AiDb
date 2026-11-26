@@ -1,4 +1,4 @@
-//! 外部 crate 公开 API 编译与端到端冒烟集成测试 (`use aidb::*;`).
+//! 跨组件协同集成测试 (验证公开 API 导出完整性与全链路主流程).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
