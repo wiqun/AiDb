@@ -1,0 +1,30 @@
+# 实例生命周期, 后台调度与运维操作契约
+
+定义 `DB` 打开恢复与目录独占 `LOCK`, 事件驱动后台 Flush/Compaction 线程池, `BackgroundError` 降级, `ColumnFamily` 管理, `Checkpoint` 硬链接快照与 `ingest_external_file` 零重写导入契约.
+
+## 1. 打开恢复, 目录锁与后台故障降级
+
+- **独占目录锁**: `DB::open` / `open_cf` 通过 `fs.lock_exclusive(&dir.join("LOCK"))` 持有排他锁, 即使 `use_wal = false` 也阻止多进程并发打开同一数据目录.
+- **启动恢复**: 若目录不存在且 `create_if_missing = true`, 调用 `VersionSet::create_new` 初始化默认 CF (`cf_id = 0`, `"default"`); 若存在且 `error_if_exists = true` 返回 `Error::InvalidState`. 否则调用 `VersionSet::recover`, 再经 `WalRecoveryIter::open(fs, dir, version_set.min_log_number())` 按 `cf_log_numbers` 过滤重放未持久化批并推进 `committed_sequence` 与新活跃 `WAL`.
+- **`BackgroundError` 只读降级**: 后台 Flush 或 Compaction 遭遇任何不可恢复 I/O 或损坏错误时, `DB` 锁定首个错误进入只读故障态, 唤醒所有 `WriteStall` 阻塞写线程并拒绝后续前台写入 (`Error::BackgroundError`), 已持久化及内存数据仍可安全只读.
+
+## 2. 事件驱动后台 Flush 与 Compaction
+
+```mermaid
+flowchart LR
+  Trig["前台冻结 MemTable 或写入落盘"] --> FlushQ["Flush 工作线程 (Condvar 唤醒)"]
+  FlushQ --> L0["写出 L0 SST 并提交 VersionEdit"]
+  L0 --> Purge["推进 min_log_number 并回收旧 WAL"]
+  Purge --> CompQ["Compaction 工作线程 (Condvar 唤醒)"]
+  CompQ --> Job["执行 CompactionJob 并安装 SuperVersion"]
+  Job --> Listener["无锁后置回调 CompactionRemovalListener"]
+```
+
+- **严格后置回调**: `CompactionRemovalListener::on_latest_put_removed(cf_id, user_key)` 必须在 `VersionEdit` 落盘且 `SuperVersion` 原子安装**之后**, 且不持有任何内部锁的前提下调用.
+- **优雅退出**: `DB::drop` 置 `shutting_down = true` 并唤醒全部后台线程及 `WriteStall` 等待者, 在不持有内部锁的情况下 `join` 所有后台线程, 再优雅关闭 `WALManager` 并释放 `LOCK`.
+
+## 3. 列族管理, Checkpoint 与外部 SST 导入
+
+- **ColumnFamily 生命周期**: `create_column_family` 分配 `cf_id` 并持久化 `VersionEdit`; `drop_column_family` (禁止删除 `"default"`) 持久化删除标记并拒绝新读写, 物理 SST 清理延迟至在途 `SuperVersion` 释放后执行.
+- **`Checkpoint::create`**: 刷盘当前 WAL 后创建目标目录, 硬链接全部存活 SST, 当前 `MANIFEST` 与必要 `WAL`, 写入 `CURRENT` 并 `sync_dir`, 生成完全独立可打开的数据库副本.
+- **`ingest_external_file`**: 校验外部 SST 合法性; 若键范围与活跃/冻结 `MemTable` 重叠且 `allow_blocking_flush = true` 先触发同步 Flush (否则报错); 硬链接 (跨文件系统时回退复制+重命名) 为新 `<file_number:06>.sst`, 经 `WriteThread` 串行分配 `global_seqno`, 选择无重叠最深层 (或 L0) 提交 `VersionEdit` 并原子安装 `SuperVersion`.

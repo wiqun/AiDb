@@ -11,6 +11,7 @@ default = []
 zstd = ["dep:zstd"]
 
 [dependencies]
+arc-swap = "1"
 bytes = { version = "1", features = ["serde"] }
 crc32c = "0.6"
 crossbeam-skiplist = "0.1"

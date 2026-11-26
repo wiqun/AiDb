@@ -18,10 +18,12 @@
 
 ## 3. 核心对外抽象
 
-- 引擎与句柄: `DB`, `ColumnFamilyHandle`, `WriteBatch`, `Snapshot`, `DBIterator`, `PinnableSlice`
+- 引擎与句柄: `DB`, `ColumnFamilyDescriptor`, `ColumnFamilyHandle`, `DBSharedResources`, `WriteBatch`, `Snapshot`, `DBIterator`, `PinnableSlice`
 - 快照与导入: `Checkpoint`, `IngestExternalFileOptions`
 
-## 4. 关联决策与契约状态
+## 4. 关联决策与契约文档
 
 - 关联决策: [ADR-0001](../../.agents/adr/0001-layered-dag-and-public-api.md), [ADR-0002](../../.agents/adr/0002-multi-instance-and-column-family.md), [ADR-0005](../../.agents/adr/0005-manifest-batch-atomic-versioning.md), [ADR-0006](../../.agents/adr/0006-superversion-cache-and-group-commit.md), [ADR-0007](../../.agents/adr/0007-compaction-merge-and-write-stall.md).
-- 组件契约状态: 契约文档 `src/db/specs/` 与白盒测试待组件契约阶段补齐.
+- 无锁读视图与读路径: [superversion-and-read-path](./specs/superversion-and-read-path.md) | [白盒测试](./specs/superversion-and-read-path-test.md)
+- 写入管线与四维背压: [write-pipeline-and-stall](./specs/write-pipeline-and-stall.md) | [白盒测试](./specs/write-pipeline-and-stall-test.md)
+- 生命周期, 后台与运维: [lifecycle-bg-and-ops](./specs/lifecycle-bg-and-ops.md) | [白盒测试](./specs/lifecycle-bg-and-ops-test.md)

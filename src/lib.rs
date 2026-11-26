@@ -4,6 +4,7 @@
 pub mod cache;
 pub mod common;
 pub mod compaction;
+pub mod db;
 pub mod manifest;
 pub mod memtable;
 pub mod sstable;
@@ -22,6 +23,10 @@ pub use compaction::{
     CompactionExecutionContext, CompactionJob, CompactionOutput, CompactionPicker,
     CompactionReason, CompactionTask, KeyMergeProcessor, KeyProcessOutcome, LevelConcatIterator,
     MergingIterator, ProcessedEntry, SubcompactionRange,
+};
+pub use db::{
+    Checkpoint, ColumnFamilyDescriptor, ColumnFamilyHandle, DB, DBIterator, DBSharedResources,
+    IngestExternalFileOptions, PinnableSlice, Snapshot, WriteBatch,
 };
 pub use manifest::{
     ColumnFamilyMeta, CreateColumnFamilyEdit, DEFAULT_CF_ID, DEFAULT_CF_NAME, FileMetaData,

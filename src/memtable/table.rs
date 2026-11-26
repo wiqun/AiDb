@@ -257,6 +257,11 @@ impl MemTable {
         self.core.lookup(user_key, max_seq, rt_max_seq)
     }
 
+    /// 编译并获取当前活跃内存表的原始 `RangeTombstone` 快照.
+    pub fn raw_range_tombstones(&self) -> Vec<RangeTombstone> {
+        self.core.range_tombstones.read().clone()
+    }
+
     /// 零拷贝冻结当前内存表并编译范围墓碑索引.
     pub fn freeze(&self) -> ImmutableMemTable {
         self.frozen.store(true, Ordering::Release);
