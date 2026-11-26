@@ -18,10 +18,11 @@
 
 ## 3. 核心对外抽象
 
-- 挑选与执行: `CompactionPicker`, `CompactionTask`, `CompactionJob`, `CompactionOutput`
-- 子任务与过滤: `SubcompactionRange`, `CompactionExecutionContext`
+- 挑选与调度: `CompactionPicker`, `CompactionReason`, `CompactionTask`, `SubcompactionRange`
+- 归并执行: `LevelConcatIterator`, `MergingIterator`, `KeyMergeProcessor`, `CompactionExecutionContext`, `CompactionJob`, `CompactionOutput`
 
-## 4. 关联决策与契约状态
+## 4. 关联决策与契约文档
 
 - 关联决策: [ADR-0007](../../.agents/adr/0007-compaction-merge-and-write-stall.md).
-- 组件契约状态: 契约文档 `src/compaction/specs/` 与白盒测试待组件契约阶段补齐.
+- 多信号挑选与子任务切分: [picker-and-scheduling](./specs/picker-and-scheduling.md) | [白盒测试](./specs/picker-and-scheduling-test.md)
+- 归并执行, 合并算子与过滤: [job-merge-and-filter](./specs/job-merge-and-filter.md) | [白盒测试](./specs/job-merge-and-filter-test.md)
