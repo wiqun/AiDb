@@ -1,0 +1,401 @@
+//! SSTable 物理格式基元: `BlockHandle`, 48B `Footer`, 统一 5B Trailer 与块级压缩/校验.
+
+use bytes::Bytes;
+
+use crate::common::{
+    CompressionType, Error, RandomAccessFile, Result, WritableFile, decode_varint64,
+    encode_varint64, masked_crc32c,
+};
+
+/// 块尾 5B Trailer 长度: `[compression_type: 1B][masked_crc32c: 4B LE]`.
+pub const BLOCK_TRAILER_SIZE: usize = 5;
+
+/// 48B 固定 `Footer` 编码长度.
+pub const FOOTER_ENCODED_LENGTH: usize = 48;
+
+/// `Footer` 末尾 8B 魔数 (`b"AIDBSST1"`).
+pub const SST_MAGIC: u64 = u64::from_le_bytes(*b"AIDBSST1");
+
+const FOOTER_HANDLES_MAX_LEN: usize = 36;
+
+/// 物理块偏移与逻辑载荷长度 (不含 5B Trailer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BlockHandle {
+    pub offset: u64,
+    pub size: u64,
+}
+
+impl BlockHandle {
+    pub const fn new(offset: u64, size: u64) -> Self {
+        Self { offset, size }
+    }
+
+    /// 块在文件中的物理总字节数 (`size + 5`).
+    #[inline]
+    pub const fn total_disk_size(&self) -> u64 {
+        self.size + BLOCK_TRAILER_SIZE as u64
+    }
+
+    /// 将 `offset` 与 `size` 以 `varint64` 追加编码至 `buf`.
+    pub fn encode_to(&self, buf: &mut Vec<u8>) {
+        encode_varint64(buf, self.offset);
+        encode_varint64(buf, self.size);
+    }
+
+    /// 从切片起始位置解码 `BlockHandle`, 返回 `(handle, consumed)`.
+    pub fn decode_from(input: &[u8]) -> Result<(Self, usize)> {
+        let (offset, n1) = decode_varint64(input)?;
+        let (size, n2) = decode_varint64(&input[n1..])?;
+        Ok((Self { offset, size }, n1 + n2))
+    }
+}
+
+/// 48B SSTable `Footer`: `[handles(36B)][crc32c(4B LE)][magic(8B LE)]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Footer {
+    pub metaindex_handle: BlockHandle,
+    pub index_handle: BlockHandle,
+}
+
+impl Footer {
+    /// 编码为固定 48 字节数组.
+    pub fn encode(&self) -> Result<[u8; FOOTER_ENCODED_LENGTH]> {
+        let mut handles_buf = Vec::with_capacity(FOOTER_HANDLES_MAX_LEN);
+        self.metaindex_handle.encode_to(&mut handles_buf);
+        self.index_handle.encode_to(&mut handles_buf);
+        if handles_buf.len() > FOOTER_HANDLES_MAX_LEN {
+            return Err(Error::InvalidState("footer handles exceed 36 bytes".into()));
+        }
+
+        let mut out = [0u8; FOOTER_ENCODED_LENGTH];
+        out[..handles_buf.len()].copy_from_slice(&handles_buf);
+        let crc = masked_crc32c(&out[..FOOTER_HANDLES_MAX_LEN]);
+        out[FOOTER_HANDLES_MAX_LEN..40].copy_from_slice(&crc.to_le_bytes());
+        out[40..48].copy_from_slice(&SST_MAGIC.to_le_bytes());
+        Ok(out)
+    }
+
+    /// 从至少 48 字节的切片解码并校验 `Footer` (先校验 Magic, 再校验 CRC32C).
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        if data.len() < FOOTER_ENCODED_LENGTH {
+            return Err(Error::Corruption(format!(
+                "footer too short: {} < {FOOTER_ENCODED_LENGTH}",
+                data.len()
+            )));
+        }
+        let slice = &data[data.len() - FOOTER_ENCODED_LENGTH..];
+        let magic_bytes: [u8; 8] = slice[40..48]
+            .try_into()
+            .map_err(|_| Error::Corruption("footer magic slice error".into()))?;
+        let magic = u64::from_le_bytes(magic_bytes);
+        if magic != SST_MAGIC {
+            return Err(Error::Corruption(format!(
+                "invalid SSTable magic: {magic:#x}"
+            )));
+        }
+
+        let crc_bytes: [u8; 4] = slice[36..40]
+            .try_into()
+            .map_err(|_| Error::Corruption("footer crc slice error".into()))?;
+        let stored_crc = u32::from_le_bytes(crc_bytes);
+        let computed_crc = masked_crc32c(&slice[..FOOTER_HANDLES_MAX_LEN]);
+        if stored_crc != computed_crc {
+            return Err(Error::Corruption(format!(
+                "footer checksum mismatch: stored {stored_crc:#x}, computed {computed_crc:#x}"
+            )));
+        }
+
+        let (metaindex_handle, n1) = BlockHandle::decode_from(&slice[..FOOTER_HANDLES_MAX_LEN])?;
+        let (index_handle, _) = BlockHandle::decode_from(&slice[n1..FOOTER_HANDLES_MAX_LEN])?;
+        Ok(Self {
+            metaindex_handle,
+            index_handle,
+        })
+    }
+}
+
+/// 将原始块载荷按 `compression` 压缩并附加统一 5B Trailer 写入 `writer`.
+///
+/// 若压缩后长度未小于原始长度, 自动回退为 `CompressionType::None`.
+pub fn write_block(
+    writer: &mut dyn WritableFile,
+    offset: u64,
+    raw: &[u8],
+    compression: CompressionType,
+) -> Result<(BlockHandle, CompressionType)> {
+    compression.validate_supported()?;
+    let (compressed, actual_comp) = compress_payload(raw, compression)?;
+    let payload: &[u8] = compressed.as_deref().unwrap_or(raw);
+
+    let mut frame = Vec::with_capacity(payload.len() + BLOCK_TRAILER_SIZE);
+    frame.extend_from_slice(payload);
+    frame.push(actual_comp as u8);
+    let crc = masked_crc32c(&frame);
+    frame.extend_from_slice(&crc.to_le_bytes());
+
+    writer.write_all(&frame)?;
+    Ok((BlockHandle::new(offset, payload.len() as u64), actual_comp))
+}
+
+/// 从 `file` 读取指定 `handle` 的块: 先验 CRC32C 再解压.
+pub fn read_block(
+    file: &dyn RandomAccessFile,
+    handle: BlockHandle,
+    verify_checksums: bool,
+) -> Result<Bytes> {
+    let payload_len = usize::try_from(handle.size)
+        .map_err(|_| Error::Corruption("block size exceeds usize".into()))?;
+    let total_len = payload_len
+        .checked_add(BLOCK_TRAILER_SIZE)
+        .ok_or_else(|| Error::Corruption("block total size overflow".into()))?;
+
+    let mut raw_buf = vec![0u8; total_len];
+    file.read_exact_at(handle.offset, &mut raw_buf)?;
+
+    let comp_byte = raw_buf[payload_len];
+    if verify_checksums {
+        let crc_bytes: [u8; 4] = raw_buf[payload_len + 1..total_len]
+            .try_into()
+            .map_err(|_| Error::Corruption("block trailer crc slice error".into()))?;
+        let stored_crc = u32::from_le_bytes(crc_bytes);
+        let computed_crc = masked_crc32c(&raw_buf[..payload_len + 1]);
+        if stored_crc != computed_crc {
+            return Err(Error::Corruption(format!(
+                "block checksum mismatch at offset {}: stored {stored_crc:#x}, computed {computed_crc:#x}",
+                handle.offset
+            )));
+        }
+    }
+
+    let compression = decode_compression_type(comp_byte)?;
+    let payload = &raw_buf[..payload_len];
+    decompress_payload(payload, compression)
+}
+
+pub(crate) fn clone_error(err: &Error) -> Error {
+    match err {
+        Error::Io(io_err) => Error::Io(std::io::Error::new(io_err.kind(), io_err.to_string())),
+        Error::Corruption(msg) => Error::Corruption(msg.clone()),
+        Error::Busy(msg) => Error::Busy(msg.clone()),
+        Error::NotFound => Error::NotFound,
+        Error::InvalidArgument(msg) => Error::InvalidArgument(msg.clone()),
+        Error::InvalidState(msg) => Error::InvalidState(msg.clone()),
+        Error::ColumnFamilyDropped(cf) => Error::ColumnFamilyDropped(*cf),
+        Error::BackgroundError(msg) => Error::BackgroundError(msg.clone()),
+    }
+}
+
+fn decode_compression_type(byte: u8) -> Result<CompressionType> {
+    match byte {
+        0 => Ok(CompressionType::None),
+        1 => Ok(CompressionType::Lz4),
+        2 => Ok(CompressionType::Snappy),
+        3 => Ok(CompressionType::Zstd),
+        _ => Err(Error::Corruption(format!(
+            "unknown block compression type: {byte}"
+        ))),
+    }
+}
+
+fn compress_payload(
+    raw: &[u8],
+    compression: CompressionType,
+) -> Result<(Option<Vec<u8>>, CompressionType)> {
+    if compression == CompressionType::None || raw.is_empty() {
+        return Ok((None, CompressionType::None));
+    }
+    let compressed = match compression {
+        CompressionType::None => return Ok((None, CompressionType::None)),
+        CompressionType::Lz4 => lz4_flex::block::compress_prepend_size(raw),
+        CompressionType::Snappy => snap::raw::Encoder::new()
+            .compress_vec(raw)
+            .map_err(|e| Error::InvalidState(format!("snappy compress failed: {e}")))?,
+        CompressionType::Zstd => compress_zstd(raw)?,
+    };
+    if compressed.len() < raw.len() {
+        Ok((Some(compressed), compression))
+    } else {
+        Ok((None, CompressionType::None))
+    }
+}
+
+fn decompress_payload(payload: &[u8], compression: CompressionType) -> Result<Bytes> {
+    match compression {
+        CompressionType::None => Ok(Bytes::copy_from_slice(payload)),
+        CompressionType::Lz4 => lz4_flex::block::decompress_size_prepended(payload)
+            .map(Bytes::from)
+            .map_err(|e| Error::Corruption(format!("lz4 decompress failed: {e}"))),
+        CompressionType::Snappy => snap::raw::Decoder::new()
+            .decompress_vec(payload)
+            .map(Bytes::from)
+            .map_err(|e| Error::Corruption(format!("snappy decompress failed: {e}"))),
+        CompressionType::Zstd => decompress_zstd(payload),
+    }
+}
+
+#[cfg(feature = "zstd")]
+fn compress_zstd(raw: &[u8]) -> Result<Vec<u8>> {
+    zstd::bulk::compress(raw, 3)
+        .map_err(|e| Error::InvalidState(format!("zstd compress failed: {e}")))
+}
+
+#[cfg(not(feature = "zstd"))]
+fn compress_zstd(_raw: &[u8]) -> Result<Vec<u8>> {
+    Err(Error::InvalidArgument(
+        "CompressionType::Zstd requires cargo feature `zstd`".into(),
+    ))
+}
+
+#[cfg(feature = "zstd")]
+fn decompress_zstd(payload: &[u8]) -> Result<Bytes> {
+    zstd::stream::decode_all(payload)
+        .map(Bytes::from)
+        .map_err(|e| Error::Corruption(format!("zstd decompress failed: {e}")))
+}
+
+#[cfg(not(feature = "zstd"))]
+fn decompress_zstd(_payload: &[u8]) -> Result<Bytes> {
+    Err(Error::InvalidArgument(
+        "CompressionType::Zstd requires cargo feature `zstd`".into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::common::{FileSystem, PosixFs};
+
+    #[test]
+    fn footer_roundtrip_and_corruption() {
+        let footer = Footer {
+            metaindex_handle: BlockHandle::new(128, 64),
+            index_handle: BlockHandle::new(512, 2048),
+        };
+        let encoded = footer.encode().expect("encode footer");
+        assert_eq!(encoded.len(), FOOTER_ENCODED_LENGTH);
+        let decoded = Footer::decode(&encoded).expect("decode footer");
+        assert_eq!(decoded, footer);
+
+        // 篡改载荷字节
+        let mut bad_payload = encoded;
+        bad_payload[0] ^= 0x01;
+        assert!(matches!(
+            Footer::decode(&bad_payload),
+            Err(Error::Corruption(_))
+        ));
+
+        // 篡改 CRC 字节
+        let mut bad_crc = encoded;
+        bad_crc[37] ^= 0xff;
+        assert!(matches!(
+            Footer::decode(&bad_crc),
+            Err(Error::Corruption(_))
+        ));
+
+        // 篡改 Magic 字节
+        let mut bad_magic = encoded;
+        bad_magic[47] ^= 0x01;
+        assert!(matches!(
+            Footer::decode(&bad_magic),
+            Err(Error::Corruption(_))
+        ));
+
+        // 截断长度
+        assert!(matches!(
+            Footer::decode(&encoded[..47]),
+            Err(Error::Corruption(_))
+        ));
+    }
+
+    fn roundtrip_compression(comp: CompressionType) {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("block.sst");
+        let fs = PosixFs;
+        let payload = vec![b'A'; 4096];
+
+        let handle = {
+            let mut w = fs.create_writable(&path).expect("open writable");
+            let (h, actual) = write_block(w.as_mut(), 0, &payload, comp).expect("write block");
+            assert_eq!(actual, comp);
+            w.sync_all().expect("sync");
+            h
+        };
+
+        let rf = fs.open_random_access(&path).expect("open ra");
+        let read_back = read_block(rf.as_ref(), handle, true).expect("read block");
+        assert_eq!(read_back.as_ref(), payload.as_slice());
+    }
+
+    #[test]
+    fn block_trailer_checksum_before_decompress() {
+        roundtrip_compression(CompressionType::None);
+        roundtrip_compression(CompressionType::Lz4);
+        roundtrip_compression(CompressionType::Snappy);
+
+        // 验证先验校验再解压: 构造损坏的 Lz4 载荷 (故意将解压长度前缀改为 2GB)
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("corrupt.sst");
+        let fs = PosixFs;
+        let payload = vec![b'Z'; 1024];
+        let handle = {
+            let mut w = fs.create_writable(&path).expect("open writable");
+            let (h, _) = write_block(w.as_mut(), 0, &payload, CompressionType::Lz4).expect("write");
+            w.sync_all().expect("sync");
+            h
+        };
+
+        let mut bytes = std::fs::read(&path).expect("read raw");
+        // 破坏压缩流 body 为非法超长 literal 头, 使解压器一旦执行就会触发 lz4 decompress failed
+        let payload_len = handle.size as usize;
+        bytes[4..payload_len].fill(0xf0);
+        std::fs::write(&path, &bytes).expect("write corrupt");
+
+        let rf = fs.open_random_access(Path::new(&path)).expect("open ra");
+        let err = read_block(rf.as_ref(), handle, true).expect_err("must fail crc");
+        assert!(matches!(err, Error::Corruption(msg) if msg.contains("checksum mismatch")));
+
+        // 跳过校验则会进入解压器并报 lz4 decompress failed (而非 checksum mismatch)
+        let err_skip = read_block(rf.as_ref(), handle, false).expect_err("must fail lz4");
+        assert!(matches!(err_skip, Error::Corruption(msg) if msg.contains("lz4")));
+    }
+
+    #[test]
+    fn compression_fallback_to_none() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("incompressible.sst");
+        let fs = PosixFs;
+        let incompressible: Vec<u8> = (0..256).map(|i| (i as u8).wrapping_mul(73)).collect();
+
+        let mut w = fs.create_writable(&path).expect("open writable");
+        let (handle, actual) =
+            write_block(w.as_mut(), 0, &incompressible, CompressionType::Lz4).expect("write");
+        assert_eq!(actual, CompressionType::None);
+        assert_eq!(handle.size, incompressible.len() as u64);
+        w.sync_all().expect("sync");
+
+        let rf = fs.open_random_access(&path).expect("open ra");
+        let out = read_block(rf.as_ref(), handle, true).expect("read");
+        assert_eq!(out.as_ref(), incompressible.as_slice());
+    }
+
+    #[test]
+    fn zstd_feature_gate() {
+        #[cfg(not(feature = "zstd"))]
+        assert!(matches!(
+            CompressionType::Zstd.validate_supported(),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        #[cfg(feature = "zstd")]
+        {
+            CompressionType::Zstd
+                .validate_supported()
+                .expect("zstd supported");
+            roundtrip_compression(CompressionType::Zstd);
+        }
+    }
+}

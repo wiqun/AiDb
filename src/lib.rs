@@ -5,6 +5,7 @@ pub mod cache;
 pub mod common;
 pub mod manifest;
 pub mod memtable;
+pub mod sstable;
 pub mod wal;
 
 pub use cache::{
@@ -21,6 +22,11 @@ pub use manifest::{
     ManifestConfig, Version, VersionEdit, VersionSet,
 };
 pub use memtable::{ImmutableMemTable, MemLookup, MemTable, MemTableIterator, MemTableStats};
+pub use sstable::{
+    BlockHandle, BlockedBloomFilterPolicy, ExternalSstInfo, FilterPolicy, Footer, SSTableBuilder,
+    SSTableBuilderOptions, SSTableIterator, SSTableOpenOptions, SSTableReader, SstBuildOutput,
+    SstFileWriter, SstLookup, SstProperties,
+};
 pub use wal::{
     AppendOutcome, BatchOp, BatchOpRef, BatchOpTag, BatchRecord, RecoveredBatch, RecoveryReport,
     WALManager, WalConfig, WalFileMeta, WalRecoveryIter,
