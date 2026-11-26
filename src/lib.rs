@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod common;
+pub mod compaction;
 pub mod manifest;
 pub mod memtable;
 pub mod sstable;
@@ -16,6 +17,11 @@ pub use common::{
     ColumnFamilyOptions, CompactionFilter, CompactionPointReader, CompactionRemovalListener,
     CompressionType, DbOptions, Error, FileSystem, FilterDecision, MergeOperator, MergeOutput,
     PosixFs, ReadOptions, Result, Statistics, StatsSnapshot, WriteOptions,
+};
+pub use compaction::{
+    CompactionExecutionContext, CompactionJob, CompactionOutput, CompactionPicker,
+    CompactionReason, CompactionTask, KeyMergeProcessor, KeyProcessOutcome, LevelConcatIterator,
+    MergingIterator, ProcessedEntry, SubcompactionRange,
 };
 pub use manifest::{
     ColumnFamilyMeta, CreateColumnFamilyEdit, DEFAULT_CF_ID, DEFAULT_CF_NAME, FileMetaData,
