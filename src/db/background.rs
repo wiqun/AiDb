@@ -217,37 +217,39 @@ pub(crate) fn execute_flush_one(db: &Arc<DbInner>, cf_id: u32) -> Result<bool> {
 
     let (imm, mem_bytes, next_log_num) = {
         let mut st = cf.state.lock();
-        let Some(candidate) = st
-            .imm_mems
-            .iter()
-            .rev()
-            .find(|m| !st.flushing_mem_ids.contains(&m.id()))
-            .cloned()
-        else {
+        if st.flushing_mem_id.is_some() {
+            return Ok(false);
+        }
+        let Some(candidate) = st.imm_mems.last().cloned() else {
             return Ok(false);
         };
-        st.flushing_mem_ids.insert(candidate.id());
-        let next_log = st
-            .imm_mems
-            .iter()
-            .rev()
-            .find(|m| m.id() != candidate.id())
-            .map_or(st.active_mem.log_number(), |m| m.log_number());
+        st.flushing_mem_id = Some(candidate.id());
+        let next_log = if st.imm_mems.len() >= 2 {
+            st.imm_mems[st.imm_mems.len() - 2].log_number()
+        } else {
+            st.active_mem.log_number()
+        };
         let mem_bytes = candidate.approximate_memory_usage();
         (candidate, mem_bytes, next_log)
     };
 
-    let flush_res = flush_imm_to_sst(db, &cf, &imm, next_log_num);
-    if flush_res.is_err() {
-        let mut st = cf.state.lock();
-        st.flushing_mem_ids.remove(&imm.id());
-        return flush_res.map(|_| false);
-    }
+    let has_more_imm = match flush_imm_to_sst(db, &cf, &imm, next_log_num) {
+        Ok(more) => more,
+        Err(e) => {
+            let mut st = cf.state.lock();
+            st.flushing_mem_id = None;
+            cf.flush_cv.notify_all();
+            return Err(e);
+        }
+    };
 
     if let Some(wbm) = &db.write_buffer_manager {
         wbm.free_mem(mem_bytes);
     }
     db.write_stall.notify_progress();
+    if has_more_imm && !db.is_shutting_down() {
+        db.schedule_flush(cf_id);
+    }
     db.schedule_compaction(cf_id);
     Ok(true)
 }
@@ -257,10 +259,14 @@ fn flush_imm_to_sst(
     cf: &Arc<ColumnFamilyData>,
     imm: &Arc<crate::memtable::ImmutableMemTable>,
     next_log_num: u64,
-) -> Result<()> {
+) -> Result<bool> {
+    let imm_max_seq = imm.stats().max_seq;
     let mut edit = VersionEdit::default();
     edit.cf_log_numbers.push((cf.id, next_log_num));
-    edit.last_sequence = Some(db.committed_seq.load(Ordering::Acquire));
+    if imm_max_seq > 0 {
+        edit.cf_flushed_seqs.push((cf.id, imm_max_seq));
+        edit.last_sequence = Some(imm_max_seq);
+    }
 
     let mut written_file_num: Option<u64> = None;
     let mut new_meta: Option<Arc<FileMetaData>> = None;
@@ -298,21 +304,25 @@ fn flush_imm_to_sst(
         }
     }
 
-    {
+    let has_more_imm = {
         let mut st = cf.state.lock();
-        st.flushing_mem_ids.remove(&imm.id());
+        st.flushing_mem_id = None;
+        st.last_flushed_mem_id = st.last_flushed_mem_id.max(imm.id());
         st.imm_mems.retain(|m| m.id() != imm.id());
         if let Some(meta) = new_meta {
             st.version = Arc::new(st.version.apply_edits(&[(0, meta)], &[])?);
         }
         cf.install_super_version_locked(&mut st);
-    }
+        let more = !st.imm_mems.is_empty();
+        cf.flush_cv.notify_all();
+        more
+    };
 
     let min_log = db.version_set.lock().min_log_number();
     if let Some(wal) = db.wal.lock().as_mut() {
         let _ = wal.purge_obsolete(min_log);
     }
-    Ok(())
+    Ok(has_more_imm)
 }
 
 fn write_imm_sst(
@@ -481,6 +491,7 @@ fn run_compaction_job(
         block_cache_namespace: db.block_cache_namespace,
         table_cache: db.table_cache.clone(),
         table_cache_namespace: db.table_cache_namespace,
+        reader_cache: Arc::clone(&db.reader_cache),
     });
 
     let env = db.sst_env();
@@ -572,6 +583,13 @@ pub(crate) fn gc_obsolete_files(db: &Arc<DbInner>) {
             retained.push(fnum);
         } else {
             let _ = db.fs.remove_file(&sst_path(&db.db_dir, fnum));
+            db.reader_cache.evict(fnum);
+            if let Some(tc) = &db.table_cache {
+                tc.evict(&crate::cache::TableCacheKey {
+                    namespace_id: db.table_cache_namespace,
+                    file_number: fnum,
+                });
+            }
         }
     }
     *obs = retained;

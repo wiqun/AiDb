@@ -13,9 +13,9 @@ flowchart LR
   L0 --> L1["二分查 L1..Lmax"]
 ```
 
-- **不可变 `SuperVersion`**: 聚合 `sv_number`, `cf_id`, `active_mem: Arc<MemTable>`, `imm_mems: Vec<Arc<ImmutableMemTable>>` (新到旧), `version: Arc<Version>` 与 `cf_options: ColumnFamilyOptions`.
-- **零大锁统一可见性**: 全部读入口仅需一次 `ArcSwap::load()` 获取 `SuperVersion` 守卫并统一以 `committed_sequence.load(Acquire)` (或 `Snapshot::sequence`) 为可见序列上界, 彻底消除跨锁视图撕裂与读未提交数据风险.
-- **延迟文件清理**: 只要在途 `SuperVersion`, `Snapshot` 或 `DBIterator` 仍持有旧 `Arc<Version>` 引用, 对应 SST 文件编号不得被物理删除; 仅当文件脱离 `VersionSet::live_file_numbers()`, 不在 `compacting_files` 且无旧 `SuperVersion` 引用时才安全回收.
+- **不可变 `SuperVersion`**: 聚合 `sv_number`, `cf_id`, `active_mem: Arc<MemTable>`, `imm_mems: Vec<Arc<ImmutableMemTable>>` (新到旧), `version: Arc<Version>`, `pending_compaction_bytes: u64` 与 `cf_options: ColumnFamilyOptions`.
+- **零大锁统一可见性**: 默认列族经独立 `default_cf: Arc<ColumnFamilyData>` 直接访问 (绕过 `cfs` 锁); 全部读入口仅需一次 `ArcSwap::load()` 获取 `SuperVersion` 守卫并在 `active_mem.is_empty()` 时跳过活跃表查找, 统一以 `committed_sequence.load(Acquire)` (或 `Snapshot::sequence`) 为可见序列上界, 彻底消除跨锁视图撕裂与读未提交数据风险.
+- **延迟文件清理与读缓存驱逐**: 只要在途 `SuperVersion`, `Snapshot` 或 `DBIterator` 仍持有旧 `Arc<Version>` 引用, 对应 SST 文件编号不得被物理删除; 仅当文件脱离 `VersionSet::live_file_numbers()`, 不在 `compacting_files` 且无旧 `SuperVersion` 引用时才安全回收. SST 读取复用实例级 `SstReaderCache`, 在 `gc_obsolete_files` 删除过期 SST 时同步调用 `reader_cache.evict(file_number)`.
 
 ## 2. 多层点查与 MergeOperator 折叠
 

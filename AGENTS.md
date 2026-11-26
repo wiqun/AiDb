@@ -1,6 +1,6 @@
 # AGENTS.md
 
-开发或修改 `AiDb` 前, 必读 [README.md](./README.md), [ARCHITECTURE.md](./ARCHITECTURE.md), [CONTEXT.md](./CONTEXT.md) 与 [ROADMAP.md](./ROADMAP.md).
+开发或修改 `AiDb` 前, 必读 [README.md](./README.md), [ARCHITECTURE.md](./ARCHITECTURE.md), [GLOSSARY.md](./GLOSSARY.md) 与 [ROADMAP.md](./ROADMAP.md).
 
 ## 1. 常用命令
 
@@ -34,7 +34,7 @@ cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings
 ## 4. 文档门禁与协作底线
 
 - **事实与因果分离**: 架构目录与 `src/*/specs/` 只写当前生效的空间事实, 设计决策与取舍记录于 `.agents/adr/`; 篇幅预算, 链接, 契约测试配对与 ADR 格式由 `check_docs.py` 与 Git Hooks 自动校验 (配置见 [.agents/manifest.json](./.agents/manifest.json)).
-- **测试与提交**: 白盒遵循 Rust 惯例 (`#[cfg(test)]` + `tests/`), 黑盒位于 [.agents/tests/](./.agents/tests/README.md) 严禁耦合 `src/`, 回归用例就地并入并标注 `[Regression]`; 修改 `src/` 同步核查契约与 `CONTEXT.md`; Commit 遵循 `<type>(<scope>): <中文描述>`, 严禁 AI `Co-Authored-By`.
+- **测试与提交**: 白盒遵循 Rust 惯例 (`#[cfg(test)]` + `tests/`), 黑盒位于 [.agents/tests/](./.agents/tests/README.md) 严禁耦合 `src/`, 回归用例就地并入并标注 `[Regression]`; 修改 `src/` 同步核查契约与 `GLOSSARY.md`; Commit 遵循 `<type>(<scope>): <中文描述>`, 严禁 AI `Co-Authored-By`.
 
 ## 5. 外部只读参考
 

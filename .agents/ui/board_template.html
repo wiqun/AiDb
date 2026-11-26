@@ -373,7 +373,7 @@ window.__DOCASCODE_DATA__ = null;
       ${errHtml}
       <div class="card" style="margin-bottom:18px"><div class="card-hd"><span class="card-title">系统架构图与组件目录</span></div>${renderMd(ov.architecture || "")}</div>
       <div class="card" style="margin-bottom:18px"><div class="card-hd"><span class="card-title">重构装配顺序与更优判定</span></div>${renderMd(ov.roadmap || "")}</div>
-      <div class="card" style="margin-bottom:18px"><div class="card-hd"><span class="card-title">专业术语词典</span></div>${renderMd(ov.context || "")}</div>
+      <div class="card" style="margin-bottom:18px"><div class="card-hd"><span class="card-title">专业术语词典</span></div>${renderMd(ov.glossary || "")}</div>
       <div class="card"><div class="card-hd"><span class="card-title">文档行数预算</span><span class="badge ${g.passed ? "ok" : "err"}">${(g.budgets || []).length} 个受控文件</span></div>${budgetHtml || "<p>暂无预算配置</p>"}</div>`;
   }
 

@@ -9,7 +9,7 @@
 
 ## 2. 动态层目标与 L1+ 挑选测试
 
-- `picker_dynamic_level_bytes_skips_empty_levels`: 开启 `level_compaction_dynamic_level_bytes`, 当仅最底层有数据时验证 `base_level` 指向较深非空前导层, L0 直接跳层压实到 `base_level`; 关闭时回退静态倍增 `targets`.
+- `picker_dynamic_level_bytes_skips_empty_levels`: 开启 `level_compaction_dynamic_level_bytes`, 当仅最底层有数据时验证 `base_level` 指向较深非空前导层, L0 直接跳层压实到 `base_level`; 同时构造 `L1` 与 `L4` 均非空场景, 验证 `base_level` 被严格钳制为 `1` 不跨越非空中间层; 关闭时回退静态倍增 `targets`.
 - `picker_estimate_pending_compaction_bytes`: 构造 L0 与 L1 超阈值版本, 验证 `estimate_pending_compaction_bytes` 返回非零且随超限字节单调增长.
 
 ## 3. 墓碑密度, 周期压实与手动压实测试

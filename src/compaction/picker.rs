@@ -64,15 +64,21 @@ impl CompactionPicker {
             return (1, targets);
         }
 
+        let mut first_non_empty: Option<usize> = None;
         let mut last_non_empty = max_levels - 1;
-        while last_non_empty > 1 && version.level(last_non_empty).is_empty() {
-            last_non_empty -= 1;
+        for lvl in 1..max_levels {
+            if !version.level(lvl).is_empty() {
+                if first_non_empty.is_none() {
+                    first_non_empty = Some(lvl);
+                }
+                last_non_empty = lvl;
+            }
         }
-        let last_bytes = level_bytes(version.level(last_non_empty));
-        if last_bytes == 0 {
+        let Some(first_ne) = first_non_empty else {
             targets[max_levels - 1] = opts.max_bytes_for_level_base;
             return (max_levels - 1, targets);
-        }
+        };
+        let last_bytes = level_bytes(version.level(last_non_empty));
 
         targets[last_non_empty] = last_bytes.max(opts.max_bytes_for_level_base);
         let mut base_level = last_non_empty;
@@ -84,6 +90,14 @@ impl CompactionPicker {
                 base_level = lvl;
             } else {
                 targets[lvl] = 0;
+            }
+        }
+        if base_level > first_ne {
+            base_level = first_ne;
+            for target in &mut targets[first_ne..last_non_empty] {
+                if *target == 0 {
+                    *target = opts.max_bytes_for_level_base;
+                }
             }
         }
         if base_level > 1 && level_bytes(version.level(base_level - 1)) > 0 {
@@ -657,6 +671,22 @@ mod tests {
         let task =
             CompactionPicker::pick_compaction(0, &v, &opts, &HashSet::new(), 1000).expect("pick");
         assert_eq!(task.output_level, 4);
+
+        let v_l1 = ver(
+            5,
+            &[
+                (0, make_file(1, b"a", b"b", 500)),
+                (0, make_file(2, b"c", b"d", 500)),
+                (1, make_file(8, b"a", b"d", 300)),
+                (4, make_file(10, b"a", b"z", 500)),
+            ],
+        );
+        let (base_l1, targets_l1) = CompactionPicker::compute_level_targets(&v_l1, &opts);
+        assert_eq!(base_l1, 1);
+        assert!(targets_l1[1] >= opts.max_bytes_for_level_base);
+        let task_l1 = CompactionPicker::pick_compaction(0, &v_l1, &opts, &HashSet::new(), 1000)
+            .expect("pick l1");
+        assert_eq!(task_l1.output_level, 1);
     }
 
     #[test]

@@ -162,9 +162,9 @@ pub(crate) fn ingest_external_files(
         prepared.push((fnum, dst_path, Arc::new(meta)));
     }
 
-    // 4. 经 WriteThread 串行分配唯一 global_seqno 并原子提交 VersionEdit
+    // 4. 经 WriteThread 独占屏障串行分配唯一 global_seqno 并原子提交 VersionEdit
     let mut assigned_seq = 0u64;
-    let res = inner.write_thread.submit(Vec::new(), false, true, |slots| {
+    let res = inner.write_thread.run_exclusive(|| {
         let seq = inner.next_seq.fetch_add(1, Ordering::Relaxed);
         assigned_seq = seq;
 
@@ -204,7 +204,7 @@ pub(crate) fn ingest_external_files(
             cf_data.install_super_version_locked(&mut st);
         }
         advance_committed_seq(inner, seq);
-        Ok(slots.iter().map(|_| Ok(())).collect())
+        Ok(())
     });
 
     if let Err(e) = res {

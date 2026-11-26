@@ -15,7 +15,7 @@ flowchart LR
 
 - **先验证, 再落盘, 后切内存原子不变量**: `log_and_apply_batch` 将多组 `VersionEdit` 合并为单条 `LogRecord` 写盘; 磁盘 `sync_all()` 失败时旧内存态保持原样不撕裂; 禁止删除内置 `"default"` (`cf_id = 0`) 列族.
 - **严格 `CURRENT` 恢复**: `VersionSet::recover` 读取并校验 `CURRENT` 指向的活跃 `MANIFEST-{num:06}`, 经 `LogFrameReader` 顺序重放; 仅末尾 `TruncatedTail` 执行物理截断自愈; 非空目录缺失 `CURRENT`, 缺少 `"default"` 列族或中间损坏记录一律返回 `Error::Corruption`, 彻底废除无 `CURRENT` 目录盲扫兜底.
-- **多 CF WAL 与孤儿 SST 辅助**: 提供 `min_log_number()`, `coldest_cf_for_wal()` 与 `live_file_numbers()` 支撑安全的 `WAL` 回收与启动孤儿文件清理.
+- **多 CF WAL 与孤儿 SST 辅助**: 提供 `min_log_number()`, `coldest_cf_for_wal()` 与 `live_file_numbers()` 支撑安全的 `WAL` 回收与启动孤儿文件清理; 快照轮转 (`rotate_manifest`) 完整保留各列族 `flushed_seq` 水位, 提供 `advance_next_file_number(min_next)` 防止崩溃重启后 WAL 编号回卷冲突.
 
 ## 2. 数据结构与文件命名
 
@@ -39,6 +39,7 @@ impl VersionSet {
     pub fn log_and_apply_batch(&mut self, edits: &[VersionEdit]) -> Result<()>;
     pub fn rotate_manifest(&mut self) -> Result<()>;
     pub fn alloc_file_number(&self) -> u64;
+    pub fn advance_next_file_number(&self, min_next: u64);
     pub fn alloc_cf_id(&self) -> u32;
     pub fn current_version(&self, cf_id: u32) -> Result<Arc<Version>>;
     pub fn cf_meta(&self, cf_id: u32) -> Option<&ColumnFamilyMeta>;

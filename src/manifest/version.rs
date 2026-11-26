@@ -150,6 +150,7 @@ pub struct ColumnFamilyMeta {
     pub name: String,
     pub max_levels: usize,
     pub log_number: u64,
+    pub flushed_seq: SequenceNumber,
     pub dropped: bool,
     pub version: Arc<Version>,
 }

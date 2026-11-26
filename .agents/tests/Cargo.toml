@@ -1,0 +1,44 @@
+[package]
+name = "aidb-blackbox-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Engine-agnostic external blackbox test and benchmark suite for AiDb vs RocksDB"
+
+[features]
+default = ["rocksdb-backend"]
+rocksdb-backend = ["dep:rocksdb"]
+
+[dependencies]
+aidb = { path = "../.." }
+bytes = "1"
+rocksdb = { version = "0.23", default-features = false, features = ["lz4", "snappy", "multi-threaded-cf"], optional = true }
+
+[dev-dependencies]
+hdrhistogram = "7"
+rand = "0.9"
+rand_chacha = "0.9"
+tempfile = "3"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "sigkill_worker"
+path = "functional/destructive/sigkill_worker.rs"
+
+[[test]]
+name = "standard"
+path = "functional/standard/mod.rs"
+
+[[test]]
+name = "destructive"
+path = "functional/destructive/mod.rs"
+
+[[bench]]
+name = "suite"
+path = "benchmark/suite.rs"
+harness = false
+
+[lints.clippy]
+all = "warn"

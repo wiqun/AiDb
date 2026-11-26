@@ -20,11 +20,12 @@ use crate::db::super_version::ColumnFamilyData;
 use crate::db::write_stall::WriteStallController;
 use crate::db::write_thread::WriteThread;
 use crate::manifest::{
-    CreateColumnFamilyEdit, DEFAULT_CF_NAME, ManifestConfig, VersionEdit, VersionSet,
-    current_exists,
+    CreateColumnFamilyEdit, DEFAULT_CF_ID, DEFAULT_CF_NAME, ManifestConfig, VersionEdit,
+    VersionSet, current_exists,
 };
 use crate::memtable::MemTable;
-use crate::wal::{BatchOp, WALManager, WalConfig, WalRecoveryIter};
+use crate::sstable::SstReaderCache;
+use crate::wal::{BatchOp, WALManager, WalConfig, WalRecoveryIter, scan_wal_files};
 
 /// 打开或创建多列族数据库实例, 执行目录加锁, `MANIFEST` 恢复与 `WAL` 重放.
 pub(crate) fn open_db(
@@ -86,8 +87,11 @@ pub(crate) fn open_db(
             let first_seq = batch.record.first_seq;
             for (cur_seq, op) in (first_seq..).zip(batch.record.ops) {
                 let cf_id = op_cf_id(&op);
-                let cf_min_log = vs.cf_meta(cf_id).map_or(u64::MAX, |m| m.log_number);
+                let (cf_min_log, cf_flushed_seq) = vs
+                    .cf_meta(cf_id)
+                    .map_or((u64::MAX, u64::MAX), |m| (m.log_number, m.flushed_seq));
                 if batch.file_number >= cf_min_log
+                    && cur_seq > cf_flushed_seq
                     && let Some(cf) = cfs_map.get(&cf_id)
                     && !cf.is_dropped()
                 {
@@ -97,6 +101,13 @@ pub(crate) fn open_db(
                 max_seq = max_seq.max(cur_seq);
             }
         }
+    }
+
+    let max_existing_wal = scan_wal_files(fs.as_ref(), &dir)?
+        .last()
+        .map_or(0, |m| m.file_number);
+    if max_existing_wal > 0 {
+        vs.advance_next_file_number(max_existing_wal.saturating_add(1));
     }
 
     let new_wal_num = vs.alloc_file_number();
@@ -125,6 +136,13 @@ pub(crate) fn open_db(
         .or_else(|| Some(Arc::new(TableCache::new(opts.max_open_files))));
     let table_cache_ns = table_cache.as_ref().map_or(0, |c| c.new_namespace_id());
 
+    let default_cf = cfs_map
+        .get(&DEFAULT_CF_ID)
+        .cloned()
+        .ok_or_else(|| Error::Corruption("missing default column family".into()))?;
+    let has_extra_cfs = AtomicBool::new(cfs_map.len() > 1);
+    let reader_cache = Arc::new(SstReaderCache::new(opts.max_open_files));
+
     let inner = Arc::new(DbInner {
         db_dir: dir,
         fs,
@@ -134,9 +152,12 @@ pub(crate) fn open_db(
         block_cache_namespace: block_cache_ns,
         table_cache,
         table_cache_namespace: table_cache_ns,
+        reader_cache,
         write_buffer_manager: resources.write_buffer_manager,
         version_set: Mutex::new(vs),
         wal: Mutex::new(wal_mgr),
+        default_cf,
+        has_extra_cfs,
         cfs: RwLock::new(cfs_map),
         cf_names: RwLock::new(cf_names),
         committed_seq: Arc::new(AtomicU64::new(max_seq)),
@@ -261,9 +282,22 @@ pub(crate) fn apply_op_to_memtable(
     seq: SequenceNumber,
 ) -> Result<usize> {
     match op {
-        BatchOp::Put { key, value, .. } => mem.put(&key, &value, seq),
+        BatchOp::Put { key, value, .. } => mem.put_bytes(&key, value, seq),
         BatchOp::Delete { key, .. } => mem.delete(&key, seq),
-        BatchOp::Merge { key, operand, .. } => mem.merge(&key, &operand, seq),
+        BatchOp::Merge { key, operand, .. } => mem.merge_bytes(&key, operand, seq),
         BatchOp::DeleteRange { start, end, .. } => mem.delete_range(&start, &end, seq),
+    }
+}
+
+pub(crate) fn apply_op_ref_to_memtable(
+    mem: &MemTable,
+    op: &BatchOp,
+    seq: SequenceNumber,
+) -> Result<usize> {
+    match op {
+        BatchOp::Put { key, value, .. } => mem.put_bytes(key, value.clone(), seq),
+        BatchOp::Delete { key, .. } => mem.delete(key, seq),
+        BatchOp::Merge { key, operand, .. } => mem.merge_bytes(key, operand.clone(), seq),
+        BatchOp::DeleteRange { start, end, .. } => mem.delete_range(start, end, seq),
     }
 }

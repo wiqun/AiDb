@@ -1,7 +1,7 @@
 {
   "budgets": {
     "README.md": 300,
-    "CONTEXT.md": 300,
+    "GLOSSARY.md": 300,
     "ARCHITECTURE.md": 300,
     "ROADMAP.md": 300,
     "src/*/README.md": 300

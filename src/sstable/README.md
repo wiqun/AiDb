@@ -8,7 +8,7 @@
   - 实现 `SSTable` 文件布局: 前缀压缩 + Restart Points + 可选块内 Hash Index 的 `DataBlock`, 最短分隔键 `IndexBlock`, `MetaBlock` (64B Cache-line Blocked Bloom / `FilterPolicy`, `RangeDel`, `SstProperties`), `MetaIndexBlock` 与带 CRC32C 的 48B `Footer`;
   - 强制所有块携带统一 5B Trailer (`compression_type: 1B` + `masked_crc32c: 4B LE`), 基于压缩后载荷计算校验码并先验校验再解压;
   - 支持零 C 依赖纯 Rust `None`/`Lz4`/`Snappy` 与可选 `Zstd` 按层压缩策略;
-  - 提供 `SSTableBuilder`, `SstFileWriter` (生成 `seq = 0` 外部 SST), `SSTableReader` (支持 `global_seqno` 映射与 `ReadOptions::fill_cache`) 与双向 `SSTableIterator`.
+  - 提供 `SSTableBuilder`, `SstFileWriter` (生成 `seq = 0` 外部 SST), `SSTableReader` (支持 `global_seqno` 映射与 `ReadOptions::fill_cache`), `SstReaderCache` (16 分片 `ArcSwap` 无锁读热路径缓存) 与双向 `SSTableIterator`.
 - **不做什么**:
   - 不决定层间文件归属与压实调度, 不直接修改 `MANIFEST`, 不忽略任何块级校验错误.
 
@@ -20,7 +20,7 @@
 
 - 格式与元数据: `BlockHandle`, `Footer`, `FilterPolicy`, `BlockedBloomFilterPolicy`, `SstProperties`
 - 构建与外部生成: `SSTableBuilderOptions`, `SstBuildOutput`, `SSTableBuilder`, `ExternalSstInfo`, `SstFileWriter`
-- 读取与迭代: `SSTableOpenOptions`, `SstLookup`, `SSTableReader`, `SSTableIterator`
+- 读取与迭代: `SSTableOpenOptions`, `SstLookup`, `SSTableReader`, `SstReaderCache`, `SSTableIterator`
 
 ## 4. 关联决策与契约文档
 

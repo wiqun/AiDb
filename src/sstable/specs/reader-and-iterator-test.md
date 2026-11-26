@@ -12,6 +12,7 @@
 
 - `reader_cache_fill_and_pin_behavior`: 挂载 `BlockCache` 与 `TableCache`, 分别使用 `fill_cache = true` 与 `fill_cache = false` 读取不同块; 验证 `fill_cache = true` 后缓存命中数提升且 `Index`/`Filter` 保持高优 pin, `fill_cache = false` 不写入 `DataBlock` 到缓存.
 - `reader_global_seqno_mapping_in_get_and_iter`: 对 `SstFileWriter` 生成的 `seq = 0` 文件以 `global_seqno = Some(777)` 打开, 验证点查 `read_seq = 500` 返回 `NotFound`, `read_seq = 777` 返回 `Found`; 遍历 `SSTableIterator` 返回的所有条目序列号均为 `777`.
+- `reader_cache_hits_evicts_and_bounds_capacity`: 验证 `SstReaderCache` 重复读取命中同一 `Arc<SSTableReader>` (避免重开), `evict` 精准驱逐过期文件, 以及超容量时触发有界淘汰.
 
 ## 3. 双向迭代器与故障注入测试
 

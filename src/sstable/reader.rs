@@ -192,10 +192,6 @@ impl SSTableReader {
     ) -> Result<SstLookup> {
         let range_del_seq = self.effective_range_del_seq(user_key, read_seq);
 
-        let Some(handle) = self.find_index_block_handle(user_key, read_seq)? else {
-            return Ok(range_del_fallback(range_del_seq));
-        };
-
         if let (Some(policy), Some(filter)) = (&self.filter_policy, &self.filter_data)
             && !policy.key_may_match(user_key, filter)
         {
@@ -204,6 +200,10 @@ impl SSTableReader {
             }
             return Ok(range_del_fallback(range_del_seq));
         }
+
+        let Some(handle) = self.find_index_block_handle(user_key, read_seq)? else {
+            return Ok(range_del_fallback(range_del_seq));
+        };
 
         let data_block = self.read_data_block(handle, read_opts)?;
         if !data_block.hash_may_contain_user_key(user_key) {
@@ -223,9 +223,9 @@ impl SSTableReader {
                 return Ok(SstLookup::Deleted);
             }
             return match extract_value_type(iter.key())? {
-                ValueType::Put => Ok(SstLookup::Found(Bytes::copy_from_slice(iter.value()))),
+                ValueType::Put => Ok(SstLookup::Found(iter.value_bytes())),
                 ValueType::Delete => Ok(SstLookup::Deleted),
-                ValueType::Merge => Ok(SstLookup::Merge(Bytes::copy_from_slice(iter.value()))),
+                ValueType::Merge => Ok(SstLookup::Merge(iter.value_bytes())),
                 ValueType::RangeDelete => Ok(SstLookup::Deleted),
             };
         }

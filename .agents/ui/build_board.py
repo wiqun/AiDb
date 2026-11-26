@@ -252,7 +252,7 @@ def main() -> int:
         "overview": {
             "architecture": arch_md,
             "roadmap": read_text(root / "ROADMAP.md"),
-            "context": read_text(root / "CONTEXT.md"),
+            "glossary": read_text(root / "GLOSSARY.md"),
         },
         "components": components,
         "adrs": collect_adrs(root),

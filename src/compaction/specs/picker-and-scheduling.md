@@ -19,7 +19,7 @@ flowchart TD
   - `base_level = 1`.
 - **动态层目标模式 (`level_compaction_dynamic_level_bytes = true`)**:
   - 自最底层向 `L1` 回推: 最底层目标为 `max(last_level_bytes, max_bytes_for_level_base)`, 逐层除以 `max_bytes_for_level_multiplier`.
-  - 第一个推算目标 `< max_bytes_for_level_base` 的层级之前 (含该层) 若为空, 将首个仍需要容纳数据的层级作为 `base_level`, `L0` 直接向 `base_level` 压实, 跳过中间空层.
+  - 第一个推算目标 `< max_bytes_for_level_base` 的层级之前 (含该层) 若为空, 将首个仍需要容纳数据的层级作为 `base_level`, `L0` 直接向 `base_level` 压实, 跳过中间空层. 无论目标字节如何反推, `base_level` 必须严格钳制满足 `base_level <= first_non_empty_level`, 绝不允许 `L0` 跨越非空中间层直接向更深层压实导致新老版本倒置.
 - **`estimate_pending_compaction_bytes`**: 汇总 `L0` 超出触发阈值部分及各 `L1+` 超出 `targets[level]` 部分的增量字节 (按放大倍数估算待重写总字节), 供 `WriteStall` 监控使用.
 
 ## 2. 多信号评分与选层策略

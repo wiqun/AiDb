@@ -49,8 +49,10 @@ impl MemTable {
     pub fn id(&self) -> u64;
     pub fn log_number(&self) -> u64;
     pub fn put(&self, key: &[u8], value: &[u8], seq: SequenceNumber) -> Result<usize>;
+    pub fn put_bytes(&self, key: &[u8], value: Bytes, seq: SequenceNumber) -> Result<usize>;
     pub fn delete(&self, key: &[u8], seq: SequenceNumber) -> Result<usize>;
     pub fn merge(&self, key: &[u8], operand: &[u8], seq: SequenceNumber) -> Result<usize>;
+    pub fn merge_bytes(&self, key: &[u8], operand: Bytes, seq: SequenceNumber) -> Result<usize>;
     pub fn delete_range(&self, start: &[u8], end: &[u8], seq: SequenceNumber) -> Result<usize>;
     pub fn get(&self, user_key: &[u8], max_seq: SequenceNumber) -> MemLookup;
     pub fn is_frozen(&self) -> bool;

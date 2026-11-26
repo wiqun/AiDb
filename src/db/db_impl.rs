@@ -96,17 +96,20 @@ impl DB {
             )));
         }
 
-        let mut vs = self.inner.version_set.lock();
-        let cf_id = vs.alloc_cf_id();
-        vs.log_and_apply(VersionEdit {
-            created_cfs: vec![CreateColumnFamilyEdit {
-                cf_id,
-                name: name.to_string(),
-                max_levels: options.max_levels,
-            }],
-            ..Default::default()
-        })?;
-        let ver = vs.current_version(cf_id)?;
+        let (cf_id, ver) = {
+            let mut vs = self.inner.version_set.lock();
+            let cf_id = vs.alloc_cf_id();
+            vs.log_and_apply(VersionEdit {
+                created_cfs: vec![CreateColumnFamilyEdit {
+                    cf_id,
+                    name: name.to_string(),
+                    max_levels: options.max_levels,
+                }],
+                ..Default::default()
+            })?;
+            let ver = vs.current_version(cf_id)?;
+            (cf_id, ver)
+        };
         let active_wal = self
             .inner
             .wal
@@ -123,6 +126,7 @@ impl DB {
         ));
         self.inner.cfs.write().insert(cf_id, data);
         self.inner.cf_names.write().insert(name.to_string(), cf_id);
+        self.inner.has_extra_cfs.store(true, Ordering::Release);
         Ok(ColumnFamilyHandle::new(cf_id, name.to_string()))
     }
 
@@ -301,12 +305,18 @@ impl DB {
         cf: &ColumnFamilyHandle,
         keys: &[&[u8]],
     ) -> Result<Vec<Option<Vec<u8>>>> {
-        let cf_data = self
-            .inner
-            .get_cf_data(cf.id())
-            .filter(|c| !c.is_dropped())
-            .ok_or_else(|| Error::ColumnFamilyDropped(cf.id()))?;
-        let sv = cf_data.load_super_version();
+        let sv_owned;
+        let sv = if cf.id() == DEFAULT_CF_ID {
+            self.inner.default_cf.super_version.load()
+        } else {
+            let cf_data = self
+                .inner
+                .get_cf_data(cf.id())
+                .filter(|c| !c.is_dropped())
+                .ok_or_else(|| Error::ColumnFamilyDropped(cf.id()))?;
+            sv_owned = cf_data;
+            sv_owned.super_version.load()
+        };
         let seq = self.inner.committed_seq.load(Ordering::Acquire);
         let env = self.inner.sst_env();
         let mut out = Vec::with_capacity(keys.len());
@@ -364,14 +374,43 @@ impl DB {
             .get_cf_data(cf.id())
             .filter(|c| !c.is_dropped())
             .ok_or_else(|| Error::ColumnFamilyDropped(cf.id()))?;
-        let active_wal = self
+
+        let target_mem_id = self
             .inner
-            .wal
-            .lock()
-            .as_ref()
-            .map_or(0, |w| w.active_file_number());
-        self.inner.freeze_cf_data(&cf_data, active_wal, false);
-        while execute_flush_one(&self.inner, cf.id())? {}
+            .write_thread
+            .run_exclusive(|| self.inner.freeze_cf_data(&cf_data, false))?;
+        if target_mem_id == 0 {
+            return Ok(());
+        }
+
+        loop {
+            if let Some(err) = self.inner.get_bg_error() {
+                return Err(err);
+            }
+            if self.inner.is_shutting_down() {
+                return Err(Error::InvalidState("DB is shutting down".into()));
+            }
+            {
+                let mut st = cf_data.state.lock();
+                if st.last_flushed_mem_id >= target_mem_id
+                    || !st.imm_mems.iter().any(|m| m.id() <= target_mem_id)
+                {
+                    break;
+                }
+                if st.flushing_mem_id.is_some() {
+                    while st.flushing_mem_id.is_some()
+                        && st.last_flushed_mem_id < target_mem_id
+                        && st.imm_mems.iter().any(|m| m.id() <= target_mem_id)
+                        && !self.inner.has_bg_error()
+                        && !self.inner.is_shutting_down()
+                    {
+                        cf_data.flush_cv.wait(&mut st);
+                    }
+                    continue;
+                }
+            }
+            let _ = execute_flush_one(&self.inner, cf.id())?;
+        }
         Ok(())
     }
 
@@ -450,12 +489,19 @@ impl Drop for DB {
     fn drop(&mut self) {
         self.inner.shutting_down.store(true, Ordering::Release);
         self.inner.write_stall.notify_progress();
-        if let Some(mut sched) = self.inner.scheduler.lock().take() {
+        for cf in self.inner.cfs.read().values() {
+            let _st = cf.state.lock();
+            cf.flush_cv.notify_all();
+        }
+        let sched = self.inner.scheduler.lock().take();
+        if let Some(mut sched) = sched {
             sched.shutdown();
         }
-        if let Some(wal) = self.inner.wal.lock().take() {
+        let wal = self.inner.wal.lock().take();
+        if let Some(wal) = wal {
             let _ = wal.close();
         }
-        let _ = self.inner.dir_lock.lock().take();
+        let dir_lock = self.inner.dir_lock.lock().take();
+        drop(dir_lock);
     }
 }

@@ -542,3 +542,218 @@ fn db_multi_instance_shared_resources_and_isolation() {
     );
     let _ = (AtomicBool::new(false), Ordering::Relaxed);
 }
+
+#[test]
+fn regression_bug_01_drop_during_background_flush_no_deadlock() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for round in 0..5 {
+            let dir = TempDir::new().expect("tempdir");
+            let mut cf_opts = ColumnFamilyOptions::for_testing();
+            cf_opts.write_buffer_size = 64 * 1024;
+            let db = DB::open_cf(
+                dir.path(),
+                DbOptions::for_testing(),
+                vec![ColumnFamilyDescriptor::new("default", cf_opts)],
+            )
+            .expect("open");
+            let payload = vec![0xABu8; 80 * 1024];
+            let k = format!("trigger_{round}");
+            db.put(&WriteOptions::default(), k.as_bytes(), &payload)
+                .expect("put");
+            drop(db);
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("drop during background flush must not deadlock");
+}
+
+#[test]
+fn regression_bug_02_compaction_filter_persists_after_reopen_single_and_multi_cf() {
+    // 1. 单 CF: flush + compact_range 过滤后重开不复活
+    let dir1 = TempDir::new().expect("dir1");
+    let mut cf_filter = ColumnFamilyOptions::for_testing();
+    cf_filter.compaction_filter = Some(Arc::new(ZeroDropFilter));
+    {
+        let db = DB::open_cf(
+            dir1.path(),
+            DbOptions::for_testing(),
+            vec![ColumnFamilyDescriptor::new("default", cf_filter.clone())],
+        )
+        .expect("open1");
+        let wo = WriteOptions::default();
+        db.put(&wo, b"keep_1", b"1").expect("put keep");
+        db.put(&wo, b"drop_1", b"0").expect("put drop");
+        db.flush().expect("flush");
+        db.compact_range(None, None).expect("compact");
+    }
+    {
+        let db = DB::open_cf(
+            dir1.path(),
+            DbOptions::for_testing(),
+            vec![ColumnFamilyDescriptor::new("default", cf_filter.clone())],
+        )
+        .expect("reopen1");
+        let ro = ReadOptions::default();
+        assert_eq!(db.get(&ro, b"drop_1").expect("get drop"), None);
+        assert_eq!(
+            db.get(&ro, b"keep_1").expect("get keep"),
+            Some(b"1".to_vec())
+        );
+    }
+
+    // 2. 多 CF: aux 未刷盘钉住旧 WAL, default 过滤后重开 aux 不丢且 default 不复活
+    let dir2 = TempDir::new().expect("dir2");
+    let cfs2 = vec![
+        ColumnFamilyDescriptor::new("default", cf_filter.clone()),
+        ColumnFamilyDescriptor::new("aux", ColumnFamilyOptions::for_testing()),
+    ];
+    {
+        let db = DB::open_cf(dir2.path(), DbOptions::for_testing(), cfs2).expect("open2");
+        let def_cf = db.default_cf_handle();
+        let aux_cf = db.cf_handle("aux").expect("aux");
+        let wo = WriteOptions::default();
+        db.put_cf(&wo, &def_cf, b"keep_m", b"1").expect("put def");
+        db.put_cf(&wo, &def_cf, b"drop_m", b"0")
+            .expect("put def drop");
+        db.put_cf(&wo, &aux_cf, b"aux_k", b"aux_v")
+            .expect("put aux");
+        db.flush_cf(&def_cf).expect("flush def");
+        db.compact_range_cf(&def_cf, None, None)
+            .expect("compact def");
+    }
+    {
+        let cfs_reopen = vec![
+            ColumnFamilyDescriptor::new("default", cf_filter),
+            ColumnFamilyDescriptor::new("aux", ColumnFamilyOptions::for_testing()),
+        ];
+        let db = DB::open_cf(dir2.path(), DbOptions::for_testing(), cfs_reopen).expect("reopen2");
+        let def_cf = db.default_cf_handle();
+        let aux_cf = db.cf_handle("aux").expect("aux");
+        let ro = ReadOptions::default();
+        assert_eq!(db.get_cf(&ro, &def_cf, b"drop_m").expect("def drop"), None);
+        assert_eq!(
+            db.get_cf(&ro, &def_cf, b"keep_m").expect("def keep"),
+            Some(b"1".to_vec())
+        );
+        assert_eq!(
+            db.get_cf(&ro, &aux_cf, b"aux_k").expect("aux"),
+            Some(b"aux_v".to_vec())
+        );
+    }
+}
+
+#[test]
+fn regression_bug_03_concurrent_flush_and_compact_preserves_order() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut db_opts = DbOptions::for_testing();
+    db_opts.max_background_flushes = 2;
+    db_opts.max_background_compactions = 2;
+    let mut cf_opts = ColumnFamilyOptions::for_testing();
+    cf_opts.write_buffer_size = 64 * 1024;
+    cf_opts.level0_compaction_trigger = 2;
+
+    let db = Arc::new(
+        DB::open_cf(
+            dir.path(),
+            db_opts.clone(),
+            vec![ColumnFamilyDescriptor::new("default", cf_opts.clone())],
+        )
+        .expect("open"),
+    );
+
+    let mut handles = Vec::new();
+    for tid in 0..4usize {
+        let db_c = Arc::clone(&db);
+        handles.push(thread::spawn(move || {
+            let mut model = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
+            let wo = WriteOptions::default();
+            for step in 0..120usize {
+                let k_idx = (step * 7 + tid) % 24;
+                let key = format!("t{tid}_k{k_idx:02}").into_bytes();
+                match step % 5 {
+                    0..=2 => {
+                        let val = format!("v_{tid}_{step}_pad_{:0512}", step).into_bytes();
+                        db_c.put(&wo, &key, &val).expect("put");
+                        model.insert(key, val);
+                    }
+                    3 => {
+                        db_c.delete(&wo, &key).expect("del");
+                        model.remove(&key);
+                    }
+                    _ => {
+                        let start = format!("t{tid}_k{:02}", k_idx.min(18)).into_bytes();
+                        let end = format!("t{tid}_k{:02}", k_idx.min(18) + 4).into_bytes();
+                        db_c.delete_range(&wo, &start, &end).expect("dr");
+                        model.retain(|k, _| {
+                            k.as_slice() < start.as_slice() || k.as_slice() >= end.as_slice()
+                        });
+                    }
+                }
+                if step % 23 == 0 {
+                    db_c.flush().expect("flush");
+                }
+                if step % 41 == 0 {
+                    db_c.compact_range(None, None).expect("compact");
+                }
+            }
+            model
+        }));
+    }
+
+    let mut expected = std::collections::BTreeMap::new();
+    for h in handles {
+        expected.extend(h.join().expect("join"));
+    }
+
+    let verify = |target: &DB| {
+        let ro = ReadOptions::default();
+        let mut it = target.iter(ro.clone()).expect("iter");
+        it.seek_to_first();
+        let mut actual = std::collections::BTreeMap::new();
+        while it.valid() {
+            actual.insert(it.key().to_vec(), it.value().to_vec());
+            it.next();
+        }
+        it.status().expect("status");
+        assert_eq!(actual, expected);
+    };
+
+    verify(&db);
+    drop(db);
+    let reopened = DB::open_cf(
+        dir.path(),
+        db_opts,
+        vec![ColumnFamilyDescriptor::new("default", cf_opts)],
+    )
+    .expect("reopen");
+    verify(&reopened);
+}
+
+#[test]
+fn regression_open_db_advances_wal_number_past_crash_wal() {
+    let dir = TempDir::new().expect("tempdir");
+    let wo_sync = WriteOptions {
+        sync: true,
+        ..WriteOptions::default()
+    };
+
+    {
+        let db1 = DB::open(dir.path(), DbOptions::for_testing()).expect("open 1");
+        db1.put(&wo_sync, b"k1", b"v1").expect("put k1");
+        drop(db1.inner().dir_lock.lock().take());
+        std::mem::forget(db1);
+    }
+    {
+        let db2 = DB::open(dir.path(), DbOptions::for_testing()).expect("open 2");
+        db2.put(&wo_sync, b"k2", b"v2").expect("put k2");
+        drop(db2.inner().dir_lock.lock().take());
+        std::mem::forget(db2);
+    }
+
+    let db3 = DB::open(dir.path(), DbOptions::for_testing()).expect("open 3");
+    let ro = ReadOptions::default();
+    assert_eq!(db3.get(&ro, b"k1").expect("k1"), Some(b"v1".to_vec()));
+    assert_eq!(db3.get(&ro, b"k2").expect("k2"), Some(b"v2".to_vec()));
+}
