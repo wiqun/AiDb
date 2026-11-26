@@ -5,8 +5,8 @@
 ## 1. 职责边界
 
 - **做什么**:
-  - 实现 `SSTable` 文件布局: 前缀压缩 + Restart Points + 可选块内 Hash Index 的 `DataBlock`, 最短分隔键 `IndexBlock`, `MetaBlock` (64B Cache-line Blocked Bloom / `FilterPolicy`, `RangeDel`, 增强 `SstProperties`), `MetaIndexBlock` 与带 CRC32C 的 48B `Footer`;
-  - 强制所有块携带统一 5B Trailer (`compression_type: 1B` + `crc32c: 4B LE`), 基于压缩后载荷计算校验码并先验校验再解压;
+  - 实现 `SSTable` 文件布局: 前缀压缩 + Restart Points + 可选块内 Hash Index 的 `DataBlock`, 最短分隔键 `IndexBlock`, `MetaBlock` (64B Cache-line Blocked Bloom / `FilterPolicy`, `RangeDel`, `SstProperties`), `MetaIndexBlock` 与带 CRC32C 的 48B `Footer`;
+  - 强制所有块携带统一 5B Trailer (`compression_type: 1B` + `masked_crc32c: 4B LE`), 基于压缩后载荷计算校验码并先验校验再解压;
   - 支持零 C 依赖纯 Rust `None`/`Lz4`/`Snappy` 与可选 `Zstd` 按层压缩策略;
   - 提供 `SSTableBuilder`, `SstFileWriter` (生成 `seq = 0` 外部 SST), `SSTableReader` (支持 `global_seqno` 映射与 `ReadOptions::fill_cache`) 与双向 `SSTableIterator`.
 - **不做什么**:
@@ -18,10 +18,13 @@
 
 ## 3. 核心对外抽象
 
-- 读写构建: `SSTableBuilder`, `SstFileWriter`, `SSTableReader`, `SSTableIterator`
-- 元数据与过滤: `Footer`, `BlockHandle`, `SstProperties`, `FilterPolicy`, `BlockedBloomFilter`
+- 格式与元数据: `BlockHandle`, `Footer`, `FilterPolicy`, `BlockedBloomFilterPolicy`, `SstProperties`
+- 构建与外部生成: `SSTableBuilderOptions`, `SstBuildOutput`, `SSTableBuilder`, `ExternalSstInfo`, `SstFileWriter`
+- 读取与迭代: `SSTableOpenOptions`, `SstLookup`, `SSTableReader`, `SSTableIterator`
 
-## 4. 关联决策与契约状态
+## 4. 关联决策与契约文档
 
 - 关联决策: [ADR-0004](../../.agents/adr/0004-sstable-storage-format.md), [ADR-0006](../../.agents/adr/0006-superversion-cache-and-group-commit.md).
-- 组件契约状态: 契约文档 `src/sstable/specs/` 与白盒测试待组件契约阶段补齐.
+- 格式与块级存储: [format-and-block](./specs/format-and-block.md) | [白盒测试](./specs/format-and-block-test.md)
+- 构建与外部生成: [builder-and-writer](./specs/builder-and-writer.md) | [白盒测试](./specs/builder-and-writer-test.md)
+- 读取与双向迭代: [reader-and-iterator](./specs/reader-and-iterator.md) | [白盒测试](./specs/reader-and-iterator-test.md)

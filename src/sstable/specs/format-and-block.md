@@ -1,0 +1,58 @@
+# 格式与块级存储契约
+
+定义 `sstable` 的物理文件布局, 统一 5B Trailer 与按层压缩策略, 前缀压缩 `DataBlock` (含可选块内 Hash Index), 最短分隔键 `IndexBlock`, 64B Cache-line `BlockedBloomFilterPolicy`, `RangeDel` 与 `SstProperties` 元数据编码.
+
+## 1. 文件物理布局与 48B Footer
+
+SST 文件自低偏移向高偏移依次布局为:
+
+```mermaid
+flowchart LR
+  Data["Data Blocks"] --> Meta["Meta Blocks (Filter / RangeDel / Properties)"]
+  Meta --> MetaIdx["MetaIndex Block"]
+  MetaIdx --> Index["Index Block"]
+  Index --> Footer["48B Footer (Magic + CRC32C)"]
+```
+
+- `BlockHandle { offset: u64, size: u64 }`: 仅记录逻辑块载荷长度 `size`, 不包含块尾 5B Trailer; 物理占用的总字节数为 `size + 5`. 编解码采用 `varint64(offset) + varint64(size)`.
+- `Footer` (固定 48 字节, `FOOTER_ENCODED_LENGTH = 48`):
+  - `[0..20]`: `metaindex_handle` (`BlockHandle` varint 编码);
+  - `[20..40]`: `index_handle` (`BlockHandle` varint 编码), 不足部分补 `0x00`;
+  - `[40..44]`: `masked_crc32c(&buf[0..40])` (4B little-endian);
+  - `[44..52]`? 不, 48B 布局为: `[0..36]` 存放 `metaindex_handle` + `index_handle` 及其 zero-padding (`36B`, 足够容纳两个最大 20B varint 句柄), `[36..40]` 存放 `masked_crc32c(&buf[0..36])` (4B LE), `[40..48]` 存放 8B Magic `b"AIDBSST1"` (`0x3154_5353_4244_4941` LE).
+  - 读取校验顺序: 确认文件长度 `>= 48`, 校验末尾 8B Magic, 校验 `[36..40]` CRC32C, 再解码两个 `BlockHandle`.
+
+## 2. 统一 5B Trailer 与块级压缩
+
+所有物理块 (`DataBlock`, `MetaBlock`, `MetaIndexBlock`, `IndexBlock`) 共享同一套 5B Trailer 格式:
+- 物理布局: `[compressed_payload: N bytes][compression_type: 1 byte][masked_crc32c: 4 bytes LE]`.
+- CRC32C 计算范围覆盖 `compressed_payload` 与 `compression_type` 共 `N + 1` 字节, 并使用 `masked_crc32c` 掩码存储.
+- **先验校验再解压**: 读取块时若 `verify_checksums = true`, 必须先计算 `compressed_payload + compression_type` 的 CRC32C 并比对 Trailer; 校验失败直接返回 `Error::Corruption`, 严禁把损坏字节送入解压器.
+- 压缩算法映射 (`CompressionType`):
+  - `None (0)`: 原样存储.
+  - `Lz4 (1)`: 使用 `lz4_flex::block::compress_prepend_size` / `decompress_size_prepended`.
+  - `Snappy (2)`: 使用 `snap::raw::Encoder` / `Decoder`.
+  - `Zstd (3)`: 仅在启用 `zstd` feature 时可用; 未启用时 `CompressionType::validate_supported()` 或读写路径返回 `Error::InvalidArgument`.
+- 压缩回退策略: 若配置了压缩算法但压缩后字节长度 `>= raw_payload.len()`, 构建阶段自动回退为 `CompressionType::None` 存储, 并在 Trailer 写入 `0`.
+
+## 3. DataBlock 前缀压缩与可选块内 Hash Index
+
+- **条目编码**: 每条 KV 对编码为 `[shared: varint32][non_shared: varint32][val_len: varint32][key_delta][value]`.
+- **Restart Points**:
+  - 每隔 `restart_interval` 条记录写入一个完整 `shared = 0` 条目并记录其块内字节偏移 `u32` (LE).
+  - 块尾固定格式: `[restarts: u32 LE * num_restarts][num_restarts_and_flags: u32 LE]`.
+- **可选块内 Hash Index**:
+  - `num_restarts_and_flags` 编码规则: 当启用 Hash Index 时最高位 `1 << 31` (`HASH_INDEX_BIT`) 置位, 低 31 位为 `num_restarts`; 未启用时为纯 `num_restarts`.
+  - 若开启 `enable_block_hash_index` 且 `num_restarts <= 253` (保留 `254 = EMPTY_BUCKET`, `255 = COLLISION_BUCKET`), 在 `restarts` 数组前追加 `[buckets: u8 * num_buckets][num_buckets: u8]` (按条目 `user_key` 哈希, 负载因子约 0.75).
+  - **多版本安全约束**: Hash 桶记录的是该 `user_key` 首次出现对应的 restart index (`0..=252`). 若同一 `user_key` 存在多个版本跨越多 restart, 查找定位到桶记录的 restart 后仍向后顺序扫描直到遇到更大 `user_key` 或命中目标 `InternalKey`. 桶为 `COLLISION_BUCKET (255)` 时自动退化为在 `restarts` 上二分查找.
+
+## 4. IndexBlock, FilterPolicy 与元数据块
+
+- **IndexBlock**: 每条索引记录以当前 `DataBlock` 的 `last_key` 与下一 `DataBlock` 的 `first_key` 构造 `find_shortest_separator` 作为键, 值为 `BlockHandle` 编码. 最后一块使用 `find_short_successor`. 分隔键保留完整 `InternalKey` 结构 (`user_key` 缩短 + `u64::MAX` 序列标签, 不丢失边界语义).
+- **FilterPolicy 与 BlockedBloomFilterPolicy**:
+  - `FilterPolicy` trait 定义 `name(&self) -> &str`, `create_filter(&self, user_keys: &[&[u8]]) -> Vec<u8>`, `key_may_match(&self, user_key: &[u8], filter: &[u8]) -> bool`.
+  - `BlockedBloomFilterPolicy`: 按 64B (512-bit) cache-line 分块, 默认 `bits_per_key = 10` (`num_probes = 6`). 通过一次 double-hashing 选定单个 64B block, 全部探测位均落在同一 cache-line 内. 尾字节记录 `num_probes` (`1..=30`) 与块数信息.
+- **MetaIndexBlock & 元数据块**:
+  - Filter 块键名: `"filter.<policy_name>"`, 如 `"filter.aidb.BlockedBloom"`.
+  - RangeDel 块键名: `"aidb.range_del"`, 顺序编码若干 `(start_user_key, end_user_key, sequence)` `RangeTombstone`.
+  - Properties 块键名: `"aidb.properties"`, 编码 `SstProperties` (`cf_id`, `num_entries`, `num_deletions`, `num_merges`, `num_range_deletions`, `raw_key_size`, `raw_value_size`, `data_size`, `index_size`, `filter_size`, `creation_time`, `oldest_key_time`, `smallest_seqno`, `largest_seqno`, `filter_policy_name`, `compression_name`).

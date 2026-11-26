@@ -1,0 +1,47 @@
+# SSTable 构建与外部文件生成契约
+
+定义在线落盘构建器 `SSTableBuilder` 与离线外部 SST 生成器 `SstFileWriter` 的写入约束, 元数据统计, 区间边界扩张及落盘持久性保证.
+
+## 1. SSTableBuilderOptions 与输出描述
+
+- `SSTableBuilderOptions`:
+  - `cf_id: u32`: 所属列族 ID.
+  - `block_size: usize` (默认 4096): `DataBlock` 目标未压缩大小阈值.
+  - `block_restart_interval: usize` (默认 16): Restart 间隔.
+  - `enable_block_hash_index: bool` (默认 `true`): 是否为 `restarts <= 253` 的块生成块内 Hash Index.
+  - `compression: CompressionType` (默认 `CompressionType::Lz4`): 数据块压缩算法.
+  - `filter_policy: Option<Arc<dyn FilterPolicy>>` (默认 `Some(Arc::new(BlockedBloomFilterPolicy::default()))`): 过滤器策略.
+  - `creation_time: u64`, `oldest_key_time: u64`: 秒级时间戳.
+- `SstBuildOutput`:
+  - `file_size: u64`: 落盘总字节数.
+  - `num_entries: u64`: 数据条目数.
+  - `smallest_key: Option<Bytes>`, `largest_key: Option<Bytes>`: 覆盖点键与 `RangeTombstone` 端点的全局最小/最大 `InternalKey`.
+  - `smallest_seqno: SequenceNumber`, `largest_seqno: SequenceNumber`: 覆盖的最大/最小序列号.
+  - `properties: SstProperties`: 完整元数据摘要.
+
+## 2. SSTableBuilder 写入契约与约束
+
+```mermaid
+stateDiagram-v2
+  [*] --> Building
+  Building --> Building : add(internal_key, value) / add_range_tombstone
+  Building --> Finished : finish()
+  Building --> Abandoned : abandon()
+```
+
+- **严格递增键序校验**: `add(&mut self, internal_key: &[u8], value: &[u8]) -> Result<()>` 必须校验 `internal_key` 长度合法 (`>= 8`), 且严格大于上一条已写入的 `internal_key` (`compare_internal_key(last, current) == Ordering::Less`). 违反顺序或重复键立即返回 `Error::InvalidArgument`.
+- **状态机保护**: 仅 `Building` 状态允许 `add`, `add_range_tombstone`, `finish` 与 `abandon`; 已完成或已废弃后再次调用上述方法返回 `Error::InvalidState`.
+- **块切分与刷写**: 每次 `add` 将当前 `user_key` 录入 Filter 构建器, 并更新 `num_entries`, `num_deletions` / `num_merges`, `raw_key_size`, `raw_value_size`, `smallest_seqno` / `largest_seqno`. 当 `current_data_block.estimated_size() >= options.block_size` 时刷写当前 `DataBlock`, 并基于上一块 `last_key` 与本块新键计算最短分隔键写入 `IndexBlock`.
+- **RangeTombstone 边界扩张**: `add_range_tombstone(&mut self, tombstone: RangeTombstone) -> Result<()>` 校验 `tombstone.start < tombstone.end`, 更新 `num_range_deletions`, 并使用 `(start, tombstone.sequence, ValueType::RangeDelete)` 与 `(end, MAX_SEQUENCE, ValueType::RangeDelete)` 扩张 `smallest_key` / `largest_key` 与 seqno 范围, 确保版本范围索引绝不遗漏区间墓碑.
+- **`finish(mut self) -> Result<SstBuildOutput>`**:
+  1. 刷写残留 `DataBlock`;
+  2. 写入 `Filter` 元数据块 (若配置 `filter_policy` 且至少有一个 key), `RangeDel` 元数据块 (若有墓碑), `SstProperties` 元数据块;
+  3. 写入 `MetaIndexBlock` 与 `IndexBlock`, 写入 48B `Footer`;
+  4. 调用 `writer.flush()` 与 `writer.sync_all()`, 返回 `SstBuildOutput`.
+
+## 3. SstFileWriter 外部 SST 生成
+
+- `SstFileWriter` 封装 `SSTableBuilder`, 面向外部批量导入 (`IngestExternalFile`):
+  - 提供 `put(&mut self, user_key: &[u8], value: &[u8]) -> Result<()>` 与 `delete(&mut self, user_key: &[u8]) -> Result<()>`, 强制将 `SequenceNumber` 固定为 `0`, 并检查 `user_key` 严格递增.
+  - `finish(self) -> Result<ExternalSstInfo>` 返回文件路径, `file_size`, `num_entries`, `smallest_user_key`, `largest_user_key` 及 `properties`.
+  - 生成的文件可供 `SSTableReader` 通过 `global_seqno` 映射透明读取.

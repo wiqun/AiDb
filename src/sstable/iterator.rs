@@ -1,0 +1,366 @@
+//! `'static` 生命周期的双向 `SSTableIterator`.
+
+use std::sync::Arc;
+
+use crate::common::{Error, InternalIterator, ReadOptions, Result};
+use crate::sstable::block::BlockIterator;
+use crate::sstable::format::{BlockHandle, clone_error};
+use crate::sstable::reader::SSTableReader;
+
+/// SSTable 双向有序内部迭代器.
+pub struct SSTableIterator {
+    reader: Arc<SSTableReader>,
+    read_opts: ReadOptions,
+    index_iter: BlockIterator,
+    data_iter: Option<BlockIterator>,
+    current_handle: Option<BlockHandle>,
+    err: Option<Error>,
+}
+
+impl SSTableIterator {
+    pub(crate) fn new(reader: Arc<SSTableReader>, read_opts: ReadOptions) -> Self {
+        let index_iter = reader.index_block().iter(true, None);
+        Self {
+            reader,
+            read_opts,
+            index_iter,
+            data_iter: None,
+            current_handle: None,
+            err: None,
+        }
+    }
+
+    fn clear_data_iter(&mut self) {
+        self.data_iter = None;
+        self.current_handle = None;
+    }
+
+    fn set_error(&mut self, err: Error) {
+        self.err = Some(err);
+        self.clear_data_iter();
+    }
+
+    fn init_data_block(&mut self) -> bool {
+        if !self.index_iter.valid() {
+            if let Err(e) = self.index_iter.status() {
+                self.set_error(e);
+            } else {
+                self.clear_data_iter();
+            }
+            return false;
+        }
+        let handle = match BlockHandle::decode_from(self.index_iter.value()) {
+            Ok((h, _)) => h,
+            Err(e) => {
+                self.set_error(e);
+                return false;
+            }
+        };
+        if self.current_handle == Some(handle) && self.data_iter.is_some() {
+            return true;
+        }
+        match self.reader.read_data_block(handle, &self.read_opts) {
+            Ok(block) => {
+                self.current_handle = Some(handle);
+                self.data_iter = Some(block.iter(true, self.reader.global_seqno()));
+                true
+            }
+            Err(e) => {
+                self.set_error(e);
+                false
+            }
+        }
+    }
+
+    fn skip_empty_data_blocks_forward(&mut self) {
+        loop {
+            if let Some(di) = &self.data_iter
+                && di.valid()
+            {
+                return;
+            }
+            if let Some(di) = &self.data_iter
+                && let Err(e) = di.status()
+            {
+                self.set_error(e);
+                return;
+            }
+            if !self.index_iter.valid() {
+                self.clear_data_iter();
+                return;
+            }
+            self.index_iter.next();
+            if !self.init_data_block() {
+                return;
+            }
+            if let Some(di) = &mut self.data_iter {
+                di.seek_to_first();
+            }
+        }
+    }
+
+    fn skip_empty_data_blocks_backward(&mut self) {
+        loop {
+            if let Some(di) = &self.data_iter
+                && di.valid()
+            {
+                return;
+            }
+            if let Some(di) = &self.data_iter
+                && let Err(e) = di.status()
+            {
+                self.set_error(e);
+                return;
+            }
+            if !self.index_iter.valid() {
+                self.clear_data_iter();
+                return;
+            }
+            self.index_iter.prev();
+            if !self.init_data_block() {
+                return;
+            }
+            if let Some(di) = &mut self.data_iter {
+                di.seek_to_last();
+            }
+        }
+    }
+}
+
+impl InternalIterator for SSTableIterator {
+    fn valid(&self) -> bool {
+        self.err.is_none() && self.data_iter.as_ref().is_some_and(InternalIterator::valid)
+    }
+
+    fn seek_to_first(&mut self) {
+        self.err = None;
+        self.index_iter.seek_to_first();
+        if self.init_data_block()
+            && let Some(di) = &mut self.data_iter
+        {
+            di.seek_to_first();
+        }
+        self.skip_empty_data_blocks_forward();
+    }
+
+    fn seek_to_last(&mut self) {
+        self.err = None;
+        self.index_iter.seek_to_last();
+        if self.init_data_block()
+            && let Some(di) = &mut self.data_iter
+        {
+            di.seek_to_last();
+        }
+        self.skip_empty_data_blocks_backward();
+    }
+
+    fn seek(&mut self, target: &[u8]) {
+        self.err = None;
+        self.index_iter.seek(target);
+        if self.init_data_block()
+            && let Some(di) = &mut self.data_iter
+        {
+            di.seek(target);
+        }
+        self.skip_empty_data_blocks_forward();
+    }
+
+    fn seek_for_prev(&mut self, target: &[u8]) {
+        self.err = None;
+        self.index_iter.seek(target);
+        if self.init_data_block() {
+            if let Some(di) = &mut self.data_iter {
+                di.seek_for_prev(target);
+            }
+            if self.data_iter.as_ref().is_none_or(|d| !d.valid()) {
+                self.skip_empty_data_blocks_backward();
+            }
+        } else if self.err.is_none() {
+            self.seek_to_last();
+        }
+    }
+
+    fn next(&mut self) {
+        if !self.valid() {
+            return;
+        }
+        if let Some(di) = &mut self.data_iter {
+            di.next();
+        }
+        self.skip_empty_data_blocks_forward();
+    }
+
+    fn prev(&mut self) {
+        if !self.valid() {
+            return;
+        }
+        if let Some(di) = &mut self.data_iter {
+            di.prev();
+        }
+        self.skip_empty_data_blocks_backward();
+    }
+
+    fn key(&self) -> &[u8] {
+        self.data_iter.as_ref().map_or(&[], InternalIterator::key)
+    }
+
+    fn value(&self) -> &[u8] {
+        self.data_iter.as_ref().map_or(&[], InternalIterator::value)
+    }
+
+    fn status(&self) -> Result<()> {
+        if let Some(e) = &self.err {
+            return Err(clone_error(e));
+        }
+        self.index_iter.status()?;
+        if let Some(di) = &self.data_iter {
+            di.status()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::common::{
+        FaultFs, FaultRule, FileSystem, PosixFs, ValueType, encode_internal_key, extract_sequence,
+        extract_user_key,
+    };
+    use crate::sstable::builder::{SSTableBuilder, SSTableBuilderOptions, SstFileWriter};
+    use crate::sstable::reader::SSTableOpenOptions;
+
+    #[test]
+    fn iterator_bidirectional_multi_block_traversal() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("multi.sst");
+        let fs = PosixFs;
+        let writer = fs.create_writable(&path).expect("open");
+        let mut builder = SSTableBuilder::new(
+            writer,
+            SSTableBuilderOptions {
+                block_size: 96,
+                block_restart_interval: 4,
+                ..SSTableBuilderOptions::default()
+            },
+        )
+        .expect("builder");
+
+        let mut expected = Vec::new();
+        for i in 0..80u32 {
+            let k = encode_internal_key(
+                format!("key-{i:04}").as_bytes(),
+                1000 - u64::from(i),
+                ValueType::Put,
+            );
+            let v = format!("value-payload-{i:04}").into_bytes();
+            builder.add(&k, &v).expect("add");
+            expected.push((k, v));
+        }
+        builder.finish().expect("finish");
+
+        let reader = SSTableReader::open(&fs, &path, SSTableOpenOptions::default()).expect("open");
+        let mut iter = reader.iter(ReadOptions::default());
+
+        iter.seek_to_first();
+        for (k, v) in &expected {
+            assert!(iter.valid());
+            assert_eq!(iter.key(), k.as_slice());
+            assert_eq!(iter.value(), v.as_slice());
+            iter.next();
+        }
+        assert!(!iter.valid());
+        iter.status().expect("forward ok");
+
+        iter.seek_to_last();
+        for (k, v) in expected.iter().rev() {
+            assert!(iter.valid());
+            assert_eq!(iter.key(), k.as_slice());
+            assert_eq!(iter.value(), v.as_slice());
+            iter.prev();
+        }
+        assert!(!iter.valid());
+        iter.status().expect("backward ok");
+
+        let target = encode_internal_key(b"key-0037", 9999, ValueType::Put);
+        iter.seek(&target);
+        assert!(iter.valid());
+        assert_eq!(extract_user_key(iter.key()), b"key-0037");
+        iter.prev();
+        assert!(iter.valid());
+        assert_eq!(extract_user_key(iter.key()), b"key-0036");
+        iter.next();
+        assert!(iter.valid());
+        assert_eq!(extract_user_key(iter.key()), b"key-0037");
+
+        let between = encode_internal_key(b"key-0037-mid", 1, ValueType::Put);
+        iter.seek_for_prev(&between);
+        assert!(iter.valid());
+        assert_eq!(extract_user_key(iter.key()), b"key-0037");
+    }
+
+    #[test]
+    fn reader_global_seqno_mapping_in_iter() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("gseq.sst");
+        let fs = PosixFs;
+        let mut writer =
+            SstFileWriter::open(&fs, &path, SSTableBuilderOptions::default()).expect("open");
+        for i in 0..20u32 {
+            writer
+                .put(format!("g-{i:03}").as_bytes(), b"val")
+                .expect("put");
+        }
+        writer.finish().expect("finish");
+
+        let reader = SSTableReader::open(
+            &fs,
+            &path,
+            SSTableOpenOptions {
+                global_seqno: Some(777),
+                ..SSTableOpenOptions::default()
+            },
+        )
+        .expect("open");
+        let mut iter = reader.iter(ReadOptions::default());
+        iter.seek_to_first();
+        let mut count = 0usize;
+        while iter.valid() {
+            assert_eq!(extract_sequence(iter.key()).expect("seq"), 777);
+            count += 1;
+            iter.next();
+        }
+        assert_eq!(count, 20);
+        iter.status().expect("ok");
+    }
+
+    #[test]
+    fn iterator_fault_fs_propagation() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("fault_iter.sst");
+        let posix = Arc::new(PosixFs);
+        let writer = posix.create_writable(&path).expect("open");
+        let mut builder =
+            SSTableBuilder::new(writer, SSTableBuilderOptions::default()).expect("builder");
+        builder
+            .add(&encode_internal_key(b"a", 1, ValueType::Put), b"val")
+            .expect("add");
+        builder.finish().expect("finish");
+
+        let fault_fs = FaultFs::new(posix);
+        let reader =
+            SSTableReader::open(&fault_fs, &path, SSTableOpenOptions::default()).expect("open");
+
+        fault_fs.set_rules(vec![FaultRule::InjectReadCorruption {
+            path_prefix: path.clone(),
+            offset: 0,
+            xor_mask: 0xff,
+        }]);
+        let mut iter = reader.iter(ReadOptions::default());
+        iter.seek_to_first();
+        assert!(!iter.valid());
+        assert!(matches!(iter.status(), Err(Error::Corruption(_))));
+    }
+}
