@@ -1,0 +1,25 @@
+[package]
+name = "aidb"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Pure synchronous embedded LSM-Tree storage engine in Rust"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+zstd = []
+
+[dependencies]
+bytes = { version = "1", features = ["serde"] }
+crc32c = "0.6"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+
+[lints.clippy]
+all = "warn"
