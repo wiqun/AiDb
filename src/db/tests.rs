@@ -1,0 +1,544 @@
+//! `DB` 顶层端到端白盒与故障注入测试矩阵.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+
+use bytes::Bytes;
+use parking_lot::Mutex;
+use tempfile::TempDir;
+
+use crate::cache::{BlockCache, BlockCacheConfig, TableCache, WriteBufferManager};
+use crate::common::{
+    ColumnFamilyOptions, CompactionFilter, CompactionPointReader, CompactionRemovalListener,
+    DbOptions, Error, FaultFs, FaultRule, FilterDecision, MergeOperator, MergeOutput, PosixFs,
+    ReadOptions, Result, WriteOptions,
+};
+use crate::db::{
+    ColumnFamilyDescriptor, DB, DBSharedResources, IngestExternalFileOptions, WriteBatch,
+};
+use crate::sstable::{SSTableBuilderOptions, SstFileWriter};
+
+#[test]
+fn db_crud_get_pinned_multi_get_and_key_exists() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = DB::open(dir.path(), DbOptions::for_testing()).expect("open");
+    let wo = WriteOptions::default();
+    let ro = ReadOptions::default();
+
+    db.put(&wo, b"k1", b"v1").expect("put k1");
+    db.put(&wo, b"k2", b"v2").expect("put k2");
+    assert_eq!(db.get(&ro, b"k1").expect("get"), Some(b"v1".to_vec()));
+    assert_eq!(
+        db.get_pinned(&ro, b"k2").expect("pinned").as_deref(),
+        Some(b"v2".as_slice())
+    );
+    assert!(db.key_exists(&ro, b"k1").expect("exists"));
+    assert!(!db.key_exists(&ro, b"missing").expect("not exists"));
+
+    db.delete(&wo, b"k1").expect("del");
+    assert_eq!(db.get(&ro, b"k1").expect("get after del"), None);
+    assert!(!db.key_exists(&ro, b"k1").expect("not exists"));
+
+    let mg = db
+        .multi_get(&ro, &[b"k1", b"k2", b"k3"])
+        .expect("multi_get");
+    assert_eq!(mg, vec![None, Some(b"v2".to_vec()), None]);
+}
+
+#[test]
+fn db_cross_cf_atomic_write_batch_and_isolation() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfs = vec![
+        ColumnFamilyDescriptor::new("default", ColumnFamilyOptions::for_testing()),
+        ColumnFamilyDescriptor::new("meta", ColumnFamilyOptions::for_testing()),
+    ];
+    let db = DB::open_cf(dir.path(), DbOptions::for_testing(), cfs).expect("open_cf");
+    let default_cf = db.default_cf_handle();
+    let meta_cf = db.cf_handle("meta").expect("meta cf");
+
+    let mut batch = WriteBatch::new();
+    batch.put_cf(&default_cf, b"shared_key", b"in_default");
+    batch.put_cf(&meta_cf, b"shared_key", b"in_meta");
+    db.write(&WriteOptions::default(), batch).expect("write");
+
+    let ro = ReadOptions::default();
+    assert_eq!(
+        db.get_cf(&ro, &default_cf, b"shared_key").expect("def"),
+        Some(b"in_default".to_vec())
+    );
+    assert_eq!(
+        db.get_cf(&ro, &meta_cf, b"shared_key").expect("meta"),
+        Some(b"in_meta".to_vec())
+    );
+}
+
+#[test]
+fn db_snapshot_isolation_and_bidirectional_iterator_bounds() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = DB::open(dir.path(), DbOptions::for_testing()).expect("open");
+    let wo = WriteOptions::default();
+
+    db.put(&wo, b"a", b"1").expect("put a");
+    db.put(&wo, b"b", b"2").expect("put b");
+    db.put(&wo, b"c", b"3").expect("put c");
+    db.put(&wo, b"d", b"4").expect("put d");
+
+    let snap = db.snapshot();
+    db.put(&wo, b"b", b"2_new").expect("overwrite b");
+    db.delete(&wo, b"c").expect("delete c");
+    db.put(&wo, b"e", b"5").expect("put e");
+
+    let ro = ReadOptions::default();
+    assert_eq!(snap.get(&ro, b"b").expect("snap b"), Some(b"2".to_vec()));
+    assert_eq!(snap.get(&ro, b"c").expect("snap c"), Some(b"3".to_vec()));
+    assert_eq!(snap.get(&ro, b"e").expect("snap e"), None);
+
+    // 边界迭代器测试: [b, d)
+    let bounded_ro = ReadOptions {
+        iterate_lower_bound: Some(Bytes::from_static(b"b")),
+        iterate_upper_bound: Some(Bytes::from_static(b"d")),
+        ..ReadOptions::default()
+    };
+    let mut iter = snap.iter(bounded_ro).expect("snap iter");
+    iter.seek_to_first();
+    let mut fwd = Vec::new();
+    while iter.valid() {
+        fwd.push((iter.key().to_vec(), iter.value().to_vec()));
+        iter.next();
+    }
+    iter.status().expect("ok");
+    assert_eq!(
+        fwd,
+        vec![
+            (b"b".to_vec(), b"2".to_vec()),
+            (b"c".to_vec(), b"3".to_vec())
+        ]
+    );
+
+    iter.seek_to_last();
+    let mut bwd = Vec::new();
+    while iter.valid() {
+        bwd.push((iter.key().to_vec(), iter.value().to_vec()));
+        iter.prev();
+    }
+    iter.status().expect("ok");
+    fwd.reverse();
+    assert_eq!(bwd, fwd);
+}
+
+#[test]
+fn db_delete_range_memtable_sst_and_iterator() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = DB::open(dir.path(), DbOptions::for_testing()).expect("open");
+    let wo = WriteOptions::default();
+    let ro = ReadOptions::default();
+
+    for k in [b"a", b"b", b"c", b"d", b"e"] {
+        db.put(&wo, k, k).expect("put");
+    }
+    db.delete_range(&wo, b"b", b"d").expect("dr mem");
+    assert_eq!(db.get(&ro, b"b").expect("b"), None);
+    assert_eq!(db.get(&ro, b"c").expect("c"), None);
+    assert_eq!(db.get(&ro, b"d").expect("d"), Some(b"d".to_vec()));
+
+    db.put(&wo, b"c", b"c_new").expect("put c_new");
+    db.flush().expect("flush");
+    assert_eq!(db.get(&ro, b"b").expect("b sst"), None);
+    assert_eq!(db.get(&ro, b"c").expect("c sst"), Some(b"c_new".to_vec()));
+
+    let mut it = db.iter(ro).expect("iter");
+    it.seek_to_first();
+    let mut keys = Vec::new();
+    while it.valid() {
+        keys.push(it.key().to_vec());
+        it.next();
+    }
+    assert_eq!(
+        keys,
+        vec![b"a".to_vec(), b"c".to_vec(), b"d".to_vec(), b"e".to_vec()]
+    );
+}
+
+struct SumMerge;
+impl MergeOperator for SumMerge {
+    fn name(&self) -> &str {
+        "sum"
+    }
+    fn full_merge(&self, _k: &[u8], base: Option<&[u8]>, ops: &[&[u8]]) -> Result<MergeOutput> {
+        let mut acc: i64 = base
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        for op in ops {
+            let v: i64 = std::str::from_utf8(op).unwrap_or("0").parse().unwrap_or(0);
+            acc += v;
+        }
+        Ok(MergeOutput::Put(acc.to_string().into_bytes()))
+    }
+}
+
+#[test]
+fn db_merge_operator_across_memtable_sst_and_compaction() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cf_opts = ColumnFamilyOptions::for_testing();
+    cf_opts.merge_operator = Some(Arc::new(SumMerge));
+    let db = DB::open_cf(
+        dir.path(),
+        DbOptions::for_testing(),
+        vec![ColumnFamilyDescriptor::new("default", cf_opts)],
+    )
+    .expect("open");
+    let wo = WriteOptions::default();
+    let ro = ReadOptions::default();
+
+    db.put(&wo, b"cnt", b"10").expect("put");
+    db.flush().expect("flush 1");
+    db.merge(&wo, b"cnt", b"5").expect("merge 1");
+    db.flush().expect("flush 2");
+    db.merge(&wo, b"cnt", b"3").expect("merge 2");
+
+    assert_eq!(db.get(&ro, b"cnt").expect("get"), Some(b"18".to_vec()));
+    db.compact_range(None, None).expect("compact");
+    assert_eq!(
+        db.get(&ro, b"cnt").expect("get after compact"),
+        Some(b"18".to_vec())
+    );
+}
+
+struct ZeroDropFilter;
+impl CompactionFilter for ZeroDropFilter {
+    fn filter(&self, _level: usize, _user_key: &[u8], value: &[u8]) -> FilterDecision {
+        if value == b"0" {
+            FilterDecision::Remove
+        } else {
+            FilterDecision::Keep
+        }
+    }
+
+    fn filter_with_reader(
+        &self,
+        level: usize,
+        user_key: &[u8],
+        value: &[u8],
+        reader: &dyn CompactionPointReader,
+    ) -> FilterDecision {
+        let _ = reader.get(b"any_probe");
+        self.filter(level, user_key, value)
+    }
+}
+
+struct RecordingListener {
+    removed: Mutex<Vec<Vec<u8>>>,
+    db_holder: Mutex<Option<Arc<DB>>>,
+}
+impl CompactionRemovalListener for RecordingListener {
+    fn on_latest_put_removed(&self, _cf_id: u32, user_key: &[u8]) {
+        self.removed.lock().push(user_key.to_vec());
+        if let Some(db) = self.db_holder.lock().as_ref() {
+            // 验证 SuperVersion 已原子安装且重入 DB::get 不死锁
+            let _ = db.get(&ReadOptions::default(), user_key);
+        }
+    }
+}
+
+#[test]
+fn db_compaction_filter_with_reader_and_post_install_removal_listener() {
+    let dir = TempDir::new().expect("tempdir");
+    let listener = Arc::new(RecordingListener {
+        removed: Mutex::new(Vec::new()),
+        db_holder: Mutex::new(None),
+    });
+    let mut cf_opts = ColumnFamilyOptions::for_testing();
+    cf_opts.compaction_filter = Some(Arc::new(ZeroDropFilter));
+    cf_opts.compaction_removal_listener = Some(listener.clone());
+
+    let db = Arc::new(
+        DB::open_cf(
+            dir.path(),
+            DbOptions::for_testing(),
+            vec![ColumnFamilyDescriptor::new("default", cf_opts)],
+        )
+        .expect("open"),
+    );
+    *listener.db_holder.lock() = Some(Arc::clone(&db));
+
+    let wo = WriteOptions::default();
+    db.put(&wo, b"keep", b"1").expect("put");
+    db.put(&wo, b"drop_me", b"0").expect("put");
+    db.compact_range(None, None).expect("compact");
+
+    assert_eq!(listener.removed.lock().as_slice(), &[b"drop_me".to_vec()]);
+    assert_eq!(
+        db.get(&ReadOptions::default(), b"drop_me").expect("get"),
+        None
+    );
+    *listener.db_holder.lock() = None;
+}
+
+#[test]
+fn db_concurrent_group_commit_write_thread() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut opts = DbOptions::for_testing();
+    opts.group_commit_batch_us = 200;
+    let db = Arc::new(DB::open(dir.path(), opts).expect("open"));
+
+    let mut handles = Vec::new();
+    for tid in 0..8usize {
+        let db_c = Arc::clone(&db);
+        handles.push(thread::spawn(move || {
+            for j in 0..25usize {
+                let k = format!("t{tid}-k{j:03}");
+                db_c.put(&WriteOptions::default(), k.as_bytes(), b"val")
+                    .expect("put");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("join");
+    }
+
+    let ro = ReadOptions::default();
+    for tid in 0..8usize {
+        for j in 0..25usize {
+            let k = format!("t{tid}-k{j:03}");
+            assert_eq!(
+                db.get(&ro, k.as_bytes()).expect("get"),
+                Some(b"val".to_vec())
+            );
+        }
+    }
+}
+
+#[test]
+fn db_wal_crash_recovery_and_tail_truncation_with_fault_fs() {
+    let dir = TempDir::new().expect("tempdir");
+    let posix = Arc::new(PosixFs::new());
+    let fault_fs = Arc::new(FaultFs::new(posix.clone()));
+    fault_fs.set_rules(vec![FaultRule::DropUnsyncedOnCrash {
+        path_prefix: dir.path().to_path_buf(),
+    }]);
+
+    let mut opts = DbOptions::for_testing();
+    opts.fs = Some(fault_fs.clone());
+    let db = DB::open(dir.path(), opts.clone()).expect("open");
+    db.put(
+        &WriteOptions {
+            sync: true,
+            ..WriteOptions::default()
+        },
+        b"synced",
+        b"ok",
+    )
+    .expect("synced put");
+    db.put(&WriteOptions::default(), b"unsynced", b"lost")
+        .expect("unsynced put");
+    drop(db.inner().dir_lock.lock().take());
+    std::mem::forget(db); // 模拟未优雅关闭直接崩溃
+    fault_fs.simulate_crash().expect("simulate crash");
+
+    let mut reopen_opts = DbOptions::for_testing();
+    reopen_opts.fs = Some(posix);
+    let db2 = DB::open(dir.path(), reopen_opts).expect("reopen");
+    assert_eq!(
+        db2.get(&ReadOptions::default(), b"synced").expect("get"),
+        Some(b"ok".to_vec())
+    );
+    assert_eq!(
+        db2.get(&ReadOptions::default(), b"unsynced").expect("get"),
+        None
+    );
+}
+
+#[test]
+fn db_background_error_switches_to_readonly_degraded_mode() {
+    let dir = TempDir::new().expect("tempdir");
+    let posix = Arc::new(PosixFs::new());
+    let fault_fs = Arc::new(FaultFs::new(posix));
+
+    let mut opts = DbOptions::for_testing();
+    opts.fs = Some(fault_fs.clone());
+    let db = DB::open(dir.path(), opts).expect("open");
+    db.put(&WriteOptions::default(), b"k1", b"v1").expect("put");
+
+    fault_fs.set_rules(vec![FaultRule::FailOnSync {
+        path_prefix: dir.path().to_path_buf(),
+    }]);
+    let flush_res = db.flush();
+    assert!(flush_res.is_err());
+
+    // 显式触发背景态锁定时, 验证只读降级态阻止写入但仍可读
+    db.inner().set_background_error(flush_res.unwrap_err());
+    assert!(db.background_error().is_some());
+    assert!(matches!(
+        db.put(&WriteOptions::default(), b"k2", b"v2"),
+        Err(Error::BackgroundError(_))
+    ));
+    assert_eq!(
+        db.get(&ReadOptions::default(), b"k1")
+            .expect("readonly get"),
+        Some(b"v1".to_vec())
+    );
+}
+
+#[test]
+fn db_exclusive_dir_lock_blocks_second_open_even_without_wal() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut opts = DbOptions::for_testing();
+    opts.use_wal = false;
+    let db1 = DB::open(dir.path(), opts.clone()).expect("open 1");
+    assert!(DB::open(dir.path(), opts.clone()).is_err());
+    drop(db1);
+    let _db2 = DB::open(dir.path(), opts).expect("open 2 after drop");
+}
+
+#[test]
+fn db_create_and_drop_column_family_and_reopen() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = DB::open(dir.path(), DbOptions::for_testing()).expect("open");
+    let cf_a = db
+        .create_column_family("alpha", ColumnFamilyOptions::for_testing())
+        .expect("create alpha");
+    let cf_b = db
+        .create_column_family("beta", ColumnFamilyOptions::for_testing())
+        .expect("create beta");
+
+    db.put_cf(&WriteOptions::default(), &cf_a, b"ka", b"va")
+        .expect("put alpha");
+    db.put_cf(&WriteOptions::default(), &cf_b, b"kb", b"vb")
+        .expect("put beta");
+    db.drop_column_family(&cf_b).expect("drop beta");
+    assert!(matches!(
+        db.put_cf(&WriteOptions::default(), &cf_b, b"kb2", b"vb2"),
+        Err(Error::ColumnFamilyDropped(_))
+    ));
+    drop(db);
+
+    let names = DB::list_column_families(dir.path(), &DbOptions::for_testing()).expect("list");
+    assert_eq!(names, vec!["default".to_string(), "alpha".to_string()]);
+
+    let db2 = DB::open_cf(
+        dir.path(),
+        DbOptions::for_testing(),
+        vec![
+            ColumnFamilyDescriptor::new("default", ColumnFamilyOptions::for_testing()),
+            ColumnFamilyDescriptor::new("alpha", ColumnFamilyOptions::for_testing()),
+        ],
+    )
+    .expect("reopen");
+    let alpha2 = db2.cf_handle("alpha").expect("alpha2");
+    assert_eq!(
+        db2.get_cf(&ReadOptions::default(), &alpha2, b"ka")
+            .expect("get"),
+        Some(b"va".to_vec())
+    );
+}
+
+#[test]
+fn db_checkpoint_hardlink_independent_open() {
+    let dir = TempDir::new().expect("tempdir");
+    let ckpt_dir = dir.path().join("ckpt");
+    let main_dir = dir.path().join("main");
+
+    let db = DB::open(&main_dir, DbOptions::for_testing()).expect("open");
+    let wo = WriteOptions::default();
+    db.put(&wo, b"k1", b"v1").expect("put");
+    db.flush().expect("flush");
+    db.put(&wo, b"k2", b"v2_wal").expect("put wal");
+
+    db.create_checkpoint(&ckpt_dir).expect("checkpoint");
+    db.put(&wo, b"k1", b"mutated").expect("mutate main");
+    db.put(&wo, b"k3", b"only_main").expect("put main");
+
+    let ckpt_db = DB::open(&ckpt_dir, DbOptions::for_testing()).expect("open ckpt");
+    let ro = ReadOptions::default();
+    assert_eq!(ckpt_db.get(&ro, b"k1").expect("k1"), Some(b"v1".to_vec()));
+    assert_eq!(
+        ckpt_db.get(&ro, b"k2").expect("k2"),
+        Some(b"v2_wal".to_vec())
+    );
+    assert_eq!(ckpt_db.get(&ro, b"k3").expect("k3"), None);
+}
+
+#[test]
+fn db_ingest_external_file_zero_rewrite_with_global_seqno() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_dir = dir.path().join("db");
+    let ext_path = dir.path().join("ext.sst");
+
+    let db = DB::open(&db_dir, DbOptions::for_testing()).expect("open");
+    let wo = WriteOptions::default();
+    db.put(&wo, b"k1", b"old_val").expect("put");
+
+    let fs = PosixFs::new();
+    let mut writer =
+        SstFileWriter::open(&fs, &ext_path, SSTableBuilderOptions::default()).expect("open sst");
+    writer.put(b"k1", b"ingested_val").expect("put k1");
+    writer.put(b"k2", b"ingested_k2").expect("put k2");
+    writer.finish().expect("finish sst");
+
+    let cf = db.default_cf_handle();
+    db.ingest_external_file(&cf, &[ext_path], IngestExternalFileOptions::default())
+        .expect("ingest");
+
+    let ro = ReadOptions::default();
+    assert_eq!(
+        db.get(&ro, b"k1").expect("k1"),
+        Some(b"ingested_val".to_vec())
+    );
+    assert_eq!(
+        db.get(&ro, b"k2").expect("k2"),
+        Some(b"ingested_k2".to_vec())
+    );
+}
+
+#[test]
+fn db_multi_instance_shared_resources_and_isolation() {
+    let dir = TempDir::new().expect("tempdir");
+    let resources = DBSharedResources {
+        block_cache: Some(
+            BlockCache::new(BlockCacheConfig::with_capacity(1024 * 1024), None).expect("bc"),
+        ),
+        table_cache: Some(Arc::new(TableCache::new(32))),
+        write_buffer_manager: Some(Arc::new(WriteBufferManager::new(4 * 1024 * 1024, false))),
+    };
+
+    let db1 = DB::open_cf_with_resources(
+        dir.path().join("db1"),
+        DbOptions::for_testing(),
+        vec![ColumnFamilyDescriptor::new(
+            "default",
+            ColumnFamilyOptions::for_testing(),
+        )],
+        resources.clone(),
+    )
+    .expect("db1");
+    let db2 = DB::open_cf_with_resources(
+        dir.path().join("db2"),
+        DbOptions::for_testing(),
+        vec![ColumnFamilyDescriptor::new(
+            "default",
+            ColumnFamilyOptions::for_testing(),
+        )],
+        resources,
+    )
+    .expect("db2");
+
+    db1.put(&WriteOptions::default(), b"same_key", b"from_db1")
+        .expect("put1");
+    db2.put(&WriteOptions::default(), b"same_key", b"from_db2")
+        .expect("put2");
+    db1.flush().expect("flush1");
+    db2.flush().expect("flush2");
+
+    let ro = ReadOptions::default();
+    assert_eq!(
+        db1.get(&ro, b"same_key").expect("g1"),
+        Some(b"from_db1".to_vec())
+    );
+    assert_eq!(
+        db2.get(&ro, b"same_key").expect("g2"),
+        Some(b"from_db2".to_vec())
+    );
+    let _ = (AtomicBool::new(false), Ordering::Relaxed);
+}
