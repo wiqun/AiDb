@@ -3,6 +3,7 @@
 pub mod background;
 pub mod checkpoint_ingest;
 pub mod db_impl;
+mod inner;
 pub mod iterator;
 mod open;
 pub mod options;

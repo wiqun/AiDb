@@ -12,7 +12,8 @@ use crate::common::{
     ColumnFamilyOptions, DbOptions, Error, FileSystem, PosixFs, Result, SequenceNumber, Statistics,
 };
 use crate::db::background::BackgroundScheduler;
-use crate::db::db_impl::{DB, DbInner};
+use crate::db::db_impl::DB;
+use crate::db::inner::DbInner;
 use crate::db::options::{ColumnFamilyDescriptor, DBSharedResources};
 use crate::db::snapshot::SnapshotList;
 use crate::db::super_version::ColumnFamilyData;
