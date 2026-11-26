@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod common;
+pub mod wal;
 
 pub use cache::{
     BlockCache, BlockCacheConfig, BlockPriority, CacheKey, CacheStats, PinGuard, TableCache,
@@ -12,4 +13,8 @@ pub use common::{
     ColumnFamilyOptions, CompactionFilter, CompactionPointReader, CompactionRemovalListener,
     CompressionType, DbOptions, Error, FileSystem, FilterDecision, MergeOperator, MergeOutput,
     PosixFs, ReadOptions, Result, Statistics, StatsSnapshot, WriteOptions,
+};
+pub use wal::{
+    AppendOutcome, BatchOp, BatchOpRef, BatchOpTag, BatchRecord, RecoveredBatch, RecoveryReport,
+    WALManager, WalConfig, WalFileMeta, WalRecoveryIter,
 };
