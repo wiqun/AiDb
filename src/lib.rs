@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod common;
+pub mod manifest;
 pub mod memtable;
 pub mod wal;
 
@@ -14,6 +15,10 @@ pub use common::{
     ColumnFamilyOptions, CompactionFilter, CompactionPointReader, CompactionRemovalListener,
     CompressionType, DbOptions, Error, FileSystem, FilterDecision, MergeOperator, MergeOutput,
     PosixFs, ReadOptions, Result, Statistics, StatsSnapshot, WriteOptions,
+};
+pub use manifest::{
+    ColumnFamilyMeta, CreateColumnFamilyEdit, DEFAULT_CF_ID, DEFAULT_CF_NAME, FileMetaData,
+    ManifestConfig, Version, VersionEdit, VersionSet,
 };
 pub use memtable::{ImmutableMemTable, MemLookup, MemTable, MemTableIterator, MemTableStats};
 pub use wal::{

@@ -5,12 +5,12 @@
 ## 1. 职责边界
 
 - **做什么**:
-  - 定义 `ColumnFamilyMeta`, `FileMetaData` (含 `global_seqno` 与墓碑/属性摘要), `Version`, 批量 `VersionEdit` 与 `VersionSet`;
-  - 复用 `common` 的 32 KiB CRC32C 物理帧落盘批量 `VersionEdit`, 支持并发 Flush/Compaction 元数据合并提交与单次 `fsync`;
-  - 超过 `max_manifest_size` 时写出全量快照新文件, 并通过 `CURRENT.tmp` 写入 -> `fsync` -> `rename` -> 目录 `fsync` 原子切换 `CURRENT`;
-  - 提供严格 `CURRENT` 启动恢复, 校验 `MANIFEST` 完整性并重建各 CF 初始 `Version` 与文件编号水位.
+  - 定义 `DEFAULT_CF_ID` (`0`), `FileMetaData` (含 `global_seqno` 与墓碑/属性摘要), 不可变 `Version`, `ColumnFamilyMeta` 与 8-Tag TLV `VersionEdit`;
+  - 复用 `common` 的 `32 KiB` CRC32C 物理帧落盘批量 `VersionEdit`, 严格遵守「先校验 -> 单次刷盘 -> 再切内存」原子语义;
+  - 超过 `max_manifest_size` 时写出全量快照新文件并通过 `CURRENT.tmp -> sync_all -> rename -> sync_dir` 原子切换 `CURRENT`;
+  - 提供严格 `CURRENT` 启动恢复 (仅末条记录物理尾部截断自愈, 缺失 `CURRENT` 或中间损坏硬报 `Error::Corruption`), 以及多 CF WAL 回收水位与孤儿文件查询.
 - **不做什么**:
-  - 不读取 `SSTable` 数据块内容, 不执行无 `CURRENT` 的遗留目录盲扫兜底, 不负责文件物理删除调度.
+  - 不读取 `SSTable` 数据块内容, 不反向依赖 `sstable` 或 `cache`, 不执行无 `CURRENT` 遗留目录盲扫兜底.
 
 ## 2. 依赖关系
 
@@ -18,10 +18,11 @@
 
 ## 3. 核心对外抽象
 
-- 版本模型: `Version`, `VersionEdit`, `VersionSet`, `ColumnFamilyMeta`, `FileMetaData`
-- 编辑记录: `AddFileMeta`, `DeleteFileMeta`, `ColumnFamilyEdit`
+- 版本模型: `DEFAULT_CF_ID`, `DEFAULT_CF_NAME`, `FileMetaData`, `Version`, `ColumnFamilyMeta`
+- 增量与集合: `CreateColumnFamilyEdit`, `VersionEdit`, `ManifestConfig`, `VersionSet`
 
-## 4. 关联决策与契约状态
+## 4. 关联决策与详细契约导航
 
 - 关联决策: [ADR-0002](../../.agents/adr/0002-multi-instance-and-column-family.md), [ADR-0005](../../.agents/adr/0005-manifest-batch-atomic-versioning.md).
-- 组件契约状态: 契约文档 `src/manifest/specs/` 与白盒测试待组件契约阶段补齐.
+- 多列族版本模型与增量编辑规约: [specs/version-and-edit.md](./specs/version-and-edit.md) | 对应组内测试: [specs/version-and-edit-test.md](./specs/version-and-edit-test.md)
+- 版本集合持久化, 合并提交与原子轮转规约: [specs/version-set-and-rotation.md](./specs/version-set-and-rotation.md) | 对应组内测试: [specs/version-set-and-rotation-test.md](./specs/version-set-and-rotation-test.md)
