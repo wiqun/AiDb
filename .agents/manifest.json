@@ -1,0 +1,30 @@
+{
+  "budgets": {
+    "README.md": 300,
+    "CONTEXT.md": 300,
+    "ARCHITECTURE.md": 300,
+    "ROADMAP.md": 300,
+    "src/*/README.md": 300
+  },
+  "diagram_max_nodes": 15,
+  "adr": {
+    "dir": ".agents/adr",
+    "filename_pattern": "^[0-9]{4}-[a-z0-9-]+\\.md$",
+    "allowed_statuses": [
+      "Proposed",
+      "Accepted",
+      "Superseded",
+      "Deprecated"
+    ],
+    "required_headings": [
+      "## 1. 问题与背景",
+      "## 2. 最终决策",
+      "## 3. 否决的备选方案",
+      "## 4. 影响与妥协代价"
+    ]
+  },
+  "component_specs": {
+    "glob": "src/*/specs",
+    "require_test_pair": true
+  }
+}
