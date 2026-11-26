@@ -1,8 +1,13 @@
 #![forbid(unsafe_code)]
 //! AiDb: 纯同步, 零运行时耦合的 Rust 嵌入式 LSM-Tree 存储引擎.
 
+pub mod cache;
 pub mod common;
 
+pub use cache::{
+    BlockCache, BlockCacheConfig, BlockPriority, CacheKey, CacheStats, PinGuard, TableCache,
+    TableCacheKey, WriteBufferManager,
+};
 pub use common::{
     ColumnFamilyOptions, CompactionFilter, CompactionPointReader, CompactionRemovalListener,
     CompressionType, DbOptions, Error, FileSystem, FilterDecision, MergeOperator, MergeOutput,
