@@ -1,0 +1,476 @@
+//! 并发无锁跳表 `MemTable`, 零拷贝冻结视图 `ImmutableMemTable` 与多版本点查 `MemLookup`.
+
+use std::ops::Bound;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use bytes::Bytes;
+use crossbeam_skiplist::SkipMap;
+use parking_lot::RwLock;
+
+use crate::common::{
+    Error, FragmentedRangeTombstones, RangeTombstone, Result, SequenceNumber, ValueType,
+    check_sequence, encode_internal_key, encode_internal_key_buffered, extract_sequence,
+    extract_user_key, extract_value_type, range_covers,
+};
+use crate::memtable::iterator::MemTableIterator;
+use crate::memtable::mem_key::{MemKey, MemKeyLike, MemKeyLookup};
+
+/// 跳表单个节点开销估算 (指针 + 节点头近似值).
+const SKIPLIST_NODE_OVERHEAD: usize = 64;
+
+/// 内存表点查多版本语义结果 (`operands` 按写入时间从旧到新排列).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemLookup {
+    Value(Bytes),
+    Deleted,
+    MergeWithBase { base: Bytes, operands: Vec<Bytes> },
+    MergeWithDeletion { operands: Vec<Bytes> },
+    MergePartial { operands: Vec<Bytes> },
+    NotFound,
+}
+
+/// 内存表运行统计快照.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemTableStats {
+    pub entry_count: u64,
+    pub range_tombstone_count: u64,
+    pub approximate_memory_bytes: usize,
+    pub min_seq: SequenceNumber,
+    pub max_seq: SequenceNumber,
+}
+
+struct MemTableCore {
+    id: u64,
+    log_number: u64,
+    map: Arc<SkipMap<MemKey, Bytes>>,
+    range_tombstones: RwLock<Vec<RangeTombstone>>,
+    has_range_tombstones: AtomicBool,
+    entry_count: AtomicU64,
+    range_tombstone_count: AtomicU64,
+    approx_bytes: AtomicUsize,
+    min_seq: AtomicU64,
+    max_seq: AtomicU64,
+}
+
+impl MemTableCore {
+    fn new(id: u64, log_number: u64) -> Self {
+        Self {
+            id,
+            log_number,
+            map: Arc::new(SkipMap::new()),
+            range_tombstones: RwLock::new(Vec::new()),
+            has_range_tombstones: AtomicBool::new(false),
+            entry_count: AtomicU64::new(0),
+            range_tombstone_count: AtomicU64::new(0),
+            approx_bytes: AtomicUsize::new(0),
+            min_seq: AtomicU64::new(0),
+            max_seq: AtomicU64::new(0),
+        }
+    }
+
+    fn note_sequence(&self, seq: SequenceNumber) {
+        let _ = self
+            .min_seq
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                if cur == 0 || seq < cur {
+                    Some(seq)
+                } else {
+                    None
+                }
+            });
+        self.max_seq.fetch_max(seq, Ordering::Relaxed);
+    }
+
+    fn stats(&self) -> MemTableStats {
+        MemTableStats {
+            entry_count: self.entry_count.load(Ordering::Relaxed),
+            range_tombstone_count: self.range_tombstone_count.load(Ordering::Relaxed),
+            approximate_memory_bytes: self.approx_bytes.load(Ordering::Relaxed),
+            min_seq: self.min_seq.load(Ordering::Relaxed),
+            max_seq: self.max_seq.load(Ordering::Relaxed),
+        }
+    }
+
+    fn lookup(
+        &self,
+        user_key: &[u8],
+        max_seq: SequenceNumber,
+        rt_max_seq: Option<u64>,
+    ) -> MemLookup {
+        let mut operands = Vec::new();
+        let mut terminated_by_rt = false;
+        let mut result: Option<MemLookup> = None;
+
+        encode_internal_key_buffered(user_key, max_seq, ValueType::Put, |seek_key| {
+            let bound: &dyn MemKeyLike = &MemKeyLookup(seek_key);
+            for entry in self
+                .map
+                .range::<dyn MemKeyLike, _>((Bound::Included(bound), Bound::Unbounded))
+            {
+                let raw_key = entry.key().as_bytes();
+                if extract_user_key(raw_key) != user_key {
+                    break;
+                }
+                let Ok(seq) = extract_sequence(raw_key) else {
+                    break;
+                };
+                if rt_max_seq.is_some_and(|rt| rt >= seq) {
+                    terminated_by_rt = true;
+                    break;
+                }
+                let Ok(vtype) = extract_value_type(raw_key) else {
+                    break;
+                };
+                match vtype {
+                    ValueType::Merge => operands.push(entry.value().clone()),
+                    ValueType::Put => {
+                        result = Some(build_put_lookup(entry.value().clone(), &mut operands));
+                        break;
+                    }
+                    ValueType::Delete | ValueType::RangeDelete => {
+                        result = Some(build_delete_lookup(&mut operands));
+                        break;
+                    }
+                }
+            }
+        });
+
+        if let Some(res) = result {
+            return res;
+        }
+        if !operands.is_empty() {
+            operands.reverse();
+            return if terminated_by_rt || rt_max_seq.is_some() {
+                MemLookup::MergeWithDeletion { operands }
+            } else {
+                MemLookup::MergePartial { operands }
+            };
+        }
+        if terminated_by_rt || rt_max_seq.is_some() {
+            MemLookup::Deleted
+        } else {
+            MemLookup::NotFound
+        }
+    }
+}
+
+fn build_put_lookup(value: Bytes, operands: &mut Vec<Bytes>) -> MemLookup {
+    if operands.is_empty() {
+        MemLookup::Value(value)
+    } else {
+        operands.reverse();
+        MemLookup::MergeWithBase {
+            base: value,
+            operands: std::mem::take(operands),
+        }
+    }
+}
+
+fn build_delete_lookup(operands: &mut Vec<Bytes>) -> MemLookup {
+    if operands.is_empty() {
+        MemLookup::Deleted
+    } else {
+        operands.reverse();
+        MemLookup::MergeWithDeletion {
+            operands: std::mem::take(operands),
+        }
+    }
+}
+
+/// 活跃并发内存表 (单 `ColumnFamily` 专属).
+pub struct MemTable {
+    core: Arc<MemTableCore>,
+    frozen: AtomicBool,
+}
+
+impl MemTable {
+    pub fn new(id: u64, log_number: u64) -> Self {
+        Self {
+            core: Arc::new(MemTableCore::new(id, log_number)),
+            frozen: AtomicBool::new(false),
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.core.id
+    }
+
+    pub fn log_number(&self) -> u64 {
+        self.core.log_number
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::Acquire)
+    }
+
+    pub fn put(&self, key: &[u8], value: &[u8], seq: SequenceNumber) -> Result<usize> {
+        self.insert_point(key, value, seq, ValueType::Put)
+    }
+
+    pub fn delete(&self, key: &[u8], seq: SequenceNumber) -> Result<usize> {
+        self.insert_point(key, &[], seq, ValueType::Delete)
+    }
+
+    pub fn merge(&self, key: &[u8], operand: &[u8], seq: SequenceNumber) -> Result<usize> {
+        self.insert_point(key, operand, seq, ValueType::Merge)
+    }
+
+    pub fn delete_range(&self, start: &[u8], end: &[u8], seq: SequenceNumber) -> Result<usize> {
+        self.ensure_writable(seq)?;
+        if start >= end {
+            return Ok(0);
+        }
+        let delta = start.len() + end.len() + SKIPLIST_NODE_OVERHEAD;
+        let rt = RangeTombstone {
+            start: Bytes::copy_from_slice(start),
+            end: Bytes::copy_from_slice(end),
+            sequence: seq,
+        };
+        {
+            let mut guard = self.core.range_tombstones.write();
+            guard.push(rt);
+        }
+        self.core
+            .has_range_tombstones
+            .store(true, Ordering::Release);
+        self.core
+            .range_tombstone_count
+            .fetch_add(1, Ordering::Relaxed);
+        self.core.approx_bytes.fetch_add(delta, Ordering::Relaxed);
+        self.core.note_sequence(seq);
+        Ok(delta)
+    }
+
+    pub fn get(&self, user_key: &[u8], max_seq: SequenceNumber) -> MemLookup {
+        let rt_max_seq = if self.core.has_range_tombstones.load(Ordering::Acquire) {
+            self.core
+                .range_tombstones
+                .read()
+                .iter()
+                .filter(|r| r.sequence <= max_seq && range_covers(&r.start, &r.end, user_key))
+                .map(|r| r.sequence)
+                .max()
+        } else {
+            None
+        };
+        self.core.lookup(user_key, max_seq, rt_max_seq)
+    }
+
+    /// 零拷贝冻结当前内存表并编译范围墓碑索引.
+    pub fn freeze(&self) -> ImmutableMemTable {
+        self.frozen.store(true, Ordering::Release);
+        let raw_rts = self.core.range_tombstones.read().clone();
+        let fragmented = Arc::new(FragmentedRangeTombstones::from_tombstones(raw_rts));
+        ImmutableMemTable {
+            core: Arc::clone(&self.core),
+            fragmented_rts: fragmented,
+        }
+    }
+
+    pub fn iter(&self) -> MemTableIterator {
+        MemTableIterator::new(Arc::clone(&self.core.map))
+    }
+
+    pub fn stats(&self) -> MemTableStats {
+        self.core.stats()
+    }
+
+    pub fn approximate_memory_usage(&self) -> usize {
+        self.core.approx_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.core.entry_count.load(Ordering::Relaxed) == 0
+            && !self.core.has_range_tombstones.load(Ordering::Acquire)
+    }
+
+    fn insert_point(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        seq: SequenceNumber,
+        vtype: ValueType,
+    ) -> Result<usize> {
+        self.ensure_writable(seq)?;
+        let encoded = encode_internal_key(key, seq, vtype);
+        let delta = encoded.len() + value.len() + SKIPLIST_NODE_OVERHEAD;
+        self.core
+            .map
+            .insert(MemKey::from_vec(encoded), Bytes::copy_from_slice(value));
+        self.core.entry_count.fetch_add(1, Ordering::Relaxed);
+        self.core.approx_bytes.fetch_add(delta, Ordering::Relaxed);
+        self.core.note_sequence(seq);
+        Ok(delta)
+    }
+
+    fn ensure_writable(&self, seq: SequenceNumber) -> Result<()> {
+        if self.is_frozen() {
+            return Err(Error::InvalidState("MemTable is frozen".into()));
+        }
+        if seq == 0 {
+            return Err(Error::InvalidState("MemTable sequence must be >= 1".into()));
+        }
+        check_sequence(seq)
+    }
+}
+
+/// 冻结后的只读不可变内存表视图.
+pub struct ImmutableMemTable {
+    core: Arc<MemTableCore>,
+    fragmented_rts: Arc<FragmentedRangeTombstones>,
+}
+
+impl ImmutableMemTable {
+    pub fn id(&self) -> u64 {
+        self.core.id
+    }
+
+    pub fn log_number(&self) -> u64 {
+        self.core.log_number
+    }
+
+    pub fn get(&self, user_key: &[u8], max_seq: SequenceNumber) -> MemLookup {
+        let rt_max_seq = self.fragmented_rts.max_covering_seq(user_key, max_seq);
+        self.core.lookup(user_key, max_seq, rt_max_seq)
+    }
+
+    pub fn iter(&self) -> MemTableIterator {
+        MemTableIterator::new(Arc::clone(&self.core.map))
+    }
+
+    pub fn fragmented_range_tombstones(&self) -> Arc<FragmentedRangeTombstones> {
+        Arc::clone(&self.fragmented_rts)
+    }
+
+    pub fn raw_range_tombstones(&self) -> Vec<RangeTombstone> {
+        self.core.range_tombstones.read().clone()
+    }
+
+    pub fn stats(&self) -> MemTableStats {
+        self.core.stats()
+    }
+
+    pub fn approximate_memory_usage(&self) -> usize {
+        self.core.approx_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.core.entry_count.load(Ordering::Relaxed) == 0 && self.fragmented_rts.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn multiversion_snapshot_visibility_and_merge_states() {
+        let mem = MemTable::new(1, 1);
+        mem.put(b"k1", b"v10", 10).unwrap();
+        mem.put(b"k1", b"v20", 20).unwrap();
+        mem.delete(b"k1", 30).unwrap();
+
+        assert_eq!(mem.get(b"k1", 5), MemLookup::NotFound);
+        assert_eq!(
+            mem.get(b"k1", 10),
+            MemLookup::Value(Bytes::from_static(b"v10"))
+        );
+        assert_eq!(
+            mem.get(b"k1", 25),
+            MemLookup::Value(Bytes::from_static(b"v20"))
+        );
+        assert_eq!(mem.get(b"k1", 30), MemLookup::Deleted);
+
+        // Merge 链顺序验证 (旧到新)
+        mem.merge(b"m_partial", b"op1", 11).unwrap();
+        mem.merge(b"m_partial", b"op2", 12).unwrap();
+        assert_eq!(
+            mem.get(b"m_partial", 20),
+            MemLookup::MergePartial {
+                operands: vec![Bytes::from_static(b"op1"), Bytes::from_static(b"op2")]
+            }
+        );
+
+        mem.put(b"m_base", b"base", 10).unwrap();
+        mem.merge(b"m_base", b"op1", 11).unwrap();
+        mem.merge(b"m_base", b"op2", 12).unwrap();
+        assert_eq!(
+            mem.get(b"m_base", 20),
+            MemLookup::MergeWithBase {
+                base: Bytes::from_static(b"base"),
+                operands: vec![Bytes::from_static(b"op1"), Bytes::from_static(b"op2")]
+            }
+        );
+
+        mem.delete(b"m_del", 10).unwrap();
+        mem.merge(b"m_del", b"op1", 11).unwrap();
+        assert_eq!(
+            mem.get(b"m_del", 20),
+            MemLookup::MergeWithDeletion {
+                operands: vec![Bytes::from_static(b"op1")]
+            }
+        );
+    }
+
+    #[test]
+    fn range_tombstone_and_freeze_behavior() {
+        let mem = MemTable::new(2, 5);
+        mem.put(b"b", b"old", 10).unwrap();
+        mem.merge(b"c", b"old_op", 11).unwrap();
+        mem.delete_range(b"a", b"d", 15).unwrap();
+        mem.merge(b"c", b"new_op", 20).unwrap();
+
+        assert_eq!(mem.get(b"b", 20), MemLookup::Deleted);
+        assert_eq!(
+            mem.get(b"c", 20),
+            MemLookup::MergeWithDeletion {
+                operands: vec![Bytes::from_static(b"new_op")]
+            }
+        );
+
+        let imm = mem.freeze();
+        assert!(mem.is_frozen());
+        assert!(matches!(
+            mem.put(b"x", b"y", 25),
+            Err(Error::InvalidState(_))
+        ));
+        assert_eq!(imm.get(b"b", 20), MemLookup::Deleted);
+        assert_eq!(
+            imm.get(b"c", 20),
+            MemLookup::MergeWithDeletion {
+                operands: vec![Bytes::from_static(b"new_op")]
+            }
+        );
+        assert!(!imm.fragmented_range_tombstones().is_empty());
+        assert_eq!(imm.raw_range_tombstones().len(), 1);
+    }
+
+    #[test]
+    fn concurrent_writers_and_readers_stats_consistent() {
+        let mem = Arc::new(MemTable::new(3, 1));
+        let handles: Vec<_> = (0..8u64)
+            .map(|t| {
+                let m = Arc::clone(&mem);
+                thread::spawn(move || {
+                    for i in 0..100u64 {
+                        let seq = t * 100 + i + 1;
+                        let key = format!("k_{t}_{i}");
+                        m.put(key.as_bytes(), b"val", seq).unwrap();
+                        assert!(matches!(m.get(key.as_bytes(), seq), MemLookup::Value(_)));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let st = mem.stats();
+        assert_eq!(st.entry_count, 800);
+        assert_eq!(st.min_seq, 1);
+        assert_eq!(st.max_seq, 800);
+        assert!(st.approximate_memory_bytes > 0);
+    }
+}

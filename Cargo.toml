@@ -13,6 +13,7 @@ zstd = []
 [dependencies]
 bytes = { version = "1", features = ["serde"] }
 crc32c = "0.6"
+crossbeam-skiplist = "0.1"
 parking_lot = "0.12"
 rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
