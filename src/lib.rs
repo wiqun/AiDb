@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod common;
+pub mod memtable;
 pub mod wal;
 
 pub use cache::{
@@ -14,6 +15,7 @@ pub use common::{
     CompressionType, DbOptions, Error, FileSystem, FilterDecision, MergeOperator, MergeOutput,
     PosixFs, ReadOptions, Result, Statistics, StatsSnapshot, WriteOptions,
 };
+pub use memtable::{ImmutableMemTable, MemLookup, MemTable, MemTableIterator, MemTableStats};
 pub use wal::{
     AppendOutcome, BatchOp, BatchOpRef, BatchOpTag, BatchRecord, RecoveredBatch, RecoveryReport,
     WALManager, WalConfig, WalFileMeta, WalRecoveryIter,
