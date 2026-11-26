@@ -242,6 +242,10 @@ impl WALManager {
         self.active_file_number
     }
 
+    pub fn active_wal_bytes(&self) -> u64 {
+        self.writer.total_bytes_written()
+    }
+
     pub fn oldest_wal_number(&self) -> u64 {
         self.archived
             .first()

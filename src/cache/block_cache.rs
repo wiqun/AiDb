@@ -171,9 +171,16 @@ impl ShardInner {
         }
     }
 
-    fn insert(&mut self, key: CacheKey, value: Bytes, priority: BlockPriority, pin: bool) -> u64 {
+    fn insert(
+        &mut self,
+        key: CacheKey,
+        value: Bytes,
+        priority: BlockPriority,
+        pin: bool,
+        max_allowed: usize,
+    ) -> u64 {
         let size = value.len();
-        if self.shard_cap == 0 || size > self.shard_cap {
+        if self.shard_cap == 0 || size > max_allowed {
             return 0;
         }
         if let Some(idx) = self.arena.get_index(&key) {
@@ -348,6 +355,7 @@ pub struct BlockCache {
     shards: Vec<Mutex<ShardInner>>,
     shard_mask: usize,
     capacity: usize,
+    max_high_pri_block: usize,
     next_namespace_id: AtomicU64,
     lookups: AtomicU64,
     hits: AtomicU64,
@@ -360,11 +368,22 @@ pub struct BlockCache {
 impl BlockCache {
     pub fn new(config: BlockCacheConfig, stats: Option<Arc<Statistics>>) -> Result<Arc<Self>> {
         config.validate()?;
+        Ok(Self::from_valid_config(config, stats))
+    }
+
+    pub fn with_capacity(capacity: usize, stats: Option<Arc<Statistics>>) -> Arc<Self> {
+        Self::from_valid_config(BlockCacheConfig::with_capacity(capacity), stats)
+    }
+
+    fn from_valid_config(config: BlockCacheConfig, stats: Option<Arc<Statistics>>) -> Arc<Self> {
         let shard_cap = if config.capacity == 0 {
             0
         } else {
             config.capacity.div_ceil(config.num_shards)
         };
+        let max_high_pri_block = (((config.capacity as f64) * config.high_pri_pool_ratio).round()
+            as usize)
+            .max(shard_cap);
         let shards = (0..config.num_shards)
             .map(|_| {
                 Mutex::new(ShardInner::new(
@@ -375,40 +394,11 @@ impl BlockCache {
             })
             .collect();
 
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             shards,
             shard_mask: config.num_shards - 1,
             capacity: config.capacity,
-            next_namespace_id: AtomicU64::new(1),
-            lookups: AtomicU64::new(0),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            insertions: AtomicU64::new(0),
-            evictions: AtomicU64::new(0),
-            stats,
-        }))
-    }
-
-    pub fn with_capacity(capacity: usize, stats: Option<Arc<Statistics>>) -> Arc<Self> {
-        let cfg = BlockCacheConfig::with_capacity(capacity);
-        let shard_cap = if capacity == 0 {
-            0
-        } else {
-            capacity.div_ceil(cfg.num_shards)
-        };
-        let shards = (0..cfg.num_shards)
-            .map(|_| {
-                Mutex::new(ShardInner::new(
-                    shard_cap,
-                    cfg.high_pri_pool_ratio,
-                    cfg.hot_data_ratio,
-                ))
-            })
-            .collect();
-        Arc::new(Self {
-            shards,
-            shard_mask: cfg.num_shards - 1,
-            capacity,
+            max_high_pri_block,
             next_namespace_id: AtomicU64::new(1),
             lookups: AtomicU64::new(0),
             hits: AtomicU64::new(0),
@@ -448,10 +438,15 @@ impl BlockCache {
         let shard = &self.shards[self.shard_index(&key)];
         let evicted = {
             let mut guard = shard.lock();
-            if value.len() > guard.shard_cap {
+            let max_allowed = if priority == BlockPriority::High {
+                self.max_high_pri_block
+            } else {
+                guard.shard_cap
+            };
+            if value.len() > max_allowed {
                 return;
             }
-            guard.insert(key, value, priority, false)
+            guard.insert(key, value, priority, false, max_allowed)
         };
         self.insertions.fetch_add(1, Ordering::Relaxed);
         self.record_evictions(evicted);
@@ -474,10 +469,15 @@ impl BlockCache {
         let shard = &self.shards[self.shard_index(&key)];
         let (in_cache, evicted) = {
             let mut guard = shard.lock();
-            if value.len() > guard.shard_cap {
+            let max_allowed = if priority == BlockPriority::High {
+                self.max_high_pri_block
+            } else {
+                guard.shard_cap
+            };
+            if value.len() > max_allowed {
                 (false, 0)
             } else {
-                let ev = guard.insert(key, value.clone(), priority, true);
+                let ev = guard.insert(key, value.clone(), priority, true, max_allowed);
                 (true, ev)
             }
         };
@@ -710,6 +710,29 @@ mod tests {
         assert!(snap.block_cache_high_pri_hits >= 1);
         assert!(snap.block_cache_data_hits >= 2);
         assert!(snap.block_cache_evictions > 0);
+
+        let sharded = BlockCache::new(
+            BlockCacheConfig {
+                capacity: 1024,
+                num_shards: 4,
+                high_pri_pool_ratio: 0.5,
+                hot_data_ratio: 0.5,
+            },
+            None,
+        )
+        .unwrap();
+        let _pg = sharded.insert_pinned(
+            key(1, 9, 0),
+            Bytes::from(vec![3u8; 320]),
+            BlockPriority::High,
+        );
+        assert!(sharded.get(&key(1, 9, 0), BlockPriority::High).is_some());
+        sharded.insert(
+            key(1, 9, 1),
+            Bytes::from(vec![4u8; 320]),
+            BlockPriority::Data,
+        );
+        assert!(sharded.get(&key(1, 9, 1), BlockPriority::Data).is_none());
     }
 
     #[test]

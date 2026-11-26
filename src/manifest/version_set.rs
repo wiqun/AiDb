@@ -108,6 +108,7 @@ impl VersionSet {
                 name: DEFAULT_CF_NAME.into(),
                 max_levels: config.default_max_levels,
                 log_number: 0,
+                flushed_seq: 0,
                 dropped: false,
                 version: Arc::new(Version::new(config.default_max_levels)),
             },
@@ -263,6 +264,9 @@ impl VersionSet {
             if cf.log_number > 0 {
                 snap.cf_log_numbers.push((cf.id, cf.log_number));
             }
+            if cf.flushed_seq > 0 {
+                snap.cf_flushed_seqs.push((cf.id, cf.flushed_seq));
+            }
             for level in 0..cf.version.max_levels() {
                 for file in cf.version.level(level) {
                     snap.added_files.push((cf.id, level, Arc::clone(file)));
@@ -274,6 +278,10 @@ impl VersionSet {
 
     pub fn alloc_file_number(&self) -> u64 {
         self.next_file_number.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn advance_next_file_number(&self, min_next: u64) {
+        self.next_file_number.fetch_max(min_next, Ordering::Relaxed);
     }
 
     pub fn alloc_cf_id(&self) -> u32 {
@@ -448,6 +456,7 @@ fn apply_cf_lifecycle(cfs: &mut BTreeMap<u32, ColumnFamilyMeta>, edit: &VersionE
                 name: cf_edit.name.clone(),
                 max_levels: cf_edit.max_levels,
                 log_number: 0,
+                flushed_seq: 0,
                 dropped: false,
                 version: Arc::new(Version::new(cf_edit.max_levels)),
             },
@@ -477,6 +486,16 @@ fn apply_cf_files_and_logs(
             .filter(|c| !c.dropped)
             .ok_or(Error::ColumnFamilyDropped(cf_id))?;
         cf.log_number = cf.log_number.max(log_num);
+    }
+    for &(cf_id, flushed_seq) in &edit.cf_flushed_seqs {
+        if flushed_seq >= SEQUENCE_LIMIT {
+            return Err(Error::InvalidState("cf_flushed_seq overflows 2^56".into()));
+        }
+        let cf = cfs
+            .get_mut(&cf_id)
+            .filter(|c| !c.dropped)
+            .ok_or(Error::ColumnFamilyDropped(cf_id))?;
+        cf.flushed_seq = cf.flushed_seq.max(flushed_seq);
     }
 
     let mut per_cf_adds: BTreeMap<u32, Vec<(usize, Arc<_>)>> = BTreeMap::new();
@@ -552,6 +571,7 @@ mod tests {
                     max_levels: 7,
                 }],
                 cf_log_numbers: vec![(0, 10), (cf1, 15)],
+                cf_flushed_seqs: vec![(0, 45)],
                 last_sequence: Some(50),
                 ..Default::default()
             },
@@ -576,14 +596,20 @@ mod tests {
         ));
         drop(vs);
 
-        let recovered = VersionSet::recover(fs, dir.path(), ManifestConfig::default()).unwrap();
+        let mut recovered = VersionSet::recover(fs, dir.path(), ManifestConfig::default()).unwrap();
         assert_eq!(recovered.last_sequence(), 50);
         assert_eq!(recovered.min_log_number(), 10);
+        assert_eq!(recovered.cf_meta(0).unwrap().flushed_seq, 45);
         assert_eq!(recovered.live_column_families().len(), 2);
         assert_eq!(
             recovered.current_version(cf1).unwrap().level(1)[0].global_seqno,
             42
         );
+
+        recovered.advance_next_file_number(500);
+        assert_eq!(recovered.alloc_file_number(), 500);
+        recovered.rotate_manifest().unwrap();
+        assert_eq!(recovered.cf_meta(0).unwrap().flushed_seq, 45);
     }
 
     #[test]

@@ -45,12 +45,14 @@ impl DBIterator {
         }
 
         for meta in sv.version.level(0) {
-            let path = sst_path(env.db_dir, meta.file_number);
-            let reader = SSTableReader::open(
-                env.fs.as_ref(),
-                &path,
-                env.open_options(meta, &sv.cf_options),
-            )?;
+            let reader = env.reader_cache.get_or_open(meta.file_number, || {
+                let path = sst_path(env.db_dir, meta.file_number);
+                SSTableReader::open(
+                    env.fs.as_ref(),
+                    &path,
+                    env.open_options(meta, &sv.cf_options),
+                )
+            })?;
             if meta.has_range_tombstones {
                 for frag in reader.range_tombstones().fragments() {
                     for &seq in &frag.seqs {
@@ -77,12 +79,14 @@ impl DBIterator {
             }
             for meta in &files {
                 if meta.has_range_tombstones {
-                    let path = sst_path(env.db_dir, meta.file_number);
-                    let reader = SSTableReader::open(
-                        env.fs.as_ref(),
-                        &path,
-                        env.open_options(meta, &sv.cf_options),
-                    )?;
+                    let reader = env.reader_cache.get_or_open(meta.file_number, || {
+                        let path = sst_path(env.db_dir, meta.file_number);
+                        SSTableReader::open(
+                            env.fs.as_ref(),
+                            &path,
+                            env.open_options(meta, &sv.cf_options),
+                        )
+                    })?;
                     for frag in reader.range_tombstones().fragments() {
                         for &seq in &frag.seqs {
                             let effective = if seq == 0 && meta.global_seqno != 0 {

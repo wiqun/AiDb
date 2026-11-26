@@ -17,6 +17,9 @@
   - 打开阶段加载并解析 `Footer`, `MetaIndexBlock`, `IndexBlock`, 可选 `Filter` 块, `RangeDel` 块与 `SstProperties`.
   - `IndexBlock` 与 `Filter` 块优先通过 `BlockCache::get_pinned` / `insert_pinned(..., BlockPriority::High)` 常驻缓存并持有 `PinGuard`, 避免高频点查反复解码索引和布隆过滤器.
   - `DataBlock` 在 `ReadOptions::fill_cache = true` 时按 `BlockPriority::Data` 读写 `BlockCache`; `fill_cache = false` (如 Compaction 顺序扫) 绕过 `BlockCache` 写入, 防止污染热缓存.
+- **`SstReaderCache` 无锁读缓存**:
+  - 提供 16 分片 `ArcSwap<Vec<(u64, Arc<SSTableReader>)>>` 并发读缓存 (`new(max_open_files)`, `get_or_open`, `get_or_open_with`, `evict(file_number)`).
+  - 读热路径完全无互斥锁竞争并直接复用已解析的 `Footer`, `IndexBlock`, `Filter` 与 `RangeDel`; 仅缓存未命中时按分片锁打开并按有界容量淘汰.
 
 ## 2. SstLookup 六态语义与点查路径
 
@@ -28,9 +31,9 @@
 
 点查 `get(&self, read_opts: &ReadOptions, user_key: &[u8], read_seq: SequenceNumber) -> Result<SstLookup>` 流程:
 1. 先用 `FragmentedRangeTombstones::max_covering_seq(user_key, read_seq)` 计算覆盖该 `user_key` 的最大区间墓碑序列号 `range_del_seq`.
-2. 在 `IndexBlock` 二分查找第一个 `separator >= (user_key, read_seq, ValueType::Merge)`; 若越界且无有效 `range_del_seq`, 直接返回 `Ok(SstLookup::NotFound)`.
-3. 若存在 `Filter` 块, 调用 `filter_policy.key_may_match(user_key, filter)` 检查; 若返回 `false`, 增加 `bloom_useful` 统计并结合 `range_del_seq` 返回 `Deleted` 或 `NotFound` (跳过读取 `DataBlock`).
-4. 读取目标 `DataBlock` 并定位到 `target = (user_key, read_seq, ValueType::Merge)`; 若首个匹配点键 `k.user_key == user_key` 且 `k.seq > range_del_seq` (注意 `global_seqno` 映射):
+2. 若存在 `Filter` 块, 优先调用 `filter_policy.key_may_match(user_key, filter)` 检查; 若返回 `false`, 增加 `bloom_useful` 统计并结合 `range_del_seq` 直接返回 `Deleted` 或 `NotFound` (跳过 `IndexBlock` 二分与 `DataBlock` 读取).
+3. 在 `IndexBlock` 零分配二分查找第一个 `separator >= (user_key, read_seq, ValueType::Merge)`; 若越界且无有效 `range_del_seq`, 直接返回 `Ok(SstLookup::NotFound)`.
+4. 读取目标 `DataBlock` 并定位到 `target = (user_key, read_seq, ValueType::Merge)`, 通过 `value_bytes()` 零拷贝切分返回值; 若首个匹配点键 `k.user_key == user_key` 且 `k.seq > range_del_seq` (注意 `global_seqno` 映射):
    - `Put` -> `Found(val)`; `Delete` -> `Deleted`; `Merge` -> `Merge(val)`.
    - 若点键不存在或 `k.seq < range_del_seq`, 若 `range_del_seq.is_some()` 返回 `Deleted`, 否则 `NotFound` (若经过了 Bloom 放行则计入 `bloom_false_positive`).
 

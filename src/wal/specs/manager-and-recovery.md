@@ -53,6 +53,7 @@ impl WALManager {
     pub fn active_file_number(&self) -> u64;
     pub fn oldest_wal_number(&self) -> u64;
     pub fn total_wal_bytes(&self) -> u64;
+    pub fn active_wal_bytes(&self) -> u64;
     pub fn archived_wals(&self) -> &[WalFileMeta];
     pub fn close(self) -> Result<()>;
 }

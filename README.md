@@ -44,7 +44,7 @@ cargo test
 ## 文档导航
 
 - 仓级工程红线与常用命令: [AGENTS.md](./AGENTS.md)
-- 领域术语词典: [CONTEXT.md](./CONTEXT.md)
+- 领域术语词典: [GLOSSARY.md](./GLOSSARY.md)
 - 系统架构与组件目录: [ARCHITECTURE.md](./ARCHITECTURE.md)
 - 装配顺序与验收标准: [ROADMAP.md](./ROADMAP.md)
 - 外部黑盒与基准测试: [.agents/tests/README.md](./.agents/tests/README.md)

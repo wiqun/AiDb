@@ -424,7 +424,7 @@ impl BlockIterator {
         Ok(())
     }
 
-    fn read_key_at_restart(&self, index: usize) -> Result<Vec<u8>> {
+    fn compare_restart_key(&self, index: usize, target: &[u8]) -> Result<Ordering> {
         let offset = self.block.restart_offset(index)?;
         let slice = &self.block.data[offset..self.block.data_end()];
         let (shared, n1) = decode_varint32(slice)?;
@@ -438,17 +438,24 @@ impl BlockIterator {
         if key_end > self.block.data_end() {
             return Err(Error::Corruption("restart key exceeds data_end".into()));
         }
-        let mut k = self.block.data[key_start..key_end].to_vec();
+        let raw = &self.block.data[key_start..key_end];
         if self.is_internal
             && let Some(gseq) = self.global_seqno
-            && k.len() >= 8
-            && let (Ok(0), Ok(vtype)) = (extract_sequence(&k), extract_value_type(&k))
+            && raw.len() >= 8
+            && let (Ok(0), Ok(vtype)) = (extract_sequence(raw), extract_value_type(raw))
         {
-            let tail_start = k.len() - 8;
             let packed = (!(gseq << 8) & !0xff) | u64::from(vtype as u8);
-            k[tail_start..].copy_from_slice(&packed.to_be_bytes());
+            if raw.len() <= 256 {
+                let mut buf = [0u8; 256];
+                buf[..raw.len()].copy_from_slice(raw);
+                buf[raw.len() - 8..raw.len()].copy_from_slice(&packed.to_be_bytes());
+                return Ok(self.compare_keys(&buf[..raw.len()], target));
+            }
+            let mut k = raw.to_vec();
+            k[raw.len() - 8..].copy_from_slice(&packed.to_be_bytes());
+            return Ok(self.compare_keys(&k, target));
         }
-        Ok(k)
+        Ok(self.compare_keys(raw, target))
     }
 
     fn seek_restart_index_for(&self, target: &[u8]) -> Result<usize> {
@@ -456,14 +463,18 @@ impl BlockIterator {
         let mut right = self.block.num_restarts.saturating_sub(1);
         while left < right {
             let mid = (left + right).div_ceil(2);
-            let mid_key = self.read_key_at_restart(mid)?;
-            if self.compare_keys(&mid_key, target) == Ordering::Less {
+            if self.compare_restart_key(mid, target)? == Ordering::Less {
                 left = mid;
             } else {
                 right = mid - 1;
             }
         }
         Ok(left)
+    }
+
+    #[inline]
+    pub(crate) fn value_bytes(&self) -> Bytes {
+        self.block.data.slice(self.value_start..self.value_end)
     }
 }
 
@@ -515,8 +526,8 @@ impl InternalIterator for BlockIterator {
         let start_restart = if self.is_internal
             && let Some(hint) = self.block.hash_lookup_restart(extract_user_key(target))
         {
-            match self.read_key_at_restart(hint) {
-                Ok(hk) if self.compare_keys(&hk, target) != Ordering::Greater => hint,
+            match self.compare_restart_key(hint, target) {
+                Ok(ord) if ord != Ordering::Greater => hint,
                 Ok(_) => match self.seek_restart_index_for(target) {
                     Ok(idx) => idx,
                     Err(e) => {

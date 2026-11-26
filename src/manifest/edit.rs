@@ -18,6 +18,7 @@ const TAG_CREATE_CF: u8 = 5;
 const TAG_DROP_CF: u8 = 6;
 const TAG_ADD_FILE: u8 = 7;
 const TAG_DELETE_FILE: u8 = 8;
+const TAG_CF_FLUSHED_SEQ: u8 = 9;
 
 /// 创建 `ColumnFamily` 的增量记录.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +35,7 @@ pub struct VersionEdit {
     pub last_sequence: Option<SequenceNumber>,
     pub prev_log_number: Option<u64>,
     pub cf_log_numbers: Vec<(u32, u64)>,
+    pub cf_flushed_seqs: Vec<(u32, SequenceNumber)>,
     pub created_cfs: Vec<CreateColumnFamilyEdit>,
     pub dropped_cfs: Vec<u32>,
     pub added_files: Vec<(u32, usize, Arc<FileMetaData>)>,
@@ -46,6 +48,7 @@ impl VersionEdit {
             && self.last_sequence.is_none()
             && self.prev_log_number.is_none()
             && self.cf_log_numbers.is_empty()
+            && self.cf_flushed_seqs.is_empty()
             && self.created_cfs.is_empty()
             && self.dropped_cfs.is_empty()
             && self.added_files.is_empty()
@@ -65,6 +68,8 @@ impl VersionEdit {
         }
         self.cf_log_numbers
             .extend(other.cf_log_numbers.iter().copied());
+        self.cf_flushed_seqs
+            .extend(other.cf_flushed_seqs.iter().copied());
         self.created_cfs.extend(other.created_cfs.iter().cloned());
         self.dropped_cfs.extend(other.dropped_cfs.iter().copied());
         self.added_files.extend(other.added_files.iter().cloned());
@@ -96,6 +101,16 @@ impl VersionEdit {
             buf.push(TAG_CF_LOG_NUMBER);
             encode_varint32(&mut buf, cf_id);
             encode_varint64(&mut buf, log_num);
+        }
+        for &(cf_id, seq) in &self.cf_flushed_seqs {
+            if seq >= SEQUENCE_LIMIT {
+                return Err(Error::InvalidState(
+                    "VersionEdit cf_flushed_seq overflows 2^56".into(),
+                ));
+            }
+            buf.push(TAG_CF_FLUSHED_SEQ);
+            encode_varint32(&mut buf, cf_id);
+            encode_varint64(&mut buf, seq);
         }
         for cf in &self.created_cfs {
             buf.push(TAG_CREATE_CF);
@@ -148,6 +163,14 @@ impl VersionEdit {
                     let level = read_v32(&mut cursor)? as usize;
                     let file_num = read_v64(&mut cursor)?;
                     edit.deleted_files.push((cf_id, level, file_num));
+                }
+                TAG_CF_FLUSHED_SEQ => {
+                    let cf_id = read_v32(&mut cursor)?;
+                    let seq = read_v64(&mut cursor)?;
+                    if seq >= SEQUENCE_LIMIT {
+                        return Err(Error::Corruption("cf_flushed_seq overflows 2^56".into()));
+                    }
+                    edit.cf_flushed_seqs.push((cf_id, seq));
                 }
                 _ => return Err(Error::Corruption(format!("unknown VersionEdit tag: {tag}"))),
             }
@@ -288,6 +311,7 @@ mod tests {
             last_sequence: Some(100),
             prev_log_number: Some(2),
             cf_log_numbers: vec![(0, 5)],
+            cf_flushed_seqs: vec![(0, 40)],
             created_cfs: vec![CreateColumnFamilyEdit {
                 cf_id: 1,
                 name: "meta".into(),
@@ -351,6 +375,14 @@ mod tests {
         encode_varint64(&mut bad_seq, SEQUENCE_LIMIT);
         assert!(matches!(
             VersionEdit::decode(&bad_seq),
+            Err(Error::Corruption(_))
+        ));
+
+        let mut bad_flushed = vec![TAG_CF_FLUSHED_SEQ];
+        encode_varint32(&mut bad_flushed, 0);
+        encode_varint64(&mut bad_flushed, SEQUENCE_LIMIT);
+        assert!(matches!(
+            VersionEdit::decode(&bad_flushed),
             Err(Error::Corruption(_))
         ));
     }

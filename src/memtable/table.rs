@@ -205,15 +205,23 @@ impl MemTable {
     }
 
     pub fn put(&self, key: &[u8], value: &[u8], seq: SequenceNumber) -> Result<usize> {
-        self.insert_point(key, value, seq, ValueType::Put)
+        self.insert_point_bytes(key, Bytes::copy_from_slice(value), seq, ValueType::Put)
+    }
+
+    pub fn put_bytes(&self, key: &[u8], value: Bytes, seq: SequenceNumber) -> Result<usize> {
+        self.insert_point_bytes(key, value, seq, ValueType::Put)
     }
 
     pub fn delete(&self, key: &[u8], seq: SequenceNumber) -> Result<usize> {
-        self.insert_point(key, &[], seq, ValueType::Delete)
+        self.insert_point_bytes(key, Bytes::new(), seq, ValueType::Delete)
     }
 
     pub fn merge(&self, key: &[u8], operand: &[u8], seq: SequenceNumber) -> Result<usize> {
-        self.insert_point(key, operand, seq, ValueType::Merge)
+        self.insert_point_bytes(key, Bytes::copy_from_slice(operand), seq, ValueType::Merge)
+    }
+
+    pub fn merge_bytes(&self, key: &[u8], operand: Bytes, seq: SequenceNumber) -> Result<usize> {
+        self.insert_point_bytes(key, operand, seq, ValueType::Merge)
     }
 
     pub fn delete_range(&self, start: &[u8], end: &[u8], seq: SequenceNumber) -> Result<usize> {
@@ -290,19 +298,17 @@ impl MemTable {
             && !self.core.has_range_tombstones.load(Ordering::Acquire)
     }
 
-    fn insert_point(
+    fn insert_point_bytes(
         &self,
         key: &[u8],
-        value: &[u8],
+        value: Bytes,
         seq: SequenceNumber,
         vtype: ValueType,
     ) -> Result<usize> {
         self.ensure_writable(seq)?;
         let encoded = encode_internal_key(key, seq, vtype);
         let delta = encoded.len() + value.len() + SKIPLIST_NODE_OVERHEAD;
-        self.core
-            .map
-            .insert(MemKey::from_vec(encoded), Bytes::copy_from_slice(value));
+        self.core.map.insert(MemKey::from_vec(encoded), value);
         self.core.entry_count.fetch_add(1, Ordering::Relaxed);
         self.core.approx_bytes.fetch_add(delta, Ordering::Relaxed);
         self.core.note_sequence(seq);

@@ -26,7 +26,7 @@ flowchart LR
 | 结构 | 核心字段 | 说明与约束 |
 | :--- | :--- | :--- |
 | `FileMetaData` | `file_number: u64`, `file_size: u64`, `smallest_key: Bytes`, `largest_key: Bytes`, `num_entries: u64`, `num_deletions: u64`, `num_range_deletions: u64`, `num_merge_operands: u64`, `creation_time_secs: u64`, `global_seqno: SequenceNumber`, `has_range_tombstones: bool` | `smallest_key`/`largest_key` 为 `InternalKey`; 提供 `smallest_user_key()`, `largest_user_key()`, `tombstone_ratio() -> f64` |
-| `ColumnFamilyMeta` | `id: u32`, `name: String`, `max_levels: usize`, `log_number: u64`, `dropped: bool`, `version: Arc<Version>` | 单列族元数据快照与当前活跃层级视图 |
+| `ColumnFamilyMeta` | `id: u32`, `name: String`, `max_levels: usize`, `log_number: u64`, `flushed_seq: SequenceNumber`, `dropped: bool`, `version: Arc<Version>` | 单列族元数据快照与当前活跃层级视图 |
 
 ### `VersionEdit` TLV 二进制布局
 
@@ -42,6 +42,7 @@ flowchart LR
 | `6` | `DropColumnFamily` | `cf_id: varint32` |
 | `7` | `AddFile` | `cf_id: varint32` + `level: varint32` + `FileMetaData` 全字段 (`varint` + 长度前缀键) |
 | `8` | `DeleteFile` | `cf_id: varint32` + `level: varint32` + `file_number: varint64` |
+| `9` | `ColumnFamilyFlushedSeq` | `cf_id: varint32` + `flushed_seq: varint64` (须 `< SEQUENCE_LIMIT`) |
 
 ## 3. 接口定义与行为约定
 
@@ -77,5 +78,5 @@ impl VersionEdit {
 ```
 
 - **边界与异常约定**:
-  - `decode` 遇到未知 Tag, 截断 Varint/切片, 非法 UTF-8 列族名或 `last_sequence >= SEQUENCE_LIMIT` / `global_seqno >= SEQUENCE_LIMIT` 时一律返回 `Error::Corruption`;
+  - `decode` 遇到未知 Tag, 截断 Varint/切片, 非法 UTF-8 列族名或 `last_sequence >= SEQUENCE_LIMIT` / `global_seqno >= SEQUENCE_LIMIT` / `flushed_seq >= SEQUENCE_LIMIT` 时一律返回 `Error::Corruption` (`encode` 越界返回 `Error::InvalidState`);
   - `Version::apply_edits` 遇到 `level >= max_levels` 时返回 `Error::InvalidArgument`.

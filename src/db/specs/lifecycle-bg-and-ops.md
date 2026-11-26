@@ -5,7 +5,7 @@
 ## 1. 打开恢复, 目录锁与后台故障降级
 
 - **独占目录锁**: `DB::open` / `open_cf` 通过 `fs.lock_exclusive(&dir.join("LOCK"))` 持有排他锁, 即使 `use_wal = false` 也阻止多进程并发打开同一数据目录.
-- **启动恢复**: 若目录不存在且 `create_if_missing = true`, 调用 `VersionSet::create_new` 初始化默认 CF (`cf_id = 0`, `"default"`); 若存在且 `error_if_exists = true` 返回 `Error::InvalidState`. 否则调用 `VersionSet::recover`, 再经 `WalRecoveryIter::open(fs, dir, version_set.min_log_number())` 按 `cf_log_numbers` 过滤重放未持久化批并推进 `committed_sequence` 与新活跃 `WAL`.
+- **启动恢复**: 若目录不存在且 `create_if_missing = true`, 调用 `VersionSet::create_new` 初始化默认 CF (`cf_id = 0`, `"default"`); 若存在且 `error_if_exists = true` 返回 `Error::InvalidState`. 否则调用 `VersionSet::recover`; 若扫描到历史 `WAL`, 调用 `VersionSet::advance_next_file_number(max_wal + 1)` 防止文件号回卷复用, 再经 `WalRecoveryIter::open(fs, dir, version_set.min_log_number())` 对每条记录执行 `batch.file_number >= cf_min_log && cur_seq > cf_flushed_seq` 双重过滤重放未持久化批 (保障已刷盘且被 `CompactionFilter` 删除的键重启后绝不复活) 并推进 `committed_sequence` 与新活跃 `WAL`.
 - **`BackgroundError` 只读降级**: 后台 Flush 或 Compaction 遭遇任何不可恢复 I/O 或损坏错误时, `DB` 锁定首个错误进入只读故障态, 唤醒所有 `WriteStall` 阻塞写线程并拒绝后续前台写入 (`Error::BackgroundError`), 已持久化及内存数据仍可安全只读.
 
 ## 2. 事件驱动后台 Flush 与 Compaction
@@ -20,11 +20,13 @@ flowchart LR
   Job --> Listener["无锁后置回调 CompactionRemovalListener"]
 ```
 
+- **冻结轮转 WAL**: `freeze_cf_data` / `flush_cf` 在 `WriteThread::run_exclusive` 独占屏障内先对非空活跃 `WAL` 执行轮转 (`rotate_wal_if_non_empty`), 使新 `MemTable` 绑定新 `log_number`, 避免已刷盘 CF 继续钉住旧 `WAL`.
+- **单 CF 严格串行最老优先 Flush**: 每个 CF 维护 `flushing_mem_id`, `last_flushed_mem_id` 与 `flush_cv`, 同一时刻最多一个后台线程刷写该 CF 最老的 `ImmutableMemTable`, 提交 `VersionEdit` 时同步推进 `cf_flushed_seqs` 与 `last_sequence`; `flush_cf` 通过 `flush_cv` 阻塞等待目标 `target_mem_id` 完成落盘.
 - **严格后置回调**: `CompactionRemovalListener::on_latest_put_removed(cf_id, user_key)` 必须在 `VersionEdit` 落盘且 `SuperVersion` 原子安装**之后**, 且不持有任何内部锁的前提下调用.
-- **优雅退出**: `DB::drop` 置 `shutting_down = true` 并唤醒全部后台线程及 `WriteStall` 等待者, 在不持有内部锁的情况下 `join` 所有后台线程, 再优雅关闭 `WALManager` 并释放 `LOCK`.
+- **优雅退出**: `DB::drop` 置 `shutting_down = true`, 先从 `Mutex` 取出 `scheduler`, `wal` 与 `dir_lock` 并立即释放对应互斥锁, 唤醒全部后台线程, `WriteStall` 等待者与全部 CF `flush_cv`, 在不持有任何互斥锁的情况下 `join` 后台线程, 再优雅关闭 `WALManager` 并释放 `LOCK`; `create_column_family` 同样先释放 `version_set` 锁再获取 `wal` / `cfs` 锁.
 
 ## 3. 列族管理, Checkpoint 与外部 SST 导入
 
 - **ColumnFamily 生命周期**: `create_column_family` 分配 `cf_id` 并持久化 `VersionEdit`; `drop_column_family` (禁止删除 `"default"`) 持久化删除标记并拒绝新读写, 物理 SST 清理延迟至在途 `SuperVersion` 释放后执行.
 - **`Checkpoint::create`**: 刷盘当前 WAL 后创建目标目录, 硬链接全部存活 SST, 当前 `MANIFEST` 与必要 `WAL`, 写入 `CURRENT` 并 `sync_dir`, 生成完全独立可打开的数据库副本.
-- **`ingest_external_file`**: 校验外部 SST 合法性; 若键范围与活跃/冻结 `MemTable` 重叠且 `allow_blocking_flush = true` 先触发同步 Flush (否则报错); 硬链接 (跨文件系统时回退复制+重命名) 为新 `<file_number:06>.sst`, 经 `WriteThread` 串行分配 `global_seqno`, 选择无重叠最深层 (或 L0) 提交 `VersionEdit` 并原子安装 `SuperVersion`.
+- **`ingest_external_file`**: 校验外部 SST 合法性; 若键范围与活跃/冻结 `MemTable` 重叠且 `allow_blocking_flush = true` 先触发同步 Flush (否则报错); 硬链接 (跨文件系统时回退复制+重命名) 为新 `<file_number:06>.sst`, 经 `WriteThread::run_exclusive` 串行分配 `global_seqno`, 选择无重叠最深层 (或 L0) 提交 `VersionEdit` 并原子安装 `SuperVersion`.

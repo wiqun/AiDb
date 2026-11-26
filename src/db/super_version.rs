@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::cache::{BlockCache, TableCache};
 use crate::common::{
@@ -15,10 +15,12 @@ use crate::common::{
     MergeOutput, ReadOptions, Result, SequenceNumber, Statistics, ValueType,
     encode_internal_key_buffered, extract_sequence, extract_user_key, extract_value_type,
 };
+use crate::compaction::CompactionPicker;
 use crate::manifest::{FileMetaData, Version};
 use crate::memtable::{ImmutableMemTable, MemLookup, MemTable};
 use crate::sstable::{
-    BlockedBloomFilterPolicy, FilterPolicy, SSTableOpenOptions, SSTableReader, SstLookup, sst_path,
+    BlockedBloomFilterPolicy, FilterPolicy, SSTableOpenOptions, SSTableReader, SstLookup,
+    SstReaderCache, sst_path,
 };
 
 /// 单个 `ColumnFamily` 在某一逻辑时刻的无锁只读视图.
@@ -29,6 +31,7 @@ pub struct SuperVersion {
     pub imm_mems: Vec<Arc<ImmutableMemTable>>,
     pub version: Arc<Version>,
     pub cf_options: ColumnFamilyOptions,
+    pub pending_compaction_bytes: u64,
 }
 
 impl SuperVersion {
@@ -49,7 +52,8 @@ pub struct CfMutableState {
     pub version: Arc<Version>,
     pub next_sv_number: u64,
     pub next_mem_id: u64,
-    pub flushing_mem_ids: HashSet<u64>,
+    pub flushing_mem_id: Option<u64>,
+    pub last_flushed_mem_id: u64,
 }
 
 /// 单个 `ColumnFamily` 的运行时隔离控制块.
@@ -60,6 +64,7 @@ pub struct ColumnFamilyData {
     pub dropped: AtomicBool,
     pub super_version: ArcSwap<SuperVersion>,
     pub state: Mutex<CfMutableState>,
+    pub flush_cv: Condvar,
 }
 
 impl ColumnFamilyData {
@@ -72,6 +77,8 @@ impl ColumnFamilyData {
         dropped: bool,
     ) -> Self {
         let active_mem = Arc::new(MemTable::new(1, initial_log_number));
+        let pending_compaction_bytes =
+            CompactionPicker::estimate_pending_compaction_bytes(&version, &options);
         let sv = Arc::new(SuperVersion {
             sv_number: 1,
             cf_id: id,
@@ -79,6 +86,7 @@ impl ColumnFamilyData {
             imm_mems: Vec::new(),
             version: Arc::clone(&version),
             cf_options: options.clone(),
+            pending_compaction_bytes,
         });
         Self {
             id,
@@ -92,8 +100,10 @@ impl ColumnFamilyData {
                 version,
                 next_sv_number: 2,
                 next_mem_id: 2,
-                flushing_mem_ids: HashSet::new(),
+                flushing_mem_id: None,
+                last_flushed_mem_id: 0,
             }),
+            flush_cv: Condvar::new(),
         }
     }
 
@@ -109,6 +119,8 @@ impl ColumnFamilyData {
     pub fn install_super_version_locked(&self, st: &mut CfMutableState) -> Arc<SuperVersion> {
         let sv_num = st.next_sv_number;
         st.next_sv_number += 1;
+        let pending_compaction_bytes =
+            CompactionPicker::estimate_pending_compaction_bytes(&st.version, &self.options);
         let sv = Arc::new(SuperVersion {
             sv_number: sv_num,
             cf_id: self.id,
@@ -116,6 +128,7 @@ impl ColumnFamilyData {
             imm_mems: st.imm_mems.clone(),
             version: Arc::clone(&st.version),
             cf_options: self.options.clone(),
+            pending_compaction_bytes,
         });
         self.super_version.store(Arc::clone(&sv));
         sv
@@ -130,6 +143,7 @@ pub struct SstReadEnv<'a> {
     pub block_cache_namespace: u64,
     pub table_cache: Option<&'a Arc<TableCache>>,
     pub table_cache_namespace: u64,
+    pub reader_cache: &'a SstReaderCache,
     pub statistics: Option<&'a Arc<Statistics>>,
 }
 
@@ -175,12 +189,14 @@ pub fn lookup_in_super_version(
     let mut operands_newest_first: Vec<Bytes> = Vec::new();
     let merge_op = sv.cf_options.merge_operator.as_deref();
 
-    if let StepOutcome::Value(res) = apply_mem_lookup(
-        sv.active_mem.get(user_key, read_seq),
-        user_key,
-        merge_op,
-        &mut operands_newest_first,
-    )? {
+    if !sv.active_mem.is_empty()
+        && let StepOutcome::Value(res) = apply_mem_lookup(
+            sv.active_mem.get(user_key, read_seq),
+            user_key,
+            merge_op,
+            &mut operands_newest_first,
+        )?
+    {
         return Ok(res);
     }
 
@@ -311,13 +327,20 @@ fn lookup_single_sst(
     merge_op: Option<&dyn MergeOperator>,
     operands_newest_first: &mut Vec<Bytes>,
 ) -> Result<StepOutcome> {
-    let path = sst_path(env.db_dir, meta.file_number);
-    let reader = SSTableReader::open(
-        env.fs.as_ref(),
-        &path,
-        env.open_options(meta, &sv.cf_options),
-    )?;
-    match reader.get(read_opts, user_key, read_seq)? {
+    let open_reader = || {
+        let path = sst_path(env.db_dir, meta.file_number);
+        SSTableReader::open(
+            env.fs.as_ref(),
+            &path,
+            env.open_options(meta, &sv.cf_options),
+        )
+    };
+    let lookup = env
+        .reader_cache
+        .get_or_open_with(meta.file_number, open_reader, |reader| {
+            reader.get(read_opts, user_key, read_seq)
+        })?;
+    match lookup {
         SstLookup::NotFound => Ok(StepOutcome::Continue),
         SstLookup::Found(v) => {
             if operands_newest_first.is_empty() {
@@ -343,15 +366,25 @@ fn lookup_single_sst(
                 )?))
             }
         }
-        SstLookup::Merge(_) => collect_sst_merges(
-            &reader,
-            meta,
-            read_opts,
-            user_key,
-            read_seq,
-            merge_op,
-            operands_newest_first,
-        ),
+        SstLookup::Merge(_) => {
+            let reader = env.reader_cache.get_or_open(meta.file_number, || {
+                let path = sst_path(env.db_dir, meta.file_number);
+                SSTableReader::open(
+                    env.fs.as_ref(),
+                    &path,
+                    env.open_options(meta, &sv.cf_options),
+                )
+            })?;
+            collect_sst_merges(
+                &reader,
+                meta,
+                read_opts,
+                user_key,
+                read_seq,
+                merge_op,
+                operands_newest_first,
+            )
+        }
     }
 }
 
@@ -451,11 +484,12 @@ pub struct DbCompactionPointReader {
     pub block_cache_namespace: u64,
     pub table_cache: Option<Arc<TableCache>>,
     pub table_cache_namespace: u64,
+    pub reader_cache: Arc<SstReaderCache>,
 }
 
 impl CompactionPointReader for DbCompactionPointReader {
     fn get(&self, user_key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let sv = self.cf.load_super_version();
+        let sv = self.cf.super_version.load();
         let seq = self.committed_seq.load(Ordering::Acquire);
         let env = SstReadEnv {
             db_dir: &self.db_dir,
@@ -464,6 +498,7 @@ impl CompactionPointReader for DbCompactionPointReader {
             block_cache_namespace: self.block_cache_namespace,
             table_cache: self.table_cache.as_ref(),
             table_cache_namespace: self.table_cache_namespace,
+            reader_cache: &self.reader_cache,
             statistics: None,
         };
         let res = lookup_in_super_version(&sv, &env, &ReadOptions::default(), user_key, seq)?;
