@@ -5,12 +5,12 @@
 ## 1. 职责边界
 
 - **做什么**:
-  - 复用 `common` 的 32 KiB CRC32C 物理帧编解码器, 将单个 `WriteBatch` 或 `WriteGroup` 编码为单条 `BatchRecord` (`first_seq`, `op_count`, 多 CF `op_tag`/`cf_id`/`varint32` 键值);
-  - 管理 WAL 文件顺序写入, 空间预分配, 自动轮转 (`max_wal_size`) 与按需 `fsync`;
-  - 提供流式崩溃恢复迭代器, 仅允许在最后一个 WAL 文件物理尾部截断自愈未写完分片或预分配零尾, 中间任意损坏块硬报错 `Error::Corruption`;
-  - 基于活跃 CF 的 `min_log_number` 水位执行安全 WAL 回收, 并配合 `max_total_wal_size` 触发冷 CF 强制刷盘信号.
+  - 复用 `common` 的 `32 KiB` CRC32C 物理帧编解码器, 将单个 `WriteBatch` 或 `WriteGroup` 编码为单条 `BatchRecord` (`first_seq`, `op_count`, 多 CF `op_tag`/`cf_id`/`varint32` 键值);
+  - 管理 WAL 文件顺序写入, 空间预分配, 优雅轮转截断与按需 `fsync`;
+  - 提供 `WalRecoveryIter` 流式崩溃恢复迭代器, 仅允许在最后一个 WAL 文件物理尾部截断自愈, 非末文件截断或中间损坏块硬报 `Error::Corruption`;
+  - 基于 `min_log_number` 水位执行安全 WAL 回收, 并配合 `max_total_wal_size` 输出冷 CF 强制刷盘信号.
 - **不做什么**:
-  - 不持有数据目录独占 `LOCK` (由 `db` 直接持有), 不解析 `MemTable` 跳表结构或执行全量内存物化恢复.
+  - 不持有数据目录独占 `LOCK` (由 `db` 直接持有), 不私自分配全局文件编号, 不执行全量内存物化恢复.
 
 ## 2. 依赖关系
 
@@ -18,10 +18,11 @@
 
 ## 3. 核心对外抽象
 
-- 写入与管理: `WALManager`, `WalWriter`, `WalRecoveryIter`
-- 载荷模型: `BatchRecord`, `BatchOp`, `WalFileMeta`
+- 逻辑载荷: `BatchOpTag`, `BatchOp`, `BatchOpRef`, `BatchRecord`, `encode_batch_refs`
+- 管理与恢复: `WALManager`, `WalConfig`, `WalFileMeta`, `AppendOutcome`, `WalRecoveryIter`, `RecoveredBatch`, `RecoveryReport`
 
-## 4. 关联决策与契约状态
+## 4. 关联决策与详细契约导航
 
 - 关联决策: [ADR-0002](../../.agents/adr/0002-multi-instance-and-column-family.md), [ADR-0003](../../.agents/adr/0003-wal-batch-framing-and-recovery.md).
-- 组件契约状态: 契约文档 `src/wal/specs/` 与白盒测试待组件契约阶段补齐.
+- 批级逻辑载荷与编码格式规约: [specs/format-and-batch.md](./specs/format-and-batch.md) | 对应组内测试: [specs/format-and-batch-test.md](./specs/format-and-batch-test.md)
+- 日志管理, 轮转回收与流式崩溃恢复规约: [specs/manager-and-recovery.md](./specs/manager-and-recovery.md) | 对应组内测试: [specs/manager-and-recovery-test.md](./specs/manager-and-recovery-test.md)
