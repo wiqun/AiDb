@@ -42,6 +42,7 @@ impl Checkpoint {
                 None
             }
         };
+        let _gc_guard = inner.disable_file_deletions();
         let (live_files, manifest_num, min_log) = {
             let vs = inner.version_set.lock();
             (
@@ -137,7 +138,7 @@ pub(crate) fn ingest_external_files(
     // 3. 硬链接/复制为数据库新文件编号的 SST
     let mut prepared: Vec<(u64, PathBuf, Arc<FileMetaData>)> = Vec::with_capacity(staged.len());
     for (src_path, reader, min_uk, max_uk) in &staged {
-        let fnum = inner.version_set.lock().alloc_file_number();
+        let fnum = inner.alloc_file_number();
         let dst_path = sst_path(&inner.db_dir, fnum);
         if let Err(e) = link_or_copy(inner.fs.as_ref(), src_path, &dst_path) {
             for (_, p, _) in &prepared {

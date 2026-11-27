@@ -80,6 +80,15 @@ pub fn encode_batch_refs(
     ops: &[BatchOpRef<'_>],
     buf: &mut Vec<u8>,
 ) -> Result<()>;
+
+pub fn encode_batch_iter<'a, I>(
+    first_seq: SequenceNumber,
+    op_count: usize,
+    ops: I,
+    buf: &mut Vec<u8>,
+) -> Result<()>
+where
+    I: IntoIterator<Item = BatchOpRef<'a>>;
 ```
 
 - **校验不变量**:

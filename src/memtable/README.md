@@ -17,7 +17,7 @@
 
 ## 3. 核心对外抽象
 
-- 内存表视图: `MemTable`, `ImmutableMemTable`, `MemLookup`, `MemTableStats`
+- 内存表视图: `MemTable`, `ImmutableMemTable`, `MemBatchOp`, `MemLookup`, `MemTableStats`
 - 迭代器: `MemTableIterator`
 
 ## 4. 关联决策与详细契约导航

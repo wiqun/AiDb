@@ -1,42 +1,145 @@
-//! 纯 Safe Rust `WriteThread` Group Commit 写入管线 (零裸指针、精准交棒无惊群).
+//! 纯 Safe Rust `WriteThread` Group Commit 写入管线 (原子状态机, 自适应自旋/让出与并行派发).
 
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
 use crate::common::{Error, Result};
 
+const STATE_QUEUED: u8 = 0;
+const STATE_LOCKED_WAITING: u8 = 1;
+const STATE_ELECTED_LEADER: u8 = 2;
+const STATE_PARALLEL_WORK: u8 = 3;
+const STATE_DONE_OK: u8 = 4;
+const STATE_DONE_ERR: u8 = 5;
+
+const MASK_LEADER: u8 = 1 << STATE_ELECTED_LEADER;
+const MASK_DONE: u8 = (1 << STATE_DONE_OK) | (1 << STATE_DONE_ERR);
+const MASK_LEADER_OR_WORK_OR_DONE: u8 = MASK_LEADER | (1 << STATE_PARALLEL_WORK) | MASK_DONE;
+
+const MAX_SPIN_ITERS_FAST: u32 = 2048;
+const MAX_SPIN_ITERS_SYNC: u32 = 64;
+const MAX_YIELD_US: u64 = 250;
+const SLOW_YIELD_US: u64 = 30;
+const MAX_SLOW_YIELDS: usize = 4;
+const YIELD_SAMPLING_MASK: u32 = 63;
+
 /// 单个等待提交的写入槽位.
-pub struct WriteSlot<T> {
+pub struct WriteSlot<T, P = ()> {
     pub payload: Option<T>,
     pub sync: bool,
     pub disable_wal: bool,
     exclusive: bool,
-    state: Mutex<SlotState>,
-    cv: Condvar,
+    state: AtomicU8,
+    parallel_arg: OnceLock<P>,
+    err: Mutex<Option<Error>>,
+    wait_mu: Mutex<()>,
+    wait_cv: Condvar,
 }
 
-enum SlotState {
-    Queued,
-    ElectedLeader,
-    Done(Result<()>),
+impl<T, P> WriteSlot<T, P> {
+    fn new(payload: Option<T>, sync: bool, disable_wal: bool, exclusive: bool) -> Arc<Self> {
+        Arc::new(Self {
+            payload,
+            sync,
+            disable_wal,
+            exclusive,
+            state: AtomicU8::new(STATE_QUEUED),
+            parallel_arg: OnceLock::new(),
+            err: Mutex::new(None),
+            wait_mu: Mutex::new(()),
+            wait_cv: Condvar::new(),
+        })
+    }
+
+    #[inline]
+    pub fn reset_for_commit(&self) {
+        self.state.store(STATE_QUEUED, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn set_parallel_arg(&self, arg: P) {
+        let _ = self.parallel_arg.set(arg);
+    }
+
+    #[inline]
+    pub fn parallel_arg(&self) -> Option<&P> {
+        self.parallel_arg.get()
+    }
 }
 
-struct QueueState<T> {
+/// 组提交执行结果: 串行结果列表或已完成并行接力.
+pub enum GroupOutcome {
+    Serial(Result<Vec<Result<()>>>),
+    ParallelDone(Result<()>),
+}
+
+/// 可解绑的 Leader 生命周期守卫.
+pub struct LeaderGuard<'a, T, P> {
+    wt: &'a WriteThread<T, P>,
+    active: bool,
+}
+
+impl<'a, T, P> LeaderGuard<'a, T, P> {
+    fn new(wt: &'a WriteThread<T, P>) -> Self {
+        Self { wt, active: true }
+    }
+
+    /// 解除自动释放 (用于并行写组将领导权移交给最后一个完成者).
+    #[inline]
+    pub fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl<T, P> Drop for LeaderGuard<'_, T, P> {
+    fn drop(&mut self) {
+        if self.active {
+            self.wt.release_leadership();
+        }
+    }
+}
+
+struct QueueState<T, P> {
     leader_active: bool,
-    queue: VecDeque<Arc<WriteSlot<T>>>,
+    queue: VecDeque<Arc<WriteSlot<T, P>>>,
 }
 
 /// 纯 Safe Rust 批合并写线程协调器.
-pub struct WriteThread<T> {
+pub struct WriteThread<T, P = ()> {
     group_commit_batch_us: u64,
-    inner: Mutex<QueueState<T>>,
+    inner: Mutex<QueueState<T, P>>,
     batch_cv: Condvar,
+    leader_active_hint: AtomicBool,
+    yield_credit: AtomicI32,
+    wait_counter: AtomicU32,
 }
 
-impl<T> WriteThread<T> {
+impl<T> WriteThread<T, ()> {
+    /// 兼容旧接口: 提交单批写请求并由 Leader 串行合并执行.
+    pub fn submit<F>(&self, payload: T, sync: bool, disable_wal: bool, leader_fn: F) -> Result<()>
+    where
+        F: Fn(&[Arc<WriteSlot<T, ()>>]) -> Result<Vec<Result<()>>>,
+    {
+        self.submit_adaptive(
+            payload,
+            sync,
+            disable_wal,
+            |p, s, d| {
+                let slot = WriteSlot::new(Some(p), s, d, false);
+                let res = leader_fn(std::slice::from_ref(&slot))?;
+                res.into_iter().next().unwrap_or(Ok(()))
+            },
+            |slots, _lg| GroupOutcome::Serial(leader_fn(slots)),
+            |_slot, _| Ok(()),
+        )
+    }
+}
+
+impl<T, P> WriteThread<T, P> {
     pub fn new(group_commit_batch_us: u64) -> Self {
         Self {
             group_commit_batch_us,
@@ -45,29 +148,85 @@ impl<T> WriteThread<T> {
                 queue: VecDeque::new(),
             }),
             batch_cv: Condvar::new(),
+            leader_active_hint: AtomicBool::new(false),
+            yield_credit: AtomicI32::new(0),
+            wait_counter: AtomicU32::new(0),
         }
     }
 
-    /// 将写请求加入队列: 队首线程作为 Leader 批量合并执行并精准唤醒组内 Follower.
-    pub fn submit<F>(&self, payload: T, sync: bool, disable_wal: bool, leader_fn: F) -> Result<()>
-    where
-        F: FnOnce(&[Arc<WriteSlot<T>>]) -> Result<Vec<Result<()>>>,
-    {
-        let slot = Arc::new(WriteSlot {
-            payload: Some(payload),
-            sync,
-            disable_wal,
-            exclusive: false,
-            state: Mutex::new(SlotState::Queued),
-            cv: Condvar::new(),
-        });
+    #[inline]
+    pub fn complete_slot_ok(slot: &WriteSlot<T, P>) {
+        set_slot_state(slot, STATE_DONE_OK);
+    }
 
+    pub fn complete_slot_err(slot: &WriteSlot<T, P>, err: Error) {
+        *slot.err.lock() = Some(err);
+        set_slot_state(slot, STATE_DONE_ERR);
+    }
+
+    #[inline]
+    pub fn dispatch_parallel(slot: &WriteSlot<T, P>, arg: P) {
+        slot.set_parallel_arg(arg);
+        set_slot_state(slot, STATE_PARALLEL_WORK);
+    }
+
+    /// 等待槽位进入 `DONE_OK` 或 `DONE_ERR`.
+    pub fn await_done(&self, slot: &WriteSlot<T, P>, allow_yield: bool) -> Result<()> {
+        let st = self.await_state(slot, MASK_DONE, allow_yield);
+        take_slot_result(slot, st)
+    }
+
+    /// 释放当前 Leader 资格并唤醒下一任队首或置空活跃标记.
+    pub fn release_leadership(&self) {
+        let next_leader = {
+            let mut guard = self.inner.lock();
+            if let Some(front) = guard.queue.front().cloned() {
+                Some(front)
+            } else {
+                guard.leader_active = false;
+                self.leader_active_hint.store(false, Ordering::Relaxed);
+                None
+            }
+        };
+        if let Some(next) = next_leader {
+            set_slot_state(&next, STATE_ELECTED_LEADER);
+        }
+    }
+
+    /// 自适应提交通道: 支持无竞争零分配直通, 短时自旋/让出与并行 `MemTable` 写派发.
+    pub fn submit_adaptive<FS, FG, FP>(
+        &self,
+        payload: T,
+        sync: bool,
+        disable_wal: bool,
+        single_fn: FS,
+        group_fn: FG,
+        parallel_fn: FP,
+    ) -> Result<()>
+    where
+        FS: FnOnce(T, bool, bool) -> Result<()>,
+        FG: FnOnce(&[Arc<WriteSlot<T, P>>], &mut LeaderGuard<'_, T, P>) -> GroupOutcome,
+        FP: FnOnce(&Arc<WriteSlot<T, P>>, &P) -> Result<()>,
+    {
+        if self.group_commit_batch_us == 0 && !self.leader_active_hint.load(Ordering::Relaxed) {
+            let mut guard = self.inner.lock();
+            if !guard.leader_active && guard.queue.is_empty() {
+                guard.leader_active = true;
+                self.leader_active_hint.store(true, Ordering::Relaxed);
+                drop(guard);
+                let _lg = LeaderGuard::new(self);
+                return single_fn(payload, sync, disable_wal);
+            }
+        }
+
+        let slot = WriteSlot::new(Some(payload), sync, disable_wal, false);
         let mut is_leader = false;
         {
             let mut guard = self.inner.lock();
             guard.queue.push_back(Arc::clone(&slot));
             if !guard.leader_active && guard.queue.len() == 1 {
                 guard.leader_active = true;
+                self.leader_active_hint.store(true, Ordering::Relaxed);
                 is_leader = true;
             } else if self.group_commit_batch_us > 0 && guard.queue.len() == 2 {
                 self.batch_cv.notify_one();
@@ -75,44 +234,43 @@ impl<T> WriteThread<T> {
         }
 
         if !is_leader {
-            let mut sguard = slot.state.lock();
-            loop {
-                match std::mem::replace(&mut *sguard, SlotState::Queued) {
-                    SlotState::Done(res) => return res,
-                    SlotState::ElectedLeader => {
-                        is_leader = true;
-                        break;
-                    }
-                    SlotState::Queued => slot.cv.wait(&mut sguard),
+            let st = self.await_state(&slot, MASK_LEADER_OR_WORK_OR_DONE, !sync);
+            match st {
+                STATE_DONE_OK => return Ok(()),
+                STATE_DONE_ERR => return take_slot_result(&slot, st),
+                STATE_PARALLEL_WORK => {
+                    return if let Some(arg) = slot.parallel_arg() {
+                        parallel_fn(&slot, arg)
+                    } else {
+                        Err(Error::InvalidState("missing parallel task arg".into()))
+                    };
                 }
+                STATE_ELECTED_LEADER => is_leader = true,
+                _ => {}
             }
         }
 
         if is_leader {
-            struct LeaderGuard<'a, T>(&'a WriteThread<T>);
-            impl<T> Drop for LeaderGuard<'_, T> {
-                fn drop(&mut self) {
-                    self.0.release_leadership();
+            let batch = self.drain_leader_batch();
+            let mut lg = LeaderGuard::new(self);
+            match group_fn(&batch, &mut lg) {
+                GroupOutcome::ParallelDone(res) => return res,
+                GroupOutcome::Serial(outcome) => {
+                    drop(lg);
+                    let mut results = normalize_group_outcome(&batch, outcome);
+                    for (s, res) in batch.iter().zip(results.iter_mut()).skip(1) {
+                        let r = std::mem::replace(res, Ok(()));
+                        match r {
+                            Ok(()) => Self::complete_slot_ok(s),
+                            Err(e) => Self::complete_slot_err(s, e),
+                        }
+                    }
+                    return results.into_iter().next().unwrap_or(Ok(()));
                 }
             }
-
-            let batch = self.drain_leader_batch();
-            let _guard = LeaderGuard(self);
-            let outcome = leader_fn_dispatch(&batch, leader_fn);
-            for (s, res) in batch.iter().zip(outcome) {
-                let mut sg = s.state.lock();
-                *sg = SlotState::Done(res);
-                s.cv.notify_one();
-            }
         }
 
-        let mut sguard = slot.state.lock();
-        match std::mem::replace(&mut *sguard, SlotState::Queued) {
-            SlotState::Done(res) => res,
-            _ => Err(Error::InvalidState(
-                "leader finished without slot result".into(),
-            )),
-        }
+        self.await_done(&slot, !sync)
     }
 
     /// 独占屏障执行: 排空前序写组后独占成为 Leader 执行闭包, 严禁被跳过或与普通写交错.
@@ -120,20 +278,14 @@ impl<T> WriteThread<T> {
     where
         F: FnOnce() -> Result<R>,
     {
-        let slot = Arc::new(WriteSlot {
-            payload: None,
-            sync: false,
-            disable_wal: true,
-            exclusive: true,
-            state: Mutex::new(SlotState::Queued),
-            cv: Condvar::new(),
-        });
+        let slot = WriteSlot::new(None, false, true, true);
 
         let became_leader_immediately = {
             let mut guard = self.inner.lock();
             guard.queue.push_back(Arc::clone(&slot));
             if !guard.leader_active && guard.queue.len() == 1 {
                 guard.leader_active = true;
+                self.leader_active_hint.store(true, Ordering::Relaxed);
                 guard.queue.pop_front();
                 true
             } else {
@@ -142,10 +294,7 @@ impl<T> WriteThread<T> {
         };
 
         if !became_leader_immediately {
-            let mut sguard = slot.state.lock();
-            while !matches!(*sguard, SlotState::ElectedLeader) {
-                slot.cv.wait(&mut sguard);
-            }
+            let _ = self.await_state(&slot, MASK_LEADER, true);
             let mut guard = self.inner.lock();
             if guard
                 .queue
@@ -156,35 +305,73 @@ impl<T> WriteThread<T> {
             }
         }
 
-        struct ExclusiveLeaderGuard<'a, T>(&'a WriteThread<T>);
-        impl<T> Drop for ExclusiveLeaderGuard<'_, T> {
-            fn drop(&mut self) {
-                self.0.release_leadership();
-            }
-        }
-
-        let _leader_guard = ExclusiveLeaderGuard(self);
+        let _leader_guard = LeaderGuard::new(self);
         f()
     }
 
-    fn release_leadership(&self) {
-        let next_leader = {
-            let mut guard = self.inner.lock();
-            if let Some(front) = guard.queue.front().cloned() {
-                Some(front)
-            } else {
-                guard.leader_active = false;
-                None
-            }
+    fn await_state(&self, slot: &WriteSlot<T, P>, goal_mask: u8, allow_yield: bool) -> u8 {
+        let spin_iters = if allow_yield {
+            MAX_SPIN_ITERS_FAST
+        } else {
+            MAX_SPIN_ITERS_SYNC
         };
-        if let Some(next) = next_leader {
-            let mut sg = next.state.lock();
-            *sg = SlotState::ElectedLeader;
-            next.cv.notify_one();
+        for _ in 0..spin_iters {
+            let st = slot.state.load(Ordering::Acquire);
+            if state_in_mask(st, goal_mask) {
+                return st;
+            }
+            std::hint::spin_loop();
         }
+
+        let mut st = slot.state.load(Ordering::Acquire);
+        if state_in_mask(st, goal_mask) {
+            return st;
+        }
+
+        let mut update_ctx = false;
+        let mut would_spin_again = false;
+        if allow_yield {
+            let cnt = self.wait_counter.fetch_add(1, Ordering::Relaxed);
+            update_ctx = (cnt & YIELD_SAMPLING_MASK) == 0;
+            if update_ctx || self.yield_credit.load(Ordering::Relaxed) >= 0 {
+                let spin_begin = Instant::now();
+                let mut iter_begin = spin_begin;
+                let mut slow_yields = 0usize;
+                while iter_begin.duration_since(spin_begin).as_micros() <= u128::from(MAX_YIELD_US)
+                {
+                    std::thread::yield_now();
+                    st = slot.state.load(Ordering::Acquire);
+                    if state_in_mask(st, goal_mask) {
+                        would_spin_again = true;
+                        break;
+                    }
+                    let now = Instant::now();
+                    if now.duration_since(iter_begin).as_micros() >= u128::from(SLOW_YIELD_US) {
+                        slow_yields += 1;
+                        if slow_yields >= MAX_SLOW_YIELDS {
+                            update_ctx = true;
+                            break;
+                        }
+                    }
+                    iter_begin = now;
+                }
+            }
+        }
+
+        if !state_in_mask(st, goal_mask) {
+            st = blocking_await_state(slot, goal_mask);
+        }
+
+        if update_ctx {
+            let v = self.yield_credit.load(Ordering::Relaxed);
+            let delta = if would_spin_again { 131_072 } else { -131_072 };
+            self.yield_credit
+                .store(v - (v / 1024) + delta, Ordering::Relaxed);
+        }
+        st
     }
 
-    fn drain_leader_batch(&self) -> Vec<Arc<WriteSlot<T>>> {
+    fn drain_leader_batch(&self) -> Vec<Arc<WriteSlot<T, P>>> {
         let mut guard = self.inner.lock();
         if self.group_commit_batch_us > 0
             && guard.queue.len() == 1
@@ -208,11 +395,68 @@ impl<T> WriteThread<T> {
     }
 }
 
-fn leader_fn_dispatch<T, F>(batch: &[Arc<WriteSlot<T>>], leader_fn: F) -> Vec<Result<()>>
-where
-    F: FnOnce(&[Arc<WriteSlot<T>>]) -> Result<Vec<Result<()>>>,
-{
-    match leader_fn(batch) {
+#[inline]
+fn state_in_mask(state: u8, mask: u8) -> bool {
+    ((1u8 << state) & mask) != 0
+}
+
+#[inline]
+fn set_slot_state<T, P>(slot: &WriteSlot<T, P>, new_state: u8) {
+    let cur = slot.state.load(Ordering::Acquire);
+    if cur != STATE_LOCKED_WAITING
+        && slot
+            .state
+            .compare_exchange(cur, new_state, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        return;
+    }
+    let _g = slot.wait_mu.lock();
+    slot.state.store(new_state, Ordering::Release);
+    slot.wait_cv.notify_one();
+}
+
+fn blocking_await_state<T, P>(slot: &WriteSlot<T, P>, goal_mask: u8) -> u8 {
+    let mut g = slot.wait_mu.lock();
+    loop {
+        let cur = slot.state.load(Ordering::Acquire);
+        if state_in_mask(cur, goal_mask) {
+            return cur;
+        }
+        if cur != STATE_LOCKED_WAITING
+            && let Err(actual) = slot.state.compare_exchange(
+                cur,
+                STATE_LOCKED_WAITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            && state_in_mask(actual, goal_mask)
+        {
+            return actual;
+        }
+        slot.wait_cv.wait(&mut g);
+    }
+}
+
+fn take_slot_result<T, P>(slot: &WriteSlot<T, P>, state: u8) -> Result<()> {
+    match state {
+        STATE_DONE_OK => Ok(()),
+        STATE_DONE_ERR => Err(slot
+            .err
+            .lock()
+            .take()
+            .unwrap_or_else(|| Error::InvalidState("missing slot error".into()))),
+        _ => Err(Error::InvalidState(
+            "leader finished without slot result".into(),
+        )),
+    }
+}
+
+fn normalize_group_outcome<T, P>(
+    batch: &[Arc<WriteSlot<T, P>>],
+    outcome: Result<Vec<Result<()>>>,
+) -> Vec<Result<()>> {
+    match outcome {
         Ok(results) if results.len() == batch.len() => results,
         Ok(_) => batch
             .iter()
@@ -348,5 +592,77 @@ mod tests {
             h.join().expect("join");
         }
         assert_eq!(exclusive_runs.load(Ordering::Acquire), 20);
+    }
+
+    #[test]
+    fn write_thread_uncontended_and_parallel_dispatch() {
+        let wt = Arc::new(WriteThread::<usize, Arc<AtomicUsize>>::new(0));
+        let single_hits = Arc::new(AtomicUsize::new(0));
+        wt.submit_adaptive(
+            7,
+            false,
+            false,
+            |v, _, _| {
+                assert_eq!(v, 7);
+                single_hits.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+        )
+        .expect("single fast path ok");
+        assert_eq!(single_hits.load(Ordering::Relaxed), 1);
+
+        let sum = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let wt_c = Arc::clone(&wt);
+            let sum_c = Arc::clone(&sum);
+            handles.push(thread::spawn(move || {
+                wt_c.submit_adaptive(
+                    tid + 1,
+                    false,
+                    false,
+                    |v, _, _| {
+                        sum_c.fetch_add(v, Ordering::Relaxed);
+                        Ok(())
+                    },
+                    |slots, lg| {
+                        if slots.len() == 1 {
+                            sum_c.fetch_add(slots[0].payload.unwrap_or(0), Ordering::Relaxed);
+                            return GroupOutcome::Serial(Ok(vec![Ok(())]));
+                        }
+                        let rem = Arc::new(AtomicUsize::new(slots.len()));
+                        lg.disarm();
+                        for s in slots.iter().skip(1) {
+                            WriteThread::dispatch_parallel(s, Arc::clone(&rem));
+                        }
+                        sum_c.fetch_add(slots[0].payload.unwrap_or(0), Ordering::Relaxed);
+                        if rem.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            wt_c.release_leadership();
+                            for s in slots.iter().skip(1) {
+                                WriteThread::complete_slot_ok(s);
+                            }
+                            return GroupOutcome::ParallelDone(Ok(()));
+                        }
+                        GroupOutcome::ParallelDone(wt_c.await_done(&slots[0], true))
+                    },
+                    |slot, rem| {
+                        sum_c.fetch_add(slot.payload.unwrap_or(0), Ordering::Relaxed);
+                        slot.reset_for_commit();
+                        if rem.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            wt_c.release_leadership();
+                            WriteThread::complete_slot_ok(slot);
+                            return Ok(());
+                        }
+                        wt_c.await_done(slot, true)
+                    },
+                )
+            }));
+        }
+        for h in handles {
+            h.join().expect("join").expect("parallel ok");
+        }
+        assert_eq!(sum.load(Ordering::Relaxed), 10);
     }
 }

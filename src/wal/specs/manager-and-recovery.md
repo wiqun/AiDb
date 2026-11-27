@@ -15,8 +15,8 @@ flowchart LR
 ```
 
 - **职责与边界**: `wal` **不持有数据目录独占 `LOCK`** (由 `db` 持有), 不私自分配全局文件号; `WALManager::open` 与 `rotate` 均由上层传入递增的 `file_number`, 避免与 `SSTable` / `MANIFEST` 编号冲突.
-- **优雅轮转截断不变量**: 启用预分配时活跃 `WAL` 末尾可能存在未写入区域; `WALManager::rotate(new_file_number)` 在切换新文件前必须对旧文件执行 `truncate(written_bytes)` + `sync_all()`, 保证全部已归档 `WAL` 文件在精确 `Eof` 结束.
-- **多 CF 回收与总量水位**: `purge_obsolete(min_log_number)` 仅删除编号 `< min_log_number` 的已归档文件 (绝不删除当前活跃 `WAL`); 当 `total_wal_bytes` 超过 `max_total_wal_size` 时, `AppendOutcome.exceeds_total_wal_limit = true` 触发上层对钉住最老 `WAL` 的冷 CF 执行强制 Flush.
+- **优雅轮转截断不变量**: `WALManager::rotate_with_sync(new_file_number, sync_old)` 在切换新文件前若启用预分配 (`preallocate_size > 0`) 则执行 `truncate(written_bytes)` (否则 `flush()`), 仅当 `sync_old || sync_on_write` 时对旧文件执行 `sync_all()`; `rotate(new_file_number)` 等价于 `rotate_with_sync(..., true)`.
+- **多 CF 回收与总量水位**: `take_obsolete(min_log_number)` 仅在内存中摘除编号 `< min_log_number` 的已归档元数据并扣减 `archived_bytes` (不做文件 I/O, 供上层在锁外执行 `remove_file`); `purge_obsolete(min_log_number)` 组合摘除并立即删除对应文件 (绝不删除当前活跃 `WAL`). 当 `total_wal_bytes` 超过 `max_total_wal_size` 时, `AppendOutcome.exceeds_total_wal_limit = true` 触发上层对钉住最老 `WAL` 的冷 CF 执行强制 Flush.
 - **流式恢复与完整性红线**: `WalRecoveryIter` 按批流式输出, 不将历史 `WAL` 全量物化进 `Vec`; 仅在**最后一个 `WAL` 文件**末尾遇到 `TruncatedTail` 时执行截断自愈, 非末尾文件的截断或任何位置的损坏块一律返回 `Error::Corruption`.
 
 ## 2. 数据结构与字段定义
@@ -46,9 +46,14 @@ impl WALManager {
         stats: Option<Arc<Statistics>>,
     ) -> Result<Self>;
     pub fn append_batch(&mut self, first_seq: SequenceNumber, ops: &[BatchOpRef<'_>], sync: bool) -> Result<AppendOutcome>;
+    pub fn append_batch_iter<'a, I>(&mut self, first_seq: SequenceNumber, op_count: usize, ops: I, sync: bool) -> Result<AppendOutcome>
+    where
+        I: IntoIterator<Item = BatchOpRef<'a>>;
     pub fn append_encoded(&mut self, encoded_batch: &[u8], sync: bool) -> Result<AppendOutcome>;
     pub fn sync(&mut self) -> Result<()>;
     pub fn rotate(&mut self, new_file_number: u64) -> Result<()>;
+    pub fn rotate_with_sync(&mut self, new_file_number: u64, sync_old: bool) -> Result<()>;
+    pub fn take_obsolete(&mut self, min_log_number: u64) -> Vec<WalFileMeta>;
     pub fn purge_obsolete(&mut self, min_log_number: u64) -> Result<Vec<u64>>;
     pub fn active_file_number(&self) -> u64;
     pub fn oldest_wal_number(&self) -> u64;

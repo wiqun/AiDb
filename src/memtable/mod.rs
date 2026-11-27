@@ -6,4 +6,4 @@ pub mod table;
 
 pub use iterator::MemTableIterator;
 pub use mem_key::{MemKey, MemKeyLike, MemKeyLookup};
-pub use table::{ImmutableMemTable, MemLookup, MemTable, MemTableStats};
+pub use table::{ImmutableMemTable, MemBatchOp, MemLookup, MemTable, MemTableStats};

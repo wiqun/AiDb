@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -63,6 +63,7 @@ pub struct ColumnFamilyData {
     pub options: ColumnFamilyOptions,
     pub dropped: AtomicBool,
     pub super_version: ArcSwap<SuperVersion>,
+    pub live_svs: Mutex<Vec<Weak<SuperVersion>>>,
     pub state: Mutex<CfMutableState>,
     pub flush_cv: Condvar,
 }
@@ -88,12 +89,14 @@ impl ColumnFamilyData {
             cf_options: options.clone(),
             pending_compaction_bytes,
         });
+        let initial_weak = Arc::downgrade(&sv);
         Self {
             id,
             name,
             options,
             dropped: AtomicBool::new(dropped),
             super_version: ArcSwap::from(sv),
+            live_svs: Mutex::new(vec![initial_weak]),
             state: Mutex::new(CfMutableState {
                 active_mem,
                 imm_mems: Vec::new(),
@@ -130,8 +133,28 @@ impl ColumnFamilyData {
             cf_options: self.options.clone(),
             pending_compaction_bytes,
         });
+        {
+            let mut live = self.live_svs.lock();
+            live.retain(|w| w.strong_count() > 0);
+            live.push(Arc::downgrade(&sv));
+        }
         self.super_version.store(Arc::clone(&sv));
         sv
+    }
+
+    /// 收集本列族全部存活历史/当前 `SuperVersion` 引用的 SST 文件编号, 并顺手清理死引用.
+    pub fn collect_all_referenced_files(&self, out: &mut HashSet<u64>) {
+        let mut live = self.live_svs.lock();
+        live.retain(|w| {
+            if let Some(sv) = w.upgrade() {
+                sv.collect_referenced_files(out);
+                true
+            } else {
+                false
+            }
+        });
+        drop(live);
+        self.super_version.load().collect_referenced_files(out);
     }
 }
 
@@ -143,7 +166,7 @@ pub struct SstReadEnv<'a> {
     pub block_cache_namespace: u64,
     pub table_cache: Option<&'a Arc<TableCache>>,
     pub table_cache_namespace: u64,
-    pub reader_cache: &'a SstReaderCache,
+    pub reader_cache: &'a Arc<SstReaderCache>,
     pub statistics: Option<&'a Arc<Statistics>>,
 }
 

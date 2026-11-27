@@ -4,7 +4,7 @@
 
 ## 1. 多路归并迭代器
 
-- `LevelConcatIterator`: 面向已按 `smallest_user_key` 升序且互不重叠的 `L1+` 文件切片, 延迟打开当前光标所在的 `SSTableReader`, 支持双向遍历 (`next`/`prev`) 与基于文件范围二分查找的 `seek`/`seek_for_prev`, 任何打开或读取错误立即传播到 `status()`.
+- `LevelConcatIterator`: 面向已按 `smallest_user_key` 升序且互不重叠的 `L1+` 文件切片, 支持通过 `LevelConcatIterator::with_reader_cache` 复用实例级 `SstReaderCache` 延迟打开当前光标所在的 `SSTableReader`, 复用健康同文件游标并按单文件精确隔离 `global_seqno` (`(meta.global_seqno != 0).then_some(meta.global_seqno)`), 支持双向遍历 (`next`/`prev`) 与基于文件范围二分查找的 `seek`/`seek_for_prev`, 任何打开或读取错误立即传播到 `status()`.
 - `MergingIterator`: 聚合若干内部迭代器 (`L0` 单文件迭代器 + `L1+` `LevelConcatIterator`), 按 `compare_internal_key` 顺序 (`user_key ASC, seq DESC, value_type ASC`) 归并, 支持 `seek_to_first`, `seek_to_last`, `seek`, `seek_for_prev`, `next`, `prev`. 任意子迭代器报错时立即置无效状态并通过 `status()` 暴露.
 
 ## 2. KeyMergeProcessor 快照安全状态机

@@ -20,13 +20,13 @@ flowchart LR
   Job --> Listener["无锁后置回调 CompactionRemovalListener"]
 ```
 
-- **冻结轮转 WAL**: `freeze_cf_data` / `flush_cf` 在 `WriteThread::run_exclusive` 独占屏障内先对非空活跃 `WAL` 执行轮转 (`rotate_wal_if_non_empty`), 使新 `MemTable` 绑定新 `log_number`, 避免已刷盘 CF 继续钉住旧 `WAL`.
-- **单 CF 严格串行最老优先 Flush**: 每个 CF 维护 `flushing_mem_id`, `last_flushed_mem_id` 与 `flush_cv`, 同一时刻最多一个后台线程刷写该 CF 最老的 `ImmutableMemTable`, 提交 `VersionEdit` 时同步推进 `cf_flushed_seqs` 与 `last_sequence`; `flush_cf` 通过 `flush_cv` 阻塞等待目标 `target_mem_id` 完成落盘.
+- **冻结轮转 WAL**: `freeze_cf_data` / `flush_cf` 在 `WriteThread` 串行上下文内按 `sync_wal` 调用 `rotate_wal_if_non_empty(sync_wal)` 轮转非空活跃 `WAL` (在 `sync=false` 下仅切换并刷新新旧文件句柄, 剥离前台 `sync_all()`), 使新 `MemTable` 绑定新 `log_number`, 避免已刷盘 CF 继续钉住旧 `WAL`. 文件编号通过 `DbInner::alloc_file_number()` (`VersionSet::next_file_number_handle()`) wait-free 原子分配, 避免被后台 `MANIFEST sync_all()` 阻塞.
+- **单 CF 严格串行最老优先 Flush**: 每个 CF 维护 `flushing_mem_id`, `last_flushed_mem_id` 与 `flush_cv`, 同一时刻最多一个后台线程刷写该 CF 最老的 `ImmutableMemTable`, 提交 `VersionEdit` 时同步推进 `cf_flushed_seqs`, `last_sequence` 并顺手读取 `min_log_number`; 若 `file_deletions_disabled == 0`, 短持 `wal.lock()` 调用 `take_obsolete` 后在锁外执行 `remove_file`; `flush_cf` 通过 `flush_cv` 阻塞等待目标 `target_mem_id` 完成落盘.
 - **严格后置回调**: `CompactionRemovalListener::on_latest_put_removed(cf_id, user_key)` 必须在 `VersionEdit` 落盘且 `SuperVersion` 原子安装**之后**, 且不持有任何内部锁的前提下调用.
-- **优雅退出**: `DB::drop` 置 `shutting_down = true`, 先从 `Mutex` 取出 `scheduler`, `wal` 与 `dir_lock` 并立即释放对应互斥锁, 唤醒全部后台线程, `WriteStall` 等待者与全部 CF `flush_cv`, 在不持有任何互斥锁的情况下 `join` 后台线程, 再优雅关闭 `WALManager` 并释放 `LOCK`; `create_column_family` 同样先释放 `version_set` 锁再获取 `wal` / `cfs` 锁.
+- **优雅退出**: `DB::drop` 置 `shutting_down = true`, 先从 `Mutex` 取出 `scheduler` 并立即释放锁, 在不持有任何互斥锁的情况下 `join` 后台线程, 随后在释放 `dir_lock` 前执行收尾 `gc_obsolete_files` 与优雅关闭 `WALManager`; `create_column_family` 同样先释放 `version_set` 锁再获取 `wal` / `cfs` 锁.
 
 ## 3. 列族管理, Checkpoint 与外部 SST 导入
 
-- **ColumnFamily 生命周期**: `create_column_family` 分配 `cf_id` 并持久化 `VersionEdit`; `drop_column_family` (禁止删除 `"default"`) 持久化删除标记并拒绝新读写, 物理 SST 清理延迟至在途 `SuperVersion` 释放后执行.
-- **`Checkpoint::create`**: 刷盘当前 WAL 后创建目标目录, 硬链接全部存活 SST, 当前 `MANIFEST` 与必要 `WAL`, 写入 `CURRENT` 并 `sync_dir`, 生成完全独立可打开的数据库副本.
+- **ColumnFamily 生命周期**: `create_column_family` 分配 `cf_id` 并持久化 `VersionEdit`; `drop_column_family` (禁止删除 `"default"`) 持久化删除标记, 拒绝新读写并安装空 `Version` `SuperVersion`, 物理 SST 清理延迟至在途 `SuperVersion` 释放后执行.
+- **`Checkpoint::create`**: 刷盘当前 `WAL` 并持有 `disable_file_deletions()` (`FileDeletionGuard`) 保护硬链接窗口, 硬链接全部存活 SST, 复制当前 `MANIFEST` 与活跃 `WAL`, 写入 `CURRENT` 并 `sync_dir`, 生成完全独立可打开的数据库副本.
 - **`ingest_external_file`**: 校验外部 SST 合法性; 若键范围与活跃/冻结 `MemTable` 重叠且 `allow_blocking_flush = true` 先触发同步 Flush (否则报错); 硬链接 (跨文件系统时回退复制+重命名) 为新 `<file_number:06>.sst`, 经 `WriteThread::run_exclusive` 串行分配 `global_seqno`, 选择无重叠最深层 (或 L0) 提交 `VersionEdit` 并原子安装 `SuperVersion`.

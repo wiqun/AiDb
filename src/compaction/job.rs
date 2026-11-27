@@ -386,9 +386,7 @@ impl CompactionJob {
     fn open_sst(&self, meta: &FileMetaData) -> Result<Arc<SSTableReader>> {
         let mut opts = self.ctx.base_open_options.clone();
         opts.file_number = meta.file_number;
-        if meta.global_seqno != 0 {
-            opts.global_seqno = Some(meta.global_seqno);
-        }
+        opts.global_seqno = (meta.global_seqno != 0).then_some(meta.global_seqno);
         let path = sst_path(&self.ctx.db_dir, meta.file_number);
         SSTableReader::open(self.ctx.fs.as_ref(), &path, opts)
     }

@@ -54,6 +54,9 @@ impl MemTable {
     pub fn merge(&self, key: &[u8], operand: &[u8], seq: SequenceNumber) -> Result<usize>;
     pub fn merge_bytes(&self, key: &[u8], operand: Bytes, seq: SequenceNumber) -> Result<usize>;
     pub fn delete_range(&self, start: &[u8], end: &[u8], seq: SequenceNumber) -> Result<usize>;
+    pub fn apply_batch<'a, I>(&self, first_seq: SequenceNumber, op_count: usize, ops: I) -> Result<usize>
+    where
+        I: IntoIterator<Item = MemBatchOp<'a>>;
     pub fn get(&self, user_key: &[u8], max_seq: SequenceNumber) -> MemLookup;
     pub fn is_frozen(&self) -> bool;
     pub fn freeze(&self) -> ImmutableMemTable;

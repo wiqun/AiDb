@@ -182,6 +182,35 @@ pub fn encode_batch_refs(
     Ok(())
 }
 
+/// 将任意借用操作迭代器直接编码为 `BatchRecord` 写入 `buf` (免构造中间切片).
+pub fn encode_batch_iter<'a, I>(
+    first_seq: SequenceNumber,
+    op_count: usize,
+    ops: I,
+    buf: &mut Vec<u8>,
+) -> Result<()>
+where
+    I: IntoIterator<Item = BatchOpRef<'a>>,
+{
+    validate_batch_bounds(first_seq, op_count, false)?;
+    let count_u32 = u32::try_from(op_count)
+        .map_err(|_| Error::InvalidArgument("BatchRecord op_count exceeds u32::MAX".into()))?;
+
+    buf.extend_from_slice(&first_seq.to_le_bytes());
+    buf.extend_from_slice(&count_u32.to_le_bytes());
+    let mut actual = 0usize;
+    for op in ops {
+        encode_one_op(&op, buf)?;
+        actual += 1;
+    }
+    if actual != op_count {
+        return Err(Error::InvalidState(format!(
+            "BatchRecord op_count mismatch: expected {op_count}, encoded {actual}"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_batch_bounds(
     first_seq: SequenceNumber,
     op_count: usize,

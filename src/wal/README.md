@@ -18,7 +18,7 @@
 
 ## 3. 核心对外抽象
 
-- 逻辑载荷: `BatchOpTag`, `BatchOp`, `BatchOpRef`, `BatchRecord`, `encode_batch_refs`
+- 逻辑载荷: `BatchOpTag`, `BatchOp`, `BatchOpRef`, `BatchRecord`, `encode_batch_refs`, `encode_batch_iter`
 - 管理与恢复: `WALManager`, `WalConfig`, `WalFileMeta`, `AppendOutcome`, `WalRecoveryIter`, `RecoveredBatch`, `RecoveryReport`
 
 ## 4. 关联决策与详细契约导航

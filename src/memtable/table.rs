@@ -69,17 +69,26 @@ impl MemTableCore {
         }
     }
 
+    fn note_sequence_range(&self, min_s: SequenceNumber, max_s: SequenceNumber) {
+        let cur_min = self.min_seq.load(Ordering::Relaxed);
+        if cur_min == 0 || min_s < cur_min {
+            let _ = self
+                .min_seq
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    if cur == 0 || min_s < cur {
+                        Some(min_s)
+                    } else {
+                        None
+                    }
+                });
+        }
+        if max_s > self.max_seq.load(Ordering::Relaxed) {
+            self.max_seq.fetch_max(max_s, Ordering::Relaxed);
+        }
+    }
+
     fn note_sequence(&self, seq: SequenceNumber) {
-        let _ = self
-            .min_seq
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                if cur == 0 || seq < cur {
-                    Some(seq)
-                } else {
-                    None
-                }
-            });
-        self.max_seq.fetch_max(seq, Ordering::Relaxed);
+        self.note_sequence_range(seq, seq);
     }
 
     fn stats(&self) -> MemTableStats {
@@ -178,6 +187,14 @@ fn build_delete_lookup(operands: &mut Vec<Bytes>) -> MemLookup {
     }
 }
 
+/// 批写入单条内存操作描述.
+pub enum MemBatchOp<'a> {
+    Put(&'a [u8], Bytes),
+    Delete(&'a [u8]),
+    Merge(&'a [u8], Bytes),
+    DeleteRange(&'a [u8], &'a [u8]),
+}
+
 /// 活跃并发内存表 (单 `ColumnFamily` 专属).
 pub struct MemTable {
     core: Arc<MemTableCore>,
@@ -222,6 +239,81 @@ impl MemTable {
 
     pub fn merge_bytes(&self, key: &[u8], operand: Bytes, seq: SequenceNumber) -> Result<usize> {
         self.insert_point_bytes(key, operand, seq, ValueType::Merge)
+    }
+
+    /// 批量写入同表连续序列号操作, 整批仅做一次边界校验与原子统计聚合.
+    pub fn apply_batch<'a, I>(
+        &self,
+        first_seq: SequenceNumber,
+        op_count: usize,
+        ops: I,
+    ) -> Result<usize>
+    where
+        I: IntoIterator<Item = MemBatchOp<'a>>,
+    {
+        if op_count == 0 {
+            return Ok(0);
+        }
+        let last_seq = first_seq
+            .checked_add((op_count - 1) as u64)
+            .ok_or_else(|| Error::InvalidState("MemTable sequence overflow".into()))?;
+        self.ensure_writable(first_seq)?;
+        check_sequence(last_seq)?;
+
+        let mut point_count = 0u64;
+        let mut rt_count = 0u64;
+        let mut total_delta = 0usize;
+
+        for (seq, op) in (first_seq..).zip(ops) {
+            match op {
+                MemBatchOp::Put(k, v) => {
+                    total_delta += self.insert_point_raw(k, v, seq, ValueType::Put);
+                    point_count += 1;
+                }
+                MemBatchOp::Delete(k) => {
+                    total_delta += self.insert_point_raw(k, Bytes::new(), seq, ValueType::Delete);
+                    point_count += 1;
+                }
+                MemBatchOp::Merge(k, op_val) => {
+                    total_delta += self.insert_point_raw(k, op_val, seq, ValueType::Merge);
+                    point_count += 1;
+                }
+                MemBatchOp::DeleteRange(start, end) => {
+                    if start < end {
+                        let delta = start.len() + end.len() + SKIPLIST_NODE_OVERHEAD;
+                        let rt = RangeTombstone {
+                            start: Bytes::copy_from_slice(start),
+                            end: Bytes::copy_from_slice(end),
+                            sequence: seq,
+                        };
+                        self.core.range_tombstones.write().push(rt);
+                        rt_count += 1;
+                        total_delta += delta;
+                    }
+                }
+            }
+        }
+
+        if point_count > 0 {
+            self.core
+                .entry_count
+                .fetch_add(point_count, Ordering::Relaxed);
+        }
+        if rt_count > 0 {
+            self.core
+                .has_range_tombstones
+                .store(true, Ordering::Release);
+            self.core
+                .range_tombstone_count
+                .fetch_add(rt_count, Ordering::Relaxed);
+        }
+        if total_delta > 0 {
+            self.core
+                .approx_bytes
+                .fetch_add(total_delta, Ordering::Relaxed);
+        }
+        self.core.note_sequence_range(first_seq, last_seq);
+        Ok(total_delta)
     }
 
     pub fn delete_range(&self, start: &[u8], end: &[u8], seq: SequenceNumber) -> Result<usize> {
@@ -298,6 +390,19 @@ impl MemTable {
             && !self.core.has_range_tombstones.load(Ordering::Acquire)
     }
 
+    fn insert_point_raw(
+        &self,
+        key: &[u8],
+        value: Bytes,
+        seq: SequenceNumber,
+        vtype: ValueType,
+    ) -> usize {
+        let encoded = encode_internal_key(key, seq, vtype);
+        let delta = encoded.len() + value.len() + SKIPLIST_NODE_OVERHEAD;
+        self.core.map.insert(MemKey::from_vec(encoded), value);
+        delta
+    }
+
     fn insert_point_bytes(
         &self,
         key: &[u8],
@@ -306,9 +411,7 @@ impl MemTable {
         vtype: ValueType,
     ) -> Result<usize> {
         self.ensure_writable(seq)?;
-        let encoded = encode_internal_key(key, seq, vtype);
-        let delta = encoded.len() + value.len() + SKIPLIST_NODE_OVERHEAD;
-        self.core.map.insert(MemKey::from_vec(encoded), value);
+        let delta = self.insert_point_raw(key, value, seq, vtype);
         self.core.entry_count.fetch_add(1, Ordering::Relaxed);
         self.core.approx_bytes.fetch_add(delta, Ordering::Relaxed);
         self.core.note_sequence(seq);

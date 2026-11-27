@@ -1,6 +1,7 @@
 //! 统一双向 `DBIterator` (聚合 `MemTable` / `ImmutableMemTable` / `SSTable` 与 `DeleteRange` 掩盖).
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 
@@ -10,12 +11,14 @@ use crate::common::{
     encode_internal_key_buffered, extract_user_key,
 };
 use crate::compaction::{LevelConcatIterator, MergingIterator};
+use crate::db::inner::DbInner;
 use crate::db::super_version::{SstReadEnv, SuperVersion};
 use crate::sstable::{SSTableReader, sst_path};
 
 /// 跨多层并发安全只读快照双向迭代器 (`'static`).
 pub struct DBIterator {
-    sv: Arc<SuperVersion>,
+    db: Arc<DbInner>,
+    sv: Option<Arc<SuperVersion>>,
     read_seq: SequenceNumber,
     read_opts: ReadOptions,
     merge_iter: MergingIterator,
@@ -28,6 +31,7 @@ pub struct DBIterator {
 
 impl DBIterator {
     pub(crate) fn open(
+        db: Arc<DbInner>,
         sv: Arc<SuperVersion>,
         env: &SstReadEnv<'_>,
         read_opts: ReadOptions,
@@ -104,18 +108,22 @@ impl DBIterator {
                 }
             }
             let base_opts = env.open_options(&files[0], &sv.cf_options);
-            children.push(Box::new(LevelConcatIterator::new(
-                files,
-                env.db_dir.to_path_buf(),
-                Arc::clone(env.fs),
-                base_opts,
-                read_opts.clone(),
-            )));
+            children.push(Box::new(
+                LevelConcatIterator::new(
+                    files,
+                    env.db_dir.to_path_buf(),
+                    Arc::clone(env.fs),
+                    base_opts,
+                    read_opts.clone(),
+                )
+                .with_reader_cache(Arc::clone(env.reader_cache)),
+            ));
         }
 
         let range_tombstones = FragmentedRangeTombstones::from_tombstones(all_rts);
         Ok(Self {
-            sv,
+            db,
+            sv: Some(sv),
             read_seq,
             read_opts,
             merge_iter: MergingIterator::new(children),
@@ -323,7 +331,11 @@ impl DBIterator {
         if merge_ops.is_empty() {
             return Ok(if terminated { base } else { None });
         }
-        let Some(op) = self.sv.cf_options.merge_operator.as_deref() else {
+        let Some(op) = self
+            .sv
+            .as_ref()
+            .and_then(|sv| sv.cf_options.merge_operator.as_deref())
+        else {
             return Ok(base);
         };
         merge_ops.reverse();
@@ -391,6 +403,16 @@ impl DBIterator {
         }
         if let Err(e) = self.merge_iter.status() {
             self.err = Some(e);
+        }
+    }
+}
+
+impl Drop for DBIterator {
+    fn drop(&mut self) {
+        self.merge_iter = MergingIterator::new(Vec::new());
+        let _ = self.sv.take();
+        if !self.db.is_shutting_down() && self.db.has_obsolete_ssts.load(Ordering::Acquire) {
+            crate::db::background::gc_obsolete_files(&self.db);
         }
     }
 }

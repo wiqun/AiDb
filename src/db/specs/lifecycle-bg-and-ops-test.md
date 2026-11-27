@@ -25,3 +25,5 @@
 - `regression_bug_02_compaction_filter_persists_after_reopen_single_and_multi_cf`: 单 CF 与多 CF 场景下 `CompactionFilter` 移除键并关闭重开, 验证 WAL 轮转与 `cf_flushed_seq` 水位双保险阻止已删键复活.
 - `regression_bug_03_concurrent_flush_and_compact_preserves_order`: 多线程并发写 + `flush_cf` + `compact_range_cf`, 验证单 CF 最老优先串行 Flush 与 `flush_cv` 等待机制保证键值版本不乱序, 已删键不复活.
 - `regression_open_db_advances_wal_number_past_crash_wal`: 模拟残留高编号 WAL 崩溃重启, 验证 `DB::open` 推进 `next_file_number` 不覆盖已有 WAL.
+- `[Regression]` `regression_bug_04_iterator_pins_obsolete_sst_until_drop` (`src/db/regression_tests.rs`): 验证在途 `DBIterator` 钉住旧 `SuperVersion` 阻止 `gc_obsolete_files` 提前删文件并在 `Drop` 时补扫回收.
+- `[Regression]` `regression_bug_04_guard_and_drop_cf_pin_obsolete_sst` (`src/db/regression_tests.rs`): 验证 `FileDeletionGuard` 与 `drop_column_family` 下的延迟文件清理正确性.

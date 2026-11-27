@@ -108,6 +108,7 @@ pub struct LogFrameWriter<W: LogSink> {
     sink: W,
     block_offset: usize,
     total_written: u64,
+    scratch: Vec<u8>,
 }
 
 impl<W: LogSink> LogFrameWriter<W> {
@@ -116,6 +117,7 @@ impl<W: LogSink> LogFrameWriter<W> {
             sink,
             block_offset: 0,
             total_written: 0,
+            scratch: Vec::new(),
         }
     }
 
@@ -125,6 +127,7 @@ impl<W: LogSink> LogFrameWriter<W> {
             sink,
             block_offset,
             total_written: initial_offset,
+            scratch: Vec::new(),
         }
     }
 
@@ -186,21 +189,33 @@ impl<W: LogSink> LogFrameWriter<W> {
     }
 
     fn emit_physical_record(&mut self, rec_type: RecordType, data: &[u8]) -> Result<()> {
+        const STACK_BUF_SIZE: usize = 4096;
         let len_u16 = u16::try_from(data.len())
             .map_err(|_| Error::InvalidArgument("log fragment exceeds u16::MAX".into()))?;
-        let type_byte = [rec_type as u8];
-        let crc = mask_crc(crc32c::crc32c_append(crc32c(&type_byte), data));
-
-        let mut header = [0u8; LOG_HEADER_SIZE];
-        header[..4].copy_from_slice(&crc.to_le_bytes());
-        header[4..6].copy_from_slice(&len_u16.to_le_bytes());
-        header[6] = rec_type as u8;
-
-        self.sink.write_all(&header)?;
-        if !data.is_empty() {
-            self.sink.write_all(data)?;
-        }
         let written = LOG_HEADER_SIZE + data.len();
+
+        if written <= STACK_BUF_SIZE {
+            let mut buf = [0u8; STACK_BUF_SIZE];
+            buf[4..6].copy_from_slice(&len_u16.to_le_bytes());
+            buf[6] = rec_type as u8;
+            if !data.is_empty() {
+                buf[LOG_HEADER_SIZE..written].copy_from_slice(data);
+            }
+            let crc = mask_crc(crc32c(&buf[6..written]));
+            buf[..4].copy_from_slice(&crc.to_le_bytes());
+            self.sink.write_all(&buf[..written])?;
+        } else {
+            self.scratch.clear();
+            self.scratch.reserve(written);
+            self.scratch.resize(4, 0);
+            self.scratch.extend_from_slice(&len_u16.to_le_bytes());
+            self.scratch.push(rec_type as u8);
+            self.scratch.extend_from_slice(data);
+            let crc = mask_crc(crc32c(&self.scratch[6..written]));
+            self.scratch[..4].copy_from_slice(&crc.to_le_bytes());
+            self.sink.write_all(&self.scratch[..written])?;
+        }
+
         self.block_offset += written;
         self.total_written += written as u64;
         Ok(())

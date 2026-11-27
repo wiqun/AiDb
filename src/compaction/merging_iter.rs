@@ -9,7 +9,9 @@ use crate::common::{
     compare_internal_key, encode_internal_key_buffered, extract_user_key,
 };
 use crate::manifest::FileMetaData;
-use crate::sstable::{SSTableIterator, SSTableOpenOptions, SSTableReader, sst_path};
+use crate::sstable::{
+    SSTableIterator, SSTableOpenOptions, SSTableReader, SstReaderCache, sst_path,
+};
 
 /// 沿互不重叠且按 `smallest_user_key` 升序排列的 `L1+` SST 文件延迟打开并双向遍历.
 pub struct LevelConcatIterator {
@@ -18,6 +20,7 @@ pub struct LevelConcatIterator {
     fs: Arc<dyn FileSystem>,
     base_open_opts: SSTableOpenOptions,
     read_opts: ReadOptions,
+    reader_cache: Option<Arc<SstReaderCache>>,
     file_idx: usize,
     current_iter: Option<SSTableIterator>,
     err: Option<Error>,
@@ -38,10 +41,17 @@ impl LevelConcatIterator {
             fs,
             base_open_opts,
             read_opts,
+            reader_cache: None,
             file_idx: len,
             current_iter: None,
             err: None,
         }
+    }
+
+    /// 绑定 `SstReaderCache`, 避免跨文件迭代重复打开 SST 与反复解码元数据块.
+    pub fn with_reader_cache(mut self, cache: Arc<SstReaderCache>) -> Self {
+        self.reader_cache = Some(cache);
+        self
     }
 
     fn invalidate(&mut self) {
@@ -54,14 +64,26 @@ impl LevelConcatIterator {
             self.invalidate();
             return false;
         }
+        if self.file_idx == idx
+            && self
+                .current_iter
+                .as_ref()
+                .is_some_and(|it| it.status().is_ok())
+        {
+            return true;
+        }
         let meta = &self.files[idx];
         let mut opts = self.base_open_opts.clone();
         opts.file_number = meta.file_number;
-        if meta.global_seqno != 0 {
-            opts.global_seqno = Some(meta.global_seqno);
-        }
+        opts.global_seqno = (meta.global_seqno != 0).then_some(meta.global_seqno);
         let path = sst_path(&self.db_dir, meta.file_number);
-        match SSTableReader::open(self.fs.as_ref(), &path, opts) {
+        let opened = match &self.reader_cache {
+            Some(cache) => cache.get_or_open(meta.file_number, || {
+                SSTableReader::open(self.fs.as_ref(), &path, opts)
+            }),
+            None => SSTableReader::open(self.fs.as_ref(), &path, opts),
+        };
+        match opened {
             Ok(reader) => {
                 self.file_idx = idx;
                 self.current_iter = Some(reader.iter(self.read_opts.clone()));
@@ -599,5 +621,41 @@ mod tests {
         bad_concat.next();
         assert!(!bad_concat.valid());
         assert!(bad_concat.status().is_err());
+    }
+
+    #[test]
+    fn level_concat_iter_uses_reader_cache_and_isolates_global_seqno() {
+        let dir = TempDir::new().expect("tempdir");
+        let posix = Arc::new(PosixFs);
+        let mut f1 = (*write_test_sst(posix.as_ref(), dir.path(), 11, &[(b"a", 0, b"va")])).clone();
+        f1.global_seqno = 50;
+        let f2 = write_test_sst(posix.as_ref(), dir.path(), 12, &[(b"b", 10, b"vb")]);
+        let cache = Arc::new(SstReaderCache::new(16));
+
+        let base_opts = SSTableOpenOptions {
+            global_seqno: Some(50),
+            ..Default::default()
+        };
+        let mut concat = LevelConcatIterator::new(
+            vec![Arc::new(f1), f2],
+            dir.path().to_path_buf(),
+            posix.clone(),
+            base_opts,
+            ReadOptions::default(),
+        )
+        .with_reader_cache(Arc::clone(&cache));
+
+        concat.seek_to_first();
+        assert!(concat.valid());
+        assert_eq!(crate::common::extract_sequence(concat.key()).unwrap(), 50);
+        concat.next();
+        assert!(concat.valid());
+        assert_eq!(crate::common::extract_sequence(concat.key()).unwrap(), 10);
+
+        // 反向回到已缓存文件应命中 SstReaderCache
+        let _ = posix.remove_file(&sst_path(dir.path(), 11));
+        concat.prev();
+        assert!(concat.valid());
+        assert_eq!(concat.value(), b"va");
     }
 }
