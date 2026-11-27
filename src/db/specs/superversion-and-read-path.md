@@ -28,5 +28,5 @@ flowchart LR
 ## 3. Snapshot 与双向 DBIterator
 
 - `SnapshotList` 维护活跃快照序列号引用计数 (`BTreeMap<SequenceNumber, usize>`), `Snapshot::drop` 自动释放引用, `active_sequences()` 返回严格升序快照边界供 Compaction 分段.
-- `DBIterator` 聚合 `active_mem.iter()`, `imm_mems.iter()`, `L0` `SSTableIterator` 与 `L1+` `LevelConcatIterator` 组成 `MergingIterator`, 同时将 `active_mem.raw_range_tombstones()`, `imm_mems.raw_range_tombstones()` 与各含墓碑 SST 的 `RangeTombstone` 编译为统一 `FragmentedRangeTombstones`.
+- `DBIterator` 聚合非空 `active_mem.iter()`, `imm_mems.iter()`, `L0` `SSTableIterator` 与 `L1+` `LevelConcatIterator` 组成 `MergingIterator` (空 `active_mem` 自动跳过, 遍历复用 `scratch_key` / `current_value` 缓冲并零分配解析序列号/类型), 同时将活跃/不可变内存表与各含墓碑 SST 的 `RangeTombstone` 编译为统一 `FragmentedRangeTombstones`.
 - 迭代严格过滤 `seq > read_seq`, 被 `RangeTombstone` (`rseq > point_seq`) 或 `Delete` 掩盖的键, 对 `Merge` 键折叠后再呈现, 并强制遵守 `iterate_lower_bound` 与 `iterate_upper_bound`.

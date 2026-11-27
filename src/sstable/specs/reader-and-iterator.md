@@ -42,7 +42,7 @@
 - `SSTableIterator` 实现 `crate::common::InternalIterator`, 拥有 `Arc<SSTableReader>` 与当前 `DataBlock` 迭代器, 无借用生命周期 (`'static`).
 - 支持 `seek_to_first`, `seek_to_last`, `seek(target)`, `seek_for_prev(target)`, `next`, `prev`, `valid`, `key`, `value`, `status`.
 - 关键语义:
-  - 跨块前进 (`next`) 与后退 (`prev`) 时自动切换 `IndexBlock` 游标并加载相邻 `DataBlock`;
+  - 跨块前进 (`next`) 与后退 (`prev`) 时自动切换 `IndexBlock` 游标并加载相邻 `DataBlock`; 连续前向顺序跨块未命中 `BlockCache` 达 `2` 次时自动触发自适应顺序预读 (`SeqReadahead`: `8 KiB -> 256 KiB`), 非顺序定位 (`seek`/`prev`/`seek_to_last`/`seek_for_prev`) 重置计数, 预读 I/O 失败立即回退精确单块读;
   - 当 `global_seqno = Some(seq)` 时, `key()` 对原始 `seq == 0` 的条目透明替换其末尾 8B tag 中的序列号为 `seq` 并保持 `ValueType` 不变;
   - 遵循 `ReadOptions::verify_checksums` 与 `ReadOptions::fill_cache`;
   - 任何 I/O 或 CRC 校验错误都会使迭代器进入无效状态 (`valid() == false`), 并通过 `status() -> Result<()>` 向上层暴露完整错误.

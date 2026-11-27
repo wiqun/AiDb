@@ -6,200 +6,13 @@ use bytes::Bytes;
 
 use crate::common::{
     Error, InternalIterator, MAX_SEQUENCE, Result, SequenceNumber, ValueType, compare_internal_key,
-    decode_varint32, encode_internal_key, encode_varint32, extract_sequence, extract_user_key,
-    extract_value_type,
+    decode_varint32, encode_internal_key, extract_sequence, extract_user_key, extract_value_type,
+};
+pub use crate::sstable::block_builder::BlockBuilder;
+use crate::sstable::block_builder::{
+    EMPTY_BUCKET, HASH_INDEX_BIT, MAX_HASH_RESTARTS, hash_user_key_bucket,
 };
 use crate::sstable::format::clone_error;
-
-const HASH_INDEX_BIT: u32 = 1 << 31;
-const EMPTY_BUCKET: u8 = 254;
-const COLLISION_BUCKET: u8 = 255;
-const MAX_HASH_RESTARTS: usize = 253;
-
-/// 前缀压缩有序块构建器 (可用于 `DataBlock`, `IndexBlock` 与 `MetaIndexBlock`).
-pub struct BlockBuilder {
-    restart_interval: usize,
-    enable_hash_index: bool,
-    buffer: Vec<u8>,
-    restarts: Vec<u32>,
-    counter: usize,
-    last_key: Vec<u8>,
-    bucket_owners: Vec<BucketState>,
-    hash_disabled: bool,
-}
-
-#[derive(Clone)]
-enum BucketState {
-    Empty,
-    Single { user_key: Vec<u8>, restart_idx: u8 },
-    Collision,
-}
-
-impl BlockBuilder {
-    pub fn new(restart_interval: usize, enable_hash_index: bool) -> Self {
-        let interval = restart_interval.max(1);
-        let bucket_owners = if enable_hash_index {
-            vec![BucketState::Empty; 251]
-        } else {
-            Vec::new()
-        };
-        Self {
-            restart_interval: interval,
-            enable_hash_index,
-            buffer: Vec::with_capacity(4096),
-            restarts: vec![0],
-            counter: 0,
-            last_key: Vec::new(),
-            bucket_owners,
-            hash_disabled: !enable_hash_index,
-        }
-    }
-
-    /// 估算当前已累积块的字节占用.
-    pub fn estimated_size(&self) -> usize {
-        self.buffer.len() + self.restarts.len() * 4 + 4
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.buffer.is_empty()
-    }
-
-    /// 追加一条有序键值对.
-    pub fn add(&mut self, key: &[u8], value: &[u8]) {
-        let mut shared = 0usize;
-        if self.counter < self.restart_interval {
-            let min_len = self.last_key.len().min(key.len());
-            while shared < min_len && self.last_key[shared] == key[shared] {
-                shared += 1;
-            }
-        } else {
-            self.restarts.push(self.buffer.len() as u32);
-            self.counter = 0;
-        }
-
-        let non_shared = key.len() - shared;
-        encode_varint32(&mut self.buffer, shared as u32);
-        encode_varint32(&mut self.buffer, non_shared as u32);
-        encode_varint32(&mut self.buffer, value.len() as u32);
-        self.buffer.extend_from_slice(&key[shared..]);
-        self.buffer.extend_from_slice(value);
-
-        self.record_hash_entry(extract_user_key(key));
-        self.last_key.clear();
-        self.last_key.extend_from_slice(key);
-        self.counter += 1;
-    }
-
-    fn record_hash_entry(&mut self, user_key: &[u8]) {
-        if self.hash_disabled {
-            return;
-        }
-        if self.restarts.len() > MAX_HASH_RESTARTS {
-            self.hash_disabled = true;
-            self.bucket_owners.clear();
-            return;
-        }
-        let restart_idx = (self.restarts.len() - 1) as u8;
-        let bucket = hash_user_key_bucket(user_key, self.bucket_owners.len());
-        match &self.bucket_owners[bucket] {
-            BucketState::Empty => {
-                self.bucket_owners[bucket] = BucketState::Single {
-                    user_key: user_key.to_vec(),
-                    restart_idx,
-                };
-            }
-            BucketState::Single {
-                user_key: existing, ..
-            } => {
-                if existing.as_slice() != user_key {
-                    self.bucket_owners[bucket] = BucketState::Collision;
-                }
-            }
-            BucketState::Collision => {}
-        }
-    }
-
-    /// 结束当前块构建并输出序列化字节.
-    pub fn finish(mut self) -> Vec<u8> {
-        let use_hash = self.enable_hash_index
-            && !self.hash_disabled
-            && !self.buffer.is_empty()
-            && self.restarts.len() <= MAX_HASH_RESTARTS;
-
-        if use_hash {
-            let buckets = build_hash_buckets(&self.bucket_owners, self.restarts.len());
-            self.buffer.extend_from_slice(&buckets);
-            self.buffer.push(buckets.len() as u8);
-        }
-
-        for &r in &self.restarts {
-            self.buffer.extend_from_slice(&r.to_le_bytes());
-        }
-        let mut flags = self.restarts.len() as u32;
-        if use_hash {
-            flags |= HASH_INDEX_BIT;
-        }
-        self.buffer.extend_from_slice(&flags.to_le_bytes());
-        self.buffer
-    }
-}
-
-fn build_hash_buckets(bucket_owners: &[BucketState], num_restarts: usize) -> Vec<u8> {
-    let num_buckets = compute_bucket_count(num_restarts);
-    let has_collision = bucket_owners
-        .iter()
-        .any(|s| matches!(s, BucketState::Collision));
-    if num_buckets == bucket_owners.len() || has_collision {
-        return bucket_owners
-            .iter()
-            .map(|s| match s {
-                BucketState::Empty => EMPTY_BUCKET,
-                BucketState::Single { restart_idx, .. } => *restart_idx,
-                BucketState::Collision => COLLISION_BUCKET,
-            })
-            .collect();
-    }
-    let mut buckets = vec![EMPTY_BUCKET; num_buckets];
-    let mut seen: Vec<Option<&[u8]>> = vec![None; num_buckets];
-    for state in bucket_owners {
-        if let BucketState::Single {
-            user_key,
-            restart_idx,
-        } = state
-        {
-            let b = hash_user_key_bucket(user_key, num_buckets);
-            if buckets[b] == EMPTY_BUCKET {
-                buckets[b] = *restart_idx;
-                seen[b] = Some(user_key.as_slice());
-            } else if seen[b] != Some(user_key.as_slice()) {
-                buckets[b] = COLLISION_BUCKET;
-            }
-        }
-    }
-    buckets
-}
-
-fn compute_bucket_count(num_restarts: usize) -> usize {
-    if num_restarts <= 8 {
-        17
-    } else if num_restarts <= 32 {
-        61
-    } else if num_restarts <= 96 {
-        127
-    } else {
-        251
-    }
-}
-
-#[inline]
-fn hash_user_key_bucket(user_key: &[u8], num_buckets: usize) -> usize {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in user_key {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    (h as usize) % num_buckets
-}
 
 #[derive(Debug, Clone)]
 struct HashIndexView {
@@ -641,8 +454,9 @@ impl InternalIterator for BlockIterator {
     }
 }
 
-/// 构造满足 `start <= sep < limit` 的最短 `InternalKey` 分隔键.
-pub fn find_shortest_separator(start: &[u8], limit: &[u8]) -> Vec<u8> {
+/// 构造满足 `start <= sep < limit` 的最短 `InternalKey` 分隔键并写入复用缓冲 `out`.
+pub(crate) fn find_shortest_separator_into(start: &[u8], limit: &[u8], out: &mut Vec<u8>) {
+    out.clear();
     let start_user = extract_user_key(start);
     let limit_user = extract_user_key(limit);
     let min_len = start_user.len().min(limit_user.len());
@@ -653,17 +467,26 @@ pub fn find_shortest_separator(start: &[u8], limit: &[u8]) -> Vec<u8> {
     if diff_idx < min_len {
         let diff_byte = start_user[diff_idx];
         if diff_byte < u8::MAX && diff_byte + 1 < limit_user[diff_idx] {
-            let mut sep_user = start_user[..=diff_idx].to_vec();
-            sep_user[diff_idx] += 1;
-            let cand = encode_internal_key(&sep_user, MAX_SEQUENCE, ValueType::Put);
-            if compare_internal_key(start, &cand) != Ordering::Greater
-                && compare_internal_key(&cand, limit) == Ordering::Less
+            out.extend_from_slice(&start_user[..=diff_idx]);
+            out[diff_idx] += 1;
+            let packed = (!(MAX_SEQUENCE << 8) & !0xff) | u64::from(ValueType::Put as u8);
+            out.extend_from_slice(&packed.to_be_bytes());
+            if compare_internal_key(start, out) != Ordering::Greater
+                && compare_internal_key(out, limit) == Ordering::Less
             {
-                return cand;
+                return;
             }
+            out.clear();
         }
     }
-    start.to_vec()
+    out.extend_from_slice(start);
+}
+
+/// 构造满足 `start <= sep < limit` 的最短 `InternalKey` 分隔键.
+pub fn find_shortest_separator(start: &[u8], limit: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    find_shortest_separator_into(start, limit, &mut out);
+    out
 }
 
 /// 构造不小于 `key` 的最短后继 `InternalKey` (用于最后一块索引).

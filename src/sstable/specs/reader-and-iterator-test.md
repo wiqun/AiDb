@@ -18,3 +18,4 @@
 
 - `iterator_bidirectional_multi_block_traversal`: 构造跨越至少 5 个 `DataBlock` 的有序数据集, 验证 `seek_to_first` + 全程 `next`, `seek_to_last` + 全程 `prev`, 随机 `seek(target)` 后交替 `next`/`prev`, 以及 `seek_for_prev(target)` 均与预期序列完全一致.
 - `reader_and_iterator_fault_fs_propagation`: 使用 `FaultFs` 在打开后注入块读取 I/O 失败, 或篡改文件中间 DataBlock 字节引发 CRC 错误, 验证 `SSTableReader::get` 直接返回 `Err(...)`, `SSTableIterator` 置 `valid() == false` 且 `status()` 返回非 `Ok` 错误.
+- `iterator_sequential_readahead_and_fault_fallback`: 验证多块大文件前向顺序扫描触发 `SeqReadahead` 后数据完整正确, 且后半段注入 `FaultFs::InjectReadCorruption` 时前半段正常产出, 扫至损坏块准确返回 `Error::Corruption`.

@@ -114,6 +114,34 @@ impl Footer {
     }
 }
 
+/// 将原始块载荷按 `compression` 压缩并附加统一 5B Trailer 追加写入 `out` (复用 `compress_buf`).
+///
+/// 若压缩后长度未小于原始长度, 自动回退为 `CompressionType::None`.
+pub(crate) fn append_encoded_block(
+    raw: &[u8],
+    compression: CompressionType,
+    compress_buf: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    offset: u64,
+) -> Result<(BlockHandle, CompressionType)> {
+    compression.validate_supported()?;
+    let actual_comp = compress_into_buf(raw, compression, compress_buf)?;
+    let payload: &[u8] = if actual_comp == CompressionType::None {
+        raw
+    } else {
+        compress_buf.as_slice()
+    };
+
+    let frame_start = out.len();
+    out.reserve(payload.len() + BLOCK_TRAILER_SIZE);
+    out.extend_from_slice(payload);
+    out.push(actual_comp as u8);
+    let crc = masked_crc32c(&out[frame_start..frame_start + payload.len() + 1]);
+    out.extend_from_slice(&crc.to_le_bytes());
+
+    Ok((BlockHandle::new(offset, payload.len() as u64), actual_comp))
+}
+
 /// 将原始块载荷按 `compression` 压缩并附加统一 5B Trailer 写入 `writer`.
 ///
 /// 若压缩后长度未小于原始长度, 自动回退为 `CompressionType::None`.
@@ -123,18 +151,39 @@ pub fn write_block(
     raw: &[u8],
     compression: CompressionType,
 ) -> Result<(BlockHandle, CompressionType)> {
-    compression.validate_supported()?;
-    let (compressed, actual_comp) = compress_payload(raw, compression)?;
-    let payload: &[u8] = compressed.as_deref().unwrap_or(raw);
-
-    let mut frame = Vec::with_capacity(payload.len() + BLOCK_TRAILER_SIZE);
-    frame.extend_from_slice(payload);
-    frame.push(actual_comp as u8);
-    let crc = masked_crc32c(&frame);
-    frame.extend_from_slice(&crc.to_le_bytes());
-
+    let mut compress_buf = Vec::new();
+    let mut frame = Vec::with_capacity(raw.len() + BLOCK_TRAILER_SIZE);
+    let res = append_encoded_block(raw, compression, &mut compress_buf, &mut frame, offset)?;
     writer.write_all(&frame)?;
-    Ok((BlockHandle::new(offset, payload.len() as u64), actual_comp))
+    Ok(res)
+}
+
+/// 从已读取的 `[payload || 5B Trailer]` 切片先验 CRC32C 再解压.
+pub(crate) fn decode_raw_block(
+    raw_with_trailer: &[u8],
+    offset: u64,
+    verify_checksums: bool,
+) -> Result<Bytes> {
+    if raw_with_trailer.len() < BLOCK_TRAILER_SIZE {
+        return Err(Error::Corruption("block shorter than 5B trailer".into()));
+    }
+    let payload_len = raw_with_trailer.len() - BLOCK_TRAILER_SIZE;
+    let comp_byte = raw_with_trailer[payload_len];
+    if verify_checksums {
+        let crc_bytes: [u8; 4] = raw_with_trailer[payload_len + 1..]
+            .try_into()
+            .map_err(|_| Error::Corruption("block trailer crc slice error".into()))?;
+        let stored_crc = u32::from_le_bytes(crc_bytes);
+        let computed_crc = masked_crc32c(&raw_with_trailer[..payload_len + 1]);
+        if stored_crc != computed_crc {
+            return Err(Error::Corruption(format!(
+                "block checksum mismatch at offset {offset}: stored {stored_crc:#x}, computed {computed_crc:#x}"
+            )));
+        }
+    }
+
+    let compression = decode_compression_type(comp_byte)?;
+    decompress_payload(&raw_with_trailer[..payload_len], compression)
 }
 
 /// 从 `file` 读取指定 `handle` 的块: 先验 CRC32C 再解压.
@@ -151,25 +200,7 @@ pub fn read_block(
 
     let mut raw_buf = vec![0u8; total_len];
     file.read_exact_at(handle.offset, &mut raw_buf)?;
-
-    let comp_byte = raw_buf[payload_len];
-    if verify_checksums {
-        let crc_bytes: [u8; 4] = raw_buf[payload_len + 1..total_len]
-            .try_into()
-            .map_err(|_| Error::Corruption("block trailer crc slice error".into()))?;
-        let stored_crc = u32::from_le_bytes(crc_bytes);
-        let computed_crc = masked_crc32c(&raw_buf[..payload_len + 1]);
-        if stored_crc != computed_crc {
-            return Err(Error::Corruption(format!(
-                "block checksum mismatch at offset {}: stored {stored_crc:#x}, computed {computed_crc:#x}",
-                handle.offset
-            )));
-        }
-    }
-
-    let compression = decode_compression_type(comp_byte)?;
-    let payload = &raw_buf[..payload_len];
-    decompress_payload(payload, compression)
+    decode_raw_block(&raw_buf, handle.offset, verify_checksums)
 }
 
 pub(crate) fn clone_error(err: &Error) -> Error {
@@ -197,25 +228,51 @@ fn decode_compression_type(byte: u8) -> Result<CompressionType> {
     }
 }
 
-fn compress_payload(
+fn compress_into_buf(
     raw: &[u8],
     compression: CompressionType,
-) -> Result<(Option<Vec<u8>>, CompressionType)> {
+    out: &mut Vec<u8>,
+) -> Result<CompressionType> {
     if compression == CompressionType::None || raw.is_empty() {
-        return Ok((None, CompressionType::None));
+        return Ok(CompressionType::None);
     }
-    let compressed = match compression {
-        CompressionType::None => return Ok((None, CompressionType::None)),
-        CompressionType::Lz4 => lz4_flex::block::compress_prepend_size(raw),
-        CompressionType::Snappy => snap::raw::Encoder::new()
-            .compress_vec(raw)
-            .map_err(|e| Error::InvalidState(format!("snappy compress failed: {e}")))?,
-        CompressionType::Zstd => compress_zstd(raw)?,
-    };
-    if compressed.len() < raw.len() {
-        Ok((Some(compressed), compression))
-    } else {
-        Ok((None, CompressionType::None))
+    match compression {
+        CompressionType::None => Ok(CompressionType::None),
+        CompressionType::Lz4 => {
+            let raw_len = u32::try_from(raw.len())
+                .map_err(|_| Error::InvalidArgument("block exceeds u32::MAX for lz4".into()))?;
+            let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
+            out.resize(4 + max_out, 0);
+            out[..4].copy_from_slice(&raw_len.to_le_bytes());
+            let written = lz4_flex::block::compress_into(raw, &mut out[4..])
+                .map_err(|e| Error::InvalidState(format!("lz4 compress failed: {e}")))?;
+            out.truncate(4 + written);
+            if out.len() < raw.len() {
+                Ok(CompressionType::Lz4)
+            } else {
+                Ok(CompressionType::None)
+            }
+        }
+        CompressionType::Snappy => {
+            let compressed = snap::raw::Encoder::new()
+                .compress_vec(raw)
+                .map_err(|e| Error::InvalidState(format!("snappy compress failed: {e}")))?;
+            if compressed.len() < raw.len() {
+                *out = compressed;
+                Ok(CompressionType::Snappy)
+            } else {
+                Ok(CompressionType::None)
+            }
+        }
+        CompressionType::Zstd => {
+            let compressed = compress_zstd(raw)?;
+            if compressed.len() < raw.len() {
+                *out = compressed;
+                Ok(CompressionType::Zstd)
+            } else {
+                Ok(CompressionType::None)
+            }
+        }
     }
 }
 
