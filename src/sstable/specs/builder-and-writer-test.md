@@ -6,6 +6,7 @@
 
 - `builder_rejects_out_of_order_or_duplicate_keys`: 写入 `("b", seq=10)` 后再写入 `("a", seq=10)` 或相同的 `("b", seq=10)` 必须返回 `Error::InvalidArgument`; 写入同一 `user_key` 但更高序列号 `("b", seq=11)` 后再写 `("b", seq=9)` 允许通过 (因为 `InternalKey` 按 user_key 升序, seq 降序排列).
 - `builder_state_machine_guards`: `abandon()` 或 `finish()` 后再调用 `add` 不应成功 (`finish` 消耗 `self`, `abandon` 后若保留引用或内部校验需保证状态安全). 空表调用 `finish()` 可正常生成仅含 Properties/MetaIndex/Index/Footer 的合法 SST 文件.
+- `block_builder_reset_reuses_buffers_and_preserves_hash_index`: 连续构建普通块, 超 `253` restarts 大块与后续普通块, 验证 `BlockBuilder::reset()` 复用内部缓冲且 Hash Index 与键值无串染.
 
 ## 2. 区间墓碑边界扩张与统计指标测试
 

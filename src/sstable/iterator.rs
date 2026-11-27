@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::common::{Error, InternalIterator, ReadOptions, Result};
 use crate::sstable::block::BlockIterator;
 use crate::sstable::format::{BlockHandle, clone_error};
-use crate::sstable::reader::SSTableReader;
+use crate::sstable::reader::{SSTableReader, SeqReadahead};
 
 /// SSTable 双向有序内部迭代器.
 pub struct SSTableIterator {
@@ -14,6 +14,7 @@ pub struct SSTableIterator {
     index_iter: BlockIterator,
     data_iter: Option<BlockIterator>,
     current_handle: Option<BlockHandle>,
+    readahead: SeqReadahead,
     err: Option<Error>,
 }
 
@@ -26,6 +27,7 @@ impl SSTableIterator {
             index_iter,
             data_iter: None,
             current_handle: None,
+            readahead: SeqReadahead::new(),
             err: None,
         }
     }
@@ -59,7 +61,11 @@ impl SSTableIterator {
         if self.current_handle == Some(handle) && self.data_iter.is_some() {
             return true;
         }
-        match self.reader.read_data_block(handle, &self.read_opts) {
+        match self.reader.read_data_block_with_readahead(
+            handle,
+            &self.read_opts,
+            &mut self.readahead,
+        ) {
             Ok(block) => {
                 self.current_handle = Some(handle);
                 self.data_iter = Some(block.iter(true, self.reader.global_seqno()));
@@ -145,6 +151,7 @@ impl InternalIterator for SSTableIterator {
 
     fn seek_to_last(&mut self) {
         self.err = None;
+        self.readahead.on_non_sequential();
         self.index_iter.seek_to_last();
         if self.init_data_block()
             && let Some(di) = &mut self.data_iter
@@ -156,6 +163,7 @@ impl InternalIterator for SSTableIterator {
 
     fn seek(&mut self, target: &[u8]) {
         self.err = None;
+        self.readahead.on_non_sequential();
         self.index_iter.seek(target);
         if self.init_data_block()
             && let Some(di) = &mut self.data_iter
@@ -167,6 +175,7 @@ impl InternalIterator for SSTableIterator {
 
     fn seek_for_prev(&mut self, target: &[u8]) {
         self.err = None;
+        self.readahead.on_non_sequential();
         self.index_iter.seek(target);
         if self.init_data_block() {
             if let Some(di) = &mut self.data_iter {
@@ -194,6 +203,7 @@ impl InternalIterator for SSTableIterator {
         if !self.valid() {
             return;
         }
+        self.readahead.on_non_sequential();
         if let Some(di) = &mut self.data_iter {
             di.prev();
         }
@@ -362,5 +372,69 @@ mod tests {
         iter.seek_to_first();
         assert!(!iter.valid());
         assert!(matches!(iter.status(), Err(Error::Corruption(_))));
+    }
+
+    #[test]
+    fn iterator_sequential_readahead_and_fault_fallback() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("readahead.sst");
+        let posix = Arc::new(PosixFs);
+        let writer = posix.create_writable(&path).expect("open");
+        let mut builder = SSTableBuilder::new(
+            writer,
+            SSTableBuilderOptions {
+                block_size: 256,
+                compression: crate::common::CompressionType::None,
+                ..SSTableBuilderOptions::default()
+            },
+        )
+        .expect("builder");
+
+        let val = vec![b'R'; 128];
+        for i in 0..300u32 {
+            let k = encode_internal_key(format!("ra-{i:04}").as_bytes(), 10, ValueType::Put);
+            builder.add(&k, &val).expect("add");
+        }
+        let out = builder.finish().expect("finish");
+        assert!(out.file_size > 16 * 1024);
+
+        let fault_fs = FaultFs::new(posix);
+        let reader =
+            SSTableReader::open(&fault_fs, &path, SSTableOpenOptions::default()).expect("open");
+        let mut iter = reader.iter(ReadOptions {
+            fill_cache: false,
+            ..ReadOptions::default()
+        });
+        iter.seek_to_first();
+        let mut count = 0u32;
+        while iter.valid() {
+            assert_eq!(
+                extract_user_key(iter.key()),
+                format!("ra-{count:04}").as_bytes()
+            );
+            count += 1;
+            iter.next();
+        }
+        assert_eq!(count, 300);
+        iter.status().expect("readahead scan ok");
+
+        // 在文件后半段注入损坏: 前半段正常产出, 扫至损坏块时准确暴露 Error::Corruption
+        fault_fs.set_rules(vec![FaultRule::InjectReadCorruption {
+            path_prefix: path,
+            offset: out.file_size / 2,
+            xor_mask: 0xff,
+        }]);
+        let mut iter2 = reader.iter(ReadOptions {
+            fill_cache: false,
+            ..ReadOptions::default()
+        });
+        iter2.seek_to_first();
+        let mut ok_before_err = 0u32;
+        while iter2.valid() {
+            ok_before_err += 1;
+            iter2.next();
+        }
+        assert!(ok_before_err > 50 && ok_before_err < 300);
+        assert!(matches!(iter2.status(), Err(Error::Corruption(_))));
     }
 }

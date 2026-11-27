@@ -11,13 +11,15 @@ use crate::common::{
     ValueType, WritableFile, compare_internal_key, encode_internal_key, extract_sequence,
     extract_user_key, extract_value_type,
 };
-use crate::sstable::block::{BlockBuilder, find_short_successor, find_shortest_separator};
+use crate::sstable::block::{BlockBuilder, find_short_successor, find_shortest_separator_into};
 use crate::sstable::filter::{BlockedBloomFilterPolicy, FilterPolicy};
-use crate::sstable::format::{BlockHandle, Footer, write_block};
+use crate::sstable::format::{BlockHandle, Footer, append_encoded_block};
 use crate::sstable::properties::{
     FILTER_BLOCK_PREFIX, PROPERTIES_BLOCK_NAME, RANGE_DEL_BLOCK_NAME, SstProperties,
     encode_range_dels,
 };
+
+const WRITE_BUF_FLUSH_THRESHOLD: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BuilderState {
@@ -76,15 +78,20 @@ pub struct SSTableBuilder {
     index_block: BlockBuilder,
     pending_index_handle: Option<BlockHandle>,
     last_key: Vec<u8>,
-    filter_keys: Vec<Vec<u8>>,
-    last_filter_user_key: Vec<u8>,
+    filter_key_buf: Vec<u8>,
+    filter_key_ends: Vec<usize>,
     range_tombstones: Vec<RangeTombstone>,
     smallest_key: Option<Vec<u8>>,
     largest_key: Option<Vec<u8>>,
+    has_point_keys: bool,
     smallest_seqno: SequenceNumber,
     largest_seqno: SequenceNumber,
     has_seqno: bool,
     properties: SstProperties,
+    write_buf: Vec<u8>,
+    compress_buf: Vec<u8>,
+    sep_buf: Vec<u8>,
+    handle_buf: Vec<u8>,
 }
 
 impl SSTableBuilder {
@@ -117,16 +124,21 @@ impl SSTableBuilder {
             state: BuilderState::Building,
             offset: 0,
             pending_index_handle: None,
-            last_key: Vec::new(),
-            filter_keys: Vec::new(),
-            last_filter_user_key: Vec::new(),
+            last_key: Vec::with_capacity(64),
+            filter_key_buf: Vec::new(),
+            filter_key_ends: Vec::new(),
             range_tombstones: Vec::new(),
             smallest_key: None,
             largest_key: None,
+            has_point_keys: false,
             smallest_seqno: 0,
             largest_seqno: 0,
             has_seqno: false,
             properties,
+            write_buf: Vec::with_capacity(WRITE_BUF_FLUSH_THRESHOLD + 8192),
+            compress_buf: Vec::new(),
+            sep_buf: Vec::with_capacity(64),
+            handle_buf: Vec::with_capacity(20),
         })
     }
 
@@ -161,21 +173,41 @@ impl SSTableBuilder {
         }
 
         if let Some(prev_handle) = self.pending_index_handle.take() {
-            let sep = find_shortest_separator(&self.last_key, internal_key);
-            let mut handle_buf = Vec::with_capacity(20);
-            prev_handle.encode_to(&mut handle_buf);
-            self.index_block.add(&sep, &handle_buf);
+            find_shortest_separator_into(&self.last_key, internal_key, &mut self.sep_buf);
+            self.handle_buf.clear();
+            prev_handle.encode_to(&mut self.handle_buf);
+            self.index_block.add(&self.sep_buf, &self.handle_buf);
         }
 
-        self.update_bounds_with_internal_key(internal_key, seq);
+        if !self.has_point_keys {
+            self.has_point_keys = true;
+            if self
+                .smallest_key
+                .as_ref()
+                .is_none_or(|cur| compare_internal_key(internal_key, cur) == Ordering::Less)
+            {
+                self.smallest_key = Some(internal_key.to_vec());
+            }
+        }
+        self.note_seqno(seq);
         self.record_entry_stats(internal_key, value, vtype);
 
         if self.options.filter_policy.is_some() {
             let user_key = extract_user_key(internal_key);
-            if self.last_filter_user_key.as_slice() != user_key {
-                self.last_filter_user_key.clear();
-                self.last_filter_user_key.extend_from_slice(user_key);
-                self.filter_keys.push(user_key.to_vec());
+            let last_uk = if self.filter_key_ends.is_empty() {
+                &[][..]
+            } else {
+                let n = self.filter_key_ends.len();
+                let start = if n >= 2 {
+                    self.filter_key_ends[n - 2]
+                } else {
+                    0
+                };
+                &self.filter_key_buf[start..self.filter_key_ends[n - 1]]
+            };
+            if self.filter_key_ends.is_empty() || last_uk != user_key {
+                self.filter_key_buf.extend_from_slice(user_key);
+                self.filter_key_ends.push(self.filter_key_buf.len());
             }
         }
 
@@ -220,24 +252,27 @@ impl SSTableBuilder {
         if !self.data_block.is_empty() {
             self.flush_data_block()?;
         }
+        if self.has_point_keys
+            && !self.last_key.is_empty()
+            && self
+                .largest_key
+                .as_ref()
+                .is_none_or(|cur| compare_internal_key(&self.last_key, cur) == Ordering::Greater)
+        {
+            self.largest_key = Some(self.last_key.clone());
+        }
         if let Some(last_handle) = self.pending_index_handle.take() {
             let succ = find_short_successor(&self.last_key);
-            let mut handle_buf = Vec::with_capacity(20);
-            last_handle.encode_to(&mut handle_buf);
-            self.index_block.add(&succ, &handle_buf);
+            self.handle_buf.clear();
+            last_handle.encode_to(&mut self.handle_buf);
+            self.index_block.add(&succ, &self.handle_buf);
         }
 
         let metaindex_handle = self.write_meta_blocks()?;
 
         let index_bytes =
             std::mem::replace(&mut self.index_block, BlockBuilder::new(1, false)).finish();
-        let (index_handle, _) = write_block(
-            self.writer.as_mut(),
-            self.offset,
-            &index_bytes,
-            CompressionType::None,
-        )?;
-        self.offset += index_handle.total_disk_size();
+        let index_handle = self.write_encoded_block(&index_bytes, CompressionType::None)?;
         self.properties.index_size = index_handle.size;
 
         let footer = Footer {
@@ -245,9 +280,10 @@ impl SSTableBuilder {
             index_handle,
         };
         let footer_bytes = footer.encode()?;
-        self.writer.write_all(&footer_bytes)?;
+        self.write_buf.extend_from_slice(&footer_bytes);
         self.offset += footer_bytes.len() as u64;
 
+        self.flush_write_buf()?;
         self.writer.flush()?;
         self.writer.sync_all()?;
 
@@ -267,87 +303,106 @@ impl SSTableBuilder {
         self.state = BuilderState::Abandoned;
     }
 
-    fn flush_data_block(&mut self) -> Result<()> {
-        let block = std::mem::replace(
-            &mut self.data_block,
-            BlockBuilder::new(
-                self.options.block_restart_interval,
-                self.options.enable_block_hash_index,
-            ),
-        );
-        let raw = block.finish();
-        let (handle, _) = write_block(
-            self.writer.as_mut(),
+    fn flush_write_buf(&mut self) -> Result<()> {
+        if !self.write_buf.is_empty() {
+            self.writer.write_all(&self.write_buf)?;
+            self.write_buf.clear();
+        }
+        Ok(())
+    }
+
+    fn write_encoded_block(
+        &mut self,
+        raw: &[u8],
+        compression: CompressionType,
+    ) -> Result<BlockHandle> {
+        let (handle, _) = append_encoded_block(
+            raw,
+            compression,
+            &mut self.compress_buf,
+            &mut self.write_buf,
             self.offset,
-            &raw,
-            self.options.compression,
         )?;
+        self.offset += handle.total_disk_size();
+        if self.write_buf.len() >= WRITE_BUF_FLUSH_THRESHOLD {
+            self.flush_write_buf()?;
+        }
+        Ok(handle)
+    }
+
+    fn flush_data_block(&mut self) -> Result<()> {
+        let comp = self.options.compression;
+        let offset = self.offset;
+        let raw = self.data_block.finish_slice();
+        let (handle, _) = append_encoded_block(
+            raw,
+            comp,
+            &mut self.compress_buf,
+            &mut self.write_buf,
+            offset,
+        )?;
+        self.data_block.reset();
         self.offset += handle.total_disk_size();
         self.properties.data_size += handle.size;
         self.pending_index_handle = Some(handle);
+        if self.write_buf.len() >= WRITE_BUF_FLUSH_THRESHOLD {
+            self.flush_write_buf()?;
+        }
         Ok(())
     }
 
     fn write_meta_blocks(&mut self) -> Result<BlockHandle> {
         let mut meta_entries: Vec<(String, BlockHandle)> = Vec::new();
 
-        if let Some(policy) = &self.options.filter_policy
-            && !self.filter_keys.is_empty()
+        if let Some(policy) = self.options.filter_policy.clone()
+            && !self.filter_key_ends.is_empty()
         {
-            let refs: Vec<&[u8]> = self.filter_keys.iter().map(Vec::as_slice).collect();
+            let mut refs: Vec<&[u8]> = Vec::with_capacity(self.filter_key_ends.len());
+            let mut start = 0usize;
+            for &end in &self.filter_key_ends {
+                refs.push(&self.filter_key_buf[start..end]);
+                start = end;
+            }
             let filter_bytes = policy.create_filter(&refs);
-            let (handle, _) = write_block(
-                self.writer.as_mut(),
-                self.offset,
-                &filter_bytes,
-                CompressionType::None,
-            )?;
-            self.offset += handle.total_disk_size();
+            let handle = self.write_encoded_block(&filter_bytes, CompressionType::None)?;
             self.properties.filter_size = handle.size;
             meta_entries.push((format!("{FILTER_BLOCK_PREFIX}{}", policy.name()), handle));
         }
 
         if !self.range_tombstones.is_empty() {
             let rt_bytes = encode_range_dels(&self.range_tombstones);
-            let (handle, _) = write_block(
-                self.writer.as_mut(),
-                self.offset,
-                &rt_bytes,
-                CompressionType::None,
-            )?;
-            self.offset += handle.total_disk_size();
+            let handle = self.write_encoded_block(&rt_bytes, CompressionType::None)?;
             meta_entries.push((RANGE_DEL_BLOCK_NAME.to_string(), handle));
         }
 
         self.properties.smallest_seqno = self.smallest_seqno;
         self.properties.largest_seqno = self.largest_seqno;
         let prop_bytes = self.properties.encode();
-        let (prop_handle, _) = write_block(
-            self.writer.as_mut(),
-            self.offset,
-            &prop_bytes,
-            CompressionType::None,
-        )?;
-        self.offset += prop_handle.total_disk_size();
+        let prop_handle = self.write_encoded_block(&prop_bytes, CompressionType::None)?;
         meta_entries.push((PROPERTIES_BLOCK_NAME.to_string(), prop_handle));
 
         meta_entries.sort_by(|a, b| a.0.cmp(&b.0));
         let mut metaindex = BlockBuilder::new(1, false);
         for (name, handle) in meta_entries {
-            let mut hbuf = Vec::with_capacity(20);
-            handle.encode_to(&mut hbuf);
-            metaindex.add(name.as_bytes(), &hbuf);
+            self.handle_buf.clear();
+            handle.encode_to(&mut self.handle_buf);
+            metaindex.add(name.as_bytes(), &self.handle_buf);
         }
 
         let metaindex_bytes = metaindex.finish();
-        let (metaindex_handle, _) = write_block(
-            self.writer.as_mut(),
-            self.offset,
-            &metaindex_bytes,
-            CompressionType::None,
-        )?;
-        self.offset += metaindex_handle.total_disk_size();
-        Ok(metaindex_handle)
+        self.write_encoded_block(&metaindex_bytes, CompressionType::None)
+    }
+
+    #[inline]
+    fn note_seqno(&mut self, seq: SequenceNumber) {
+        if !self.has_seqno {
+            self.smallest_seqno = seq;
+            self.largest_seqno = seq;
+            self.has_seqno = true;
+        } else {
+            self.smallest_seqno = self.smallest_seqno.min(seq);
+            self.largest_seqno = self.largest_seqno.max(seq);
+        }
     }
 
     fn update_bounds_with_internal_key(&mut self, internal_key: &[u8], seq: SequenceNumber) {
@@ -365,14 +420,7 @@ impl SSTableBuilder {
         {
             self.largest_key = Some(internal_key.to_vec());
         }
-        if !self.has_seqno {
-            self.smallest_seqno = seq;
-            self.largest_seqno = seq;
-            self.has_seqno = true;
-        } else {
-            self.smallest_seqno = self.smallest_seqno.min(seq);
-            self.largest_seqno = self.largest_seqno.max(seq);
-        }
+        self.note_seqno(seq);
     }
 
     fn record_entry_stats(&mut self, internal_key: &[u8], value: &[u8], vtype: ValueType) {
@@ -402,7 +450,9 @@ pub struct ExternalSstInfo {
 pub struct SstFileWriter {
     path: PathBuf,
     builder: SSTableBuilder,
-    last_user_key: Option<Vec<u8>>,
+    has_last_user_key: bool,
+    last_user_key: Vec<u8>,
+    ik_buf: Vec<u8>,
 }
 
 impl SstFileWriter {
@@ -412,20 +462,22 @@ impl SstFileWriter {
         Ok(Self {
             path: path.to_path_buf(),
             builder,
-            last_user_key: None,
+            has_last_user_key: false,
+            last_user_key: Vec::with_capacity(64),
+            ik_buf: Vec::with_capacity(72),
         })
     }
 
     pub fn put(&mut self, user_key: &[u8], value: &[u8]) -> Result<()> {
         self.check_user_key_order(user_key)?;
-        let ik = encode_internal_key(user_key, 0, ValueType::Put);
-        self.builder.add(&ik, value)
+        self.encode_zero_seq_key(user_key, ValueType::Put);
+        self.builder.add(&self.ik_buf, value)
     }
 
     pub fn delete(&mut self, user_key: &[u8]) -> Result<()> {
         self.check_user_key_order(user_key)?;
-        let ik = encode_internal_key(user_key, 0, ValueType::Delete);
-        self.builder.add(&ik, &[])
+        self.encode_zero_seq_key(user_key, ValueType::Delete);
+        self.builder.add(&self.ik_buf, &[])
     }
 
     pub fn finish(self) -> Result<ExternalSstInfo> {
@@ -444,15 +496,23 @@ impl SstFileWriter {
         })
     }
 
+    fn encode_zero_seq_key(&mut self, user_key: &[u8], vtype: ValueType) {
+        self.ik_buf.clear();
+        self.ik_buf.reserve(user_key.len() + 8);
+        self.ik_buf.extend_from_slice(user_key);
+        let packed = !0xffu64 | u64::from(vtype as u8);
+        self.ik_buf.extend_from_slice(&packed.to_be_bytes());
+    }
+
     fn check_user_key_order(&mut self, user_key: &[u8]) -> Result<()> {
-        if let Some(prev) = &self.last_user_key
-            && prev.as_slice() >= user_key
-        {
+        if self.has_last_user_key && self.last_user_key.as_slice() >= user_key {
             return Err(Error::InvalidArgument(
                 "SstFileWriter requires strictly increasing user keys".into(),
             ));
         }
-        self.last_user_key = Some(user_key.to_vec());
+        self.last_user_key.clear();
+        self.last_user_key.extend_from_slice(user_key);
+        self.has_last_user_key = true;
         Ok(())
     }
 }

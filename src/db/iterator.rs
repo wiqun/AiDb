@@ -7,8 +7,8 @@ use bytes::Bytes;
 
 use crate::common::{
     Error, FragmentedRangeTombstones, InternalIterator, MAX_SEQUENCE, MergeOutput, RangeTombstone,
-    ReadOptions, Result, SequenceNumber, ValueType, decode_internal_key,
-    encode_internal_key_buffered, extract_user_key,
+    ReadOptions, Result, SequenceNumber, ValueType, check_sequence, encode_internal_key_buffered,
+    extract_sequence, extract_user_key, extract_value_type,
 };
 use crate::compaction::{LevelConcatIterator, MergingIterator};
 use crate::db::inner::DbInner;
@@ -25,6 +25,7 @@ pub struct DBIterator {
     range_tombstones: FragmentedRangeTombstones,
     current_key: Vec<u8>,
     current_value: Vec<u8>,
+    scratch_key: Vec<u8>,
     valid: bool,
     err: Option<Error>,
 }
@@ -40,8 +41,10 @@ impl DBIterator {
         let mut children: Vec<Box<dyn InternalIterator>> = Vec::new();
         let mut all_rts: Vec<RangeTombstone> = Vec::new();
 
-        all_rts.extend(sv.active_mem.raw_range_tombstones());
-        children.push(Box::new(sv.active_mem.iter()));
+        if !sv.active_mem.is_empty() {
+            all_rts.extend(sv.active_mem.raw_range_tombstones());
+            children.push(Box::new(sv.active_mem.iter()));
+        }
 
         for imm in &sv.imm_mems {
             all_rts.extend(imm.raw_range_tombstones());
@@ -128,8 +131,9 @@ impl DBIterator {
             read_opts,
             merge_iter: MergingIterator::new(children),
             range_tombstones,
-            current_key: Vec::new(),
-            current_value: Vec::new(),
+            current_key: Vec::with_capacity(64),
+            current_value: Vec::with_capacity(256),
+            scratch_key: Vec::with_capacity(64),
             valid: false,
             err: None,
         })
@@ -218,8 +222,9 @@ impl DBIterator {
         if !self.valid() {
             return;
         }
-        let skip_key = self.current_key.clone();
-        self.skip_user_key_forward(&skip_key);
+        self.scratch_key.clear();
+        self.scratch_key.extend_from_slice(&self.current_key);
+        self.skip_scratch_key_forward();
         self.advance_forward();
     }
 
@@ -227,19 +232,24 @@ impl DBIterator {
         if !self.valid() {
             return;
         }
-        let skip_key = self.current_key.clone();
-        self.skip_user_key_backward(&skip_key);
+        self.scratch_key.clear();
+        self.scratch_key.extend_from_slice(&self.current_key);
+        self.skip_scratch_key_backward();
         self.advance_backward();
     }
 
-    fn skip_user_key_forward(&mut self, user_key: &[u8]) {
-        while self.merge_iter.valid() && extract_user_key(self.merge_iter.key()) == user_key {
+    fn skip_scratch_key_forward(&mut self) {
+        while self.merge_iter.valid()
+            && extract_user_key(self.merge_iter.key()) == self.scratch_key.as_slice()
+        {
             self.merge_iter.next();
         }
     }
 
-    fn skip_user_key_backward(&mut self, user_key: &[u8]) {
-        while self.merge_iter.valid() && extract_user_key(self.merge_iter.key()) == user_key {
+    fn skip_scratch_key_backward(&mut self) {
+        while self.merge_iter.valid()
+            && extract_user_key(self.merge_iter.key()) == self.scratch_key.as_slice()
+        {
             self.merge_iter.prev();
         }
     }
@@ -261,25 +271,26 @@ impl DBIterator {
     fn advance_forward(&mut self) {
         self.valid = false;
         while self.merge_iter.valid() {
-            let user_key = extract_user_key(self.merge_iter.key()).to_vec();
+            self.scratch_key.clear();
+            self.scratch_key
+                .extend_from_slice(extract_user_key(self.merge_iter.key()));
             if let Some(hi) = &self.read_opts.iterate_upper_bound
-                && user_key.as_slice() >= hi.as_ref()
+                && self.scratch_key.as_slice() >= hi.as_ref()
             {
                 return;
             }
-            if !self.in_bounds(&user_key) {
-                self.skip_user_key_forward(&user_key);
+            if !self.in_bounds(&self.scratch_key) {
+                self.skip_scratch_key_forward();
                 continue;
             }
-            match self.resolve_current_user_key_forward(&user_key) {
-                Ok(Some(val)) => {
-                    self.current_key = user_key;
-                    self.current_value = val;
+            match self.resolve_scratch_key_forward() {
+                Ok(true) => {
+                    std::mem::swap(&mut self.current_key, &mut self.scratch_key);
                     self.valid = true;
                     return;
                 }
-                Ok(None) => {
-                    self.skip_user_key_forward(&user_key);
+                Ok(false) => {
+                    self.skip_scratch_key_forward();
                 }
                 Err(e) => {
                     self.err = Some(e);
@@ -292,16 +303,21 @@ impl DBIterator {
         }
     }
 
-    fn resolve_current_user_key_forward(&mut self, user_key: &[u8]) -> Result<Option<Vec<u8>>> {
+    fn resolve_scratch_key_forward(&mut self) -> Result<bool> {
         let rdel_seq = self
             .range_tombstones
-            .max_covering_seq(user_key, self.read_seq);
+            .max_covering_seq(&self.scratch_key, self.read_seq);
         let mut merge_ops: Vec<Bytes> = Vec::new();
         let mut base: Option<Vec<u8>> = None;
         let mut terminated = false;
 
-        while self.merge_iter.valid() && extract_user_key(self.merge_iter.key()) == user_key {
-            let (_, seq, vtype) = decode_internal_key(self.merge_iter.key())?;
+        while self.merge_iter.valid()
+            && extract_user_key(self.merge_iter.key()) == self.scratch_key.as_slice()
+        {
+            let ik = self.merge_iter.key();
+            let vtype = extract_value_type(ik)?;
+            let seq = extract_sequence(ik)?;
+            check_sequence(seq)?;
             if seq > self.read_seq {
                 self.merge_iter.next();
                 continue;
@@ -312,6 +328,12 @@ impl DBIterator {
             }
             match vtype {
                 ValueType::Put => {
+                    if merge_ops.is_empty() {
+                        self.current_value.clear();
+                        self.current_value
+                            .extend_from_slice(self.merge_iter.value());
+                        return Ok(true);
+                    }
                     base = Some(self.merge_iter.value().to_vec());
                     terminated = true;
                     break;
@@ -329,38 +351,59 @@ impl DBIterator {
         self.merge_iter.status()?;
 
         if merge_ops.is_empty() {
-            return Ok(if terminated { base } else { None });
+            return if terminated {
+                self.current_value.clear();
+                if let Some(b) = base {
+                    self.current_value.extend_from_slice(&b);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            } else {
+                Ok(false)
+            };
         }
         let Some(op) = self
             .sv
             .as_ref()
             .and_then(|sv| sv.cf_options.merge_operator.as_deref())
         else {
-            return Ok(base);
+            return if let Some(b) = base {
+                self.current_value.clear();
+                self.current_value.extend_from_slice(&b);
+                Ok(true)
+            } else {
+                Ok(false)
+            };
         };
         merge_ops.reverse();
         let refs: Vec<&[u8]> = merge_ops.iter().map(Bytes::as_ref).collect();
-        match op.full_merge(user_key, base.as_deref(), &refs)? {
-            MergeOutput::Put(v) => Ok(Some(v)),
-            MergeOutput::Delete => Ok(None),
+        match op.full_merge(&self.scratch_key, base.as_deref(), &refs)? {
+            MergeOutput::Put(v) => {
+                self.current_value = v;
+                Ok(true)
+            }
+            MergeOutput::Delete => Ok(false),
         }
     }
 
     fn advance_backward(&mut self) {
         self.valid = false;
         while self.merge_iter.valid() {
-            let user_key = extract_user_key(self.merge_iter.key()).to_vec();
+            self.scratch_key.clear();
+            self.scratch_key
+                .extend_from_slice(extract_user_key(self.merge_iter.key()));
             if let Some(lo) = &self.read_opts.iterate_lower_bound
-                && user_key.as_slice() < lo.as_ref()
+                && self.scratch_key.as_slice() < lo.as_ref()
             {
                 return;
             }
-            if !self.in_bounds(&user_key) {
-                self.skip_user_key_backward(&user_key);
+            if !self.in_bounds(&self.scratch_key) {
+                self.skip_scratch_key_backward();
                 continue;
             }
             // 反向移动到该 user_key 的最旧条目上之后, 切到正向位置收集该键全量可见版本
-            self.skip_user_key_backward(&user_key);
+            self.skip_scratch_key_backward();
             let mut next_saved = false;
             if self.merge_iter.valid() {
                 next_saved = true;
@@ -369,28 +412,36 @@ impl DBIterator {
                 return;
             }
 
-            encode_internal_key_buffered(&user_key, self.read_seq, ValueType::Put, |t| {
+            encode_internal_key_buffered(&self.scratch_key, self.read_seq, ValueType::Put, |t| {
                 self.merge_iter.seek(t);
             });
-            let resolved = self.resolve_current_user_key_forward(&user_key);
-            match resolved {
-                Ok(Some(val)) => {
+            match self.resolve_scratch_key_forward() {
+                Ok(true) => {
                     // 定位回该 user_key 的头部, 确保后续 prev() 能准确跳过整个 user_key
-                    encode_internal_key_buffered(&user_key, MAX_SEQUENCE, ValueType::Put, |t| {
-                        self.merge_iter.seek(t);
-                    });
-                    self.current_key = user_key;
-                    self.current_value = val;
+                    encode_internal_key_buffered(
+                        &self.scratch_key,
+                        MAX_SEQUENCE,
+                        ValueType::Put,
+                        |t| {
+                            self.merge_iter.seek(t);
+                        },
+                    );
+                    std::mem::swap(&mut self.current_key, &mut self.scratch_key);
                     self.valid = true;
                     return;
                 }
-                Ok(None) => {
+                Ok(false) => {
                     if !next_saved {
                         return;
                     }
-                    encode_internal_key_buffered(&user_key, MAX_SEQUENCE, ValueType::Put, |t| {
-                        self.merge_iter.seek(t);
-                    });
+                    encode_internal_key_buffered(
+                        &self.scratch_key,
+                        MAX_SEQUENCE,
+                        ValueType::Put,
+                        |t| {
+                            self.merge_iter.seek(t);
+                        },
+                    );
                     if self.merge_iter.valid() {
                         self.merge_iter.prev();
                     }

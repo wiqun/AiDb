@@ -31,17 +31,17 @@ stateDiagram-v2
 
 - **严格递增键序校验**: `add(&mut self, internal_key: &[u8], value: &[u8]) -> Result<()>` 必须校验 `internal_key` 长度合法 (`>= 8`), 且严格大于上一条已写入的 `internal_key` (`compare_internal_key(last, current) == Ordering::Less`). 违反顺序或重复键立即返回 `Error::InvalidArgument`.
 - **状态机保护**: 仅 `Building` 状态允许 `add`, `add_range_tombstone`, `finish` 与 `abandon`; 已完成或已废弃后再次调用上述方法返回 `Error::InvalidState`.
-- **块切分与刷写**: 每次 `add` 将当前 `user_key` 录入 Filter 构建器, 并更新 `num_entries`, `num_deletions` / `num_merges`, `raw_key_size`, `raw_value_size`, `smallest_seqno` / `largest_seqno`. 当 `current_data_block.estimated_size() >= options.block_size` 时刷写当前 `DataBlock`, 并基于上一块 `last_key` 与本块新键计算最短分隔键写入 `IndexBlock`.
+- **块切分与刷写**: 每次 `add` 将去重 `user_key` 录入扁平过滤缓冲 (`filter_key_buf` / `filter_key_ends`), 并更新 `num_entries`, `num_deletions` / `num_merges`, `raw_key_size`, `raw_value_size`, `smallest_seqno` / `largest_seqno`. 当 `current_data_block.estimated_size() >= options.block_size` 时通过 `BlockBuilder::finish_slice()` + `reset()` 零分配复用块缓冲, 经 `append_encoded_block` (复用 `compress_buf` 与 `256 KiB` `write_buf` 写缓冲) 刷写 `DataBlock`, 并基于 `last_key` 与新键写入最短分隔键至 `IndexBlock`.
 - **RangeTombstone 边界扩张**: `add_range_tombstone(&mut self, tombstone: RangeTombstone) -> Result<()>` 校验 `tombstone.start < tombstone.end`, 更新 `num_range_deletions`, 并使用 `(start, tombstone.sequence, ValueType::RangeDelete)` 与 `(end, MAX_SEQUENCE, ValueType::RangeDelete)` 扩张 `smallest_key` / `largest_key` 与 seqno 范围, 确保版本范围索引绝不遗漏区间墓碑.
 - **`finish(mut self) -> Result<SstBuildOutput>`**:
-  1. 刷写残留 `DataBlock`;
+  1. 刷写残留 `DataBlock` 并合并最终 `largest_key`;
   2. 写入 `Filter` 元数据块 (若配置 `filter_policy` 且至少有一个 key), `RangeDel` 元数据块 (若有墓碑), `SstProperties` 元数据块;
-  3. 写入 `MetaIndexBlock` 与 `IndexBlock`, 写入 48B `Footer`;
+  3. 写入 `MetaIndexBlock` 与 `IndexBlock`, 写入 48B `Footer`, 刷空 `write_buf`;
   4. 调用 `writer.flush()` 与 `writer.sync_all()`, 返回 `SstBuildOutput`.
 
 ## 3. SstFileWriter 外部 SST 生成
 
-- `SstFileWriter` 封装 `SSTableBuilder`, 面向外部批量导入 (`IngestExternalFile`):
-  - 提供 `put(&mut self, user_key: &[u8], value: &[u8]) -> Result<()>` 与 `delete(&mut self, user_key: &[u8]) -> Result<()>`, 强制将 `SequenceNumber` 固定为 `0`, 并检查 `user_key` 严格递增.
+- `SstFileWriter` 封装 `SSTableBuilder`, 面向外部批量导入 (`ExternalSst`):
+  - 提供 `put(&mut self, user_key: &[u8], value: &[u8]) -> Result<()>` 与 `delete(&mut self, user_key: &[u8]) -> Result<()>`, 复用内部键缓冲强制将 `SequenceNumber` 固定为 `0`, 并检查 `user_key` 严格递增.
   - `finish(self) -> Result<ExternalSstInfo>` 返回文件路径, `file_size`, `num_entries`, `smallest_user_key`, `largest_user_key` 及 `properties`.
   - 生成的文件可供 `SSTableReader` 通过 `global_seqno` 映射透明读取.

@@ -287,12 +287,12 @@ impl MergingIterator {
     fn find_smallest(&mut self) {
         let mut best: Option<usize> = None;
         for (idx, child) in self.children.iter().enumerate() {
-            if let Err(e) = child.status() {
-                self.err = Some(e);
-                self.current_idx = None;
-                return;
-            }
             if !child.valid() {
+                if let Err(e) = child.status() {
+                    self.err = Some(e);
+                    self.current_idx = None;
+                    return;
+                }
                 continue;
             }
             if let Some(b) = best {
@@ -309,12 +309,12 @@ impl MergingIterator {
     fn find_largest(&mut self) {
         let mut best: Option<usize> = None;
         for (idx, child) in self.children.iter().enumerate() {
-            if let Err(e) = child.status() {
-                self.err = Some(e);
-                self.current_idx = None;
-                return;
-            }
             if !child.valid() {
+                if let Err(e) = child.status() {
+                    self.err = Some(e);
+                    self.current_idx = None;
+                    return;
+                }
                 continue;
             }
             if let Some(b) = best {
@@ -326,6 +326,18 @@ impl MergingIterator {
             }
         }
         self.current_idx = best;
+    }
+
+    fn finish_single_child(&mut self) {
+        let child = &self.children[0];
+        if child.valid() {
+            self.current_idx = Some(0);
+        } else {
+            self.current_idx = None;
+            if let Err(e) = child.status() {
+                self.err = Some(e);
+            }
+        }
     }
 
     fn reposition_others_for_forward(&mut self, cur_idx: usize, cur_key: &[u8]) {
@@ -363,6 +375,11 @@ impl InternalIterator for MergingIterator {
     fn seek_to_first(&mut self) {
         self.err = None;
         self.direction = Direction::Forward;
+        if self.children.len() == 1 {
+            self.children[0].seek_to_first();
+            self.finish_single_child();
+            return;
+        }
         for child in &mut self.children {
             child.seek_to_first();
         }
@@ -372,6 +389,11 @@ impl InternalIterator for MergingIterator {
     fn seek_to_last(&mut self) {
         self.err = None;
         self.direction = Direction::Reverse;
+        if self.children.len() == 1 {
+            self.children[0].seek_to_last();
+            self.finish_single_child();
+            return;
+        }
         for child in &mut self.children {
             child.seek_to_last();
         }
@@ -381,6 +403,11 @@ impl InternalIterator for MergingIterator {
     fn seek(&mut self, target: &[u8]) {
         self.err = None;
         self.direction = Direction::Forward;
+        if self.children.len() == 1 {
+            self.children[0].seek(target);
+            self.finish_single_child();
+            return;
+        }
         for child in &mut self.children {
             child.seek(target);
         }
@@ -390,6 +417,11 @@ impl InternalIterator for MergingIterator {
     fn seek_for_prev(&mut self, target: &[u8]) {
         self.err = None;
         self.direction = Direction::Reverse;
+        if self.children.len() == 1 {
+            self.children[0].seek_for_prev(target);
+            self.finish_single_child();
+            return;
+        }
         for child in &mut self.children {
             child.seek_for_prev(target);
         }
@@ -400,6 +432,12 @@ impl InternalIterator for MergingIterator {
         let Some(cur_idx) = self.current_idx else {
             return;
         };
+        if self.children.len() == 1 {
+            self.direction = Direction::Forward;
+            self.children[0].next();
+            self.finish_single_child();
+            return;
+        }
         if self.direction != Direction::Forward {
             let cur_key = self.children[cur_idx].key().to_vec();
             self.reposition_others_for_forward(cur_idx, &cur_key);
@@ -413,6 +451,12 @@ impl InternalIterator for MergingIterator {
         let Some(cur_idx) = self.current_idx else {
             return;
         };
+        if self.children.len() == 1 {
+            self.direction = Direction::Reverse;
+            self.children[0].prev();
+            self.finish_single_child();
+            return;
+        }
         if self.direction != Direction::Reverse {
             let cur_key = self.children[cur_idx].key().to_vec();
             self.reposition_others_for_reverse(cur_idx, &cur_key);

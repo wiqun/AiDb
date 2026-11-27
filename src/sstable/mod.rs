@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod block;
+mod block_builder;
 pub mod builder;
 pub mod filter;
 pub mod format;

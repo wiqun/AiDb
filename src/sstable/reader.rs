@@ -15,7 +15,9 @@ use crate::common::{
 };
 use crate::sstable::block::Block;
 use crate::sstable::filter::{BlockedBloomFilterPolicy, FilterPolicy};
-use crate::sstable::format::{BlockHandle, FOOTER_ENCODED_LENGTH, Footer, read_block};
+use crate::sstable::format::{
+    BlockHandle, FOOTER_ENCODED_LENGTH, Footer, decode_raw_block, read_block,
+};
 use crate::sstable::iterator::SSTableIterator;
 use crate::sstable::properties::{
     FILTER_BLOCK_PREFIX, PROPERTIES_BLOCK_NAME, RANGE_DEL_BLOCK_NAME, SstProperties,
@@ -58,6 +60,48 @@ impl Default for SSTableOpenOptions {
             global_seqno: None,
             statistics: None,
         }
+    }
+}
+
+const INITIAL_READAHEAD_SIZE: usize = 8 * 1024;
+const MAX_READAHEAD_SIZE: usize = 256 * 1024;
+const READAHEAD_TRIGGER_COUNT: u8 = 2;
+
+/// 顺序迭代自适应前向预读窗口.
+pub(crate) struct SeqReadahead {
+    buf: Vec<u8>,
+    buf_start: u64,
+    buf_len: usize,
+    expected_next_offset: u64,
+    seq_misses: u8,
+    readahead_size: usize,
+}
+
+impl SeqReadahead {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            buf_start: 0,
+            buf_len: 0,
+            expected_next_offset: u64::MAX,
+            seq_misses: 0,
+            readahead_size: INITIAL_READAHEAD_SIZE,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_non_sequential(&mut self) {
+        self.seq_misses = 0;
+        self.readahead_size = INITIAL_READAHEAD_SIZE;
+    }
+
+    fn try_slice(&self, offset: u64, total_len: usize) -> Option<&[u8]> {
+        if self.buf_len == 0 || offset < self.buf_start {
+            return None;
+        }
+        let rel = usize::try_from(offset - self.buf_start).ok()?;
+        let end = rel.checked_add(total_len)?;
+        (end <= self.buf_len).then(|| &self.buf[rel..end])
     }
 }
 
@@ -175,6 +219,89 @@ impl SSTableReader {
         {
             cache.insert(key, raw.clone(), BlockPriority::Data);
         }
+        Block::from_bytes(raw)
+    }
+
+    /// 带自适应顺序预读的 `DataBlock` 读取 (零影响点查热路径, 遇错回退精确单块读).
+    pub(crate) fn read_data_block_with_readahead(
+        &self,
+        handle: BlockHandle,
+        read_opts: &ReadOptions,
+        ra: &mut SeqReadahead,
+    ) -> Result<Block> {
+        let total_len = usize::try_from(handle.total_disk_size())
+            .map_err(|_| Error::Corruption("block size exceeds usize".into()))?;
+        let next_off = handle.offset.saturating_add(handle.total_disk_size());
+
+        let key = CacheKey {
+            namespace_id: self.block_cache_namespace,
+            file_number: self.file_number,
+            block_offset: handle.offset,
+        };
+        if let Some(cache) = &self.block_cache
+            && let Some(cached) = cache.get(&key, BlockPriority::Data)
+        {
+            ra.expected_next_offset = next_off;
+            return Block::from_bytes(cached);
+        }
+
+        if let Some(slice) = ra.try_slice(handle.offset, total_len) {
+            let raw = decode_raw_block(slice, handle.offset, read_opts.verify_checksums)?;
+            if read_opts.fill_cache
+                && let Some(cache) = &self.block_cache
+            {
+                cache.insert(key, raw.clone(), BlockPriority::Data);
+            }
+            ra.expected_next_offset = next_off;
+            return Block::from_bytes(raw);
+        }
+
+        if handle.offset == ra.expected_next_offset {
+            ra.seq_misses = ra.seq_misses.saturating_add(1);
+        } else {
+            ra.seq_misses = 0;
+            ra.readahead_size = INITIAL_READAHEAD_SIZE;
+        }
+        ra.buf_len = 0;
+
+        if ra.seq_misses >= READAHEAD_TRIGGER_COUNT {
+            let avail =
+                usize::try_from(self.file_size.saturating_sub(handle.offset)).unwrap_or(usize::MAX);
+            let fetch_len = ra.readahead_size.max(total_len).min(avail);
+            if fetch_len >= total_len {
+                ra.buf.resize(fetch_len, 0);
+                if self
+                    .file
+                    .read_exact_at(handle.offset, &mut ra.buf[..fetch_len])
+                    .is_ok()
+                {
+                    ra.buf_start = handle.offset;
+                    ra.buf_len = fetch_len;
+                    ra.readahead_size = (ra.readahead_size * 2).min(MAX_READAHEAD_SIZE);
+                    if let Some(slice) = ra.try_slice(handle.offset, total_len) {
+                        let raw =
+                            decode_raw_block(slice, handle.offset, read_opts.verify_checksums)?;
+                        if read_opts.fill_cache
+                            && let Some(cache) = &self.block_cache
+                        {
+                            cache.insert(key, raw.clone(), BlockPriority::Data);
+                        }
+                        ra.expected_next_offset = next_off;
+                        return Block::from_bytes(raw);
+                    }
+                } else {
+                    ra.buf_len = 0;
+                }
+            }
+        }
+
+        let raw = read_block(self.file.as_ref(), handle, read_opts.verify_checksums)?;
+        if read_opts.fill_cache
+            && let Some(cache) = &self.block_cache
+        {
+            cache.insert(key, raw.clone(), BlockPriority::Data);
+        }
+        ra.expected_next_offset = next_off;
         Block::from_bytes(raw)
     }
 
