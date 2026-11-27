@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use parking_lot::{Mutex, RwLock};
 
@@ -141,6 +141,7 @@ pub(crate) fn open_db(
         .cloned()
         .ok_or_else(|| Error::Corruption("missing default column family".into()))?;
     let has_extra_cfs = AtomicBool::new(cfs_map.len() > 1);
+    let next_file_number = vs.next_file_number_handle();
     let reader_cache = Arc::new(SstReaderCache::new(opts.max_open_files));
 
     let inner = Arc::new(DbInner {
@@ -154,6 +155,7 @@ pub(crate) fn open_db(
         table_cache_namespace: table_cache_ns,
         reader_cache,
         write_buffer_manager: resources.write_buffer_manager,
+        next_file_number,
         version_set: Mutex::new(vs),
         wal: Mutex::new(wal_mgr),
         default_cf,
@@ -170,6 +172,8 @@ pub(crate) fn open_db(
         write_thread: WriteThread::new(opts.group_commit_batch_us),
         compacting_files: Mutex::new(Default::default()),
         obsolete_ssts: Mutex::new(Vec::new()),
+        has_obsolete_ssts: AtomicBool::new(false),
+        file_deletions_disabled: AtomicUsize::new(0),
         bg_error: Mutex::new(None),
         has_bg_error: AtomicBool::new(false),
         shutting_down: AtomicBool::new(false),
@@ -286,18 +290,5 @@ pub(crate) fn apply_op_to_memtable(
         BatchOp::Delete { key, .. } => mem.delete(&key, seq),
         BatchOp::Merge { key, operand, .. } => mem.merge_bytes(&key, operand, seq),
         BatchOp::DeleteRange { start, end, .. } => mem.delete_range(&start, &end, seq),
-    }
-}
-
-pub(crate) fn apply_op_ref_to_memtable(
-    mem: &MemTable,
-    op: &BatchOp,
-    seq: SequenceNumber,
-) -> Result<usize> {
-    match op {
-        BatchOp::Put { key, value, .. } => mem.put_bytes(key, value.clone(), seq),
-        BatchOp::Delete { key, .. } => mem.delete(key, seq),
-        BatchOp::Merge { key, operand, .. } => mem.merge_bytes(key, operand.clone(), seq),
-        BatchOp::DeleteRange { start, end, .. } => mem.delete_range(start, end, seq),
     }
 }

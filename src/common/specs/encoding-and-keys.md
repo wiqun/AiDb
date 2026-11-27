@@ -108,5 +108,5 @@ impl<R: LogSource> LogFrameReader<R> {
 ```
 
 - **零适配桥接**: `LogSink` 默认实现覆盖 `Vec<u8>`, `&mut Vec<u8>`, `Box<dyn WritableFile>` 与 `&mut dyn WritableFile`; `LogSource` 默认实现覆盖 `&[u8]`, `Box<dyn SequentialFile>` 与 `&mut dyn SequentialFile`, 使 `wal` 与 `manifest` 无需额外包装即可直连 `FileSystem` 句柄并无损透传 `common::Error`.
-- **输入与输出**: `encode_internal_key_buffered` 在 `user_key.len() + 8 <= 256` 时使用栈缓冲区零堆分配; `LogFrameWriter::add_record` 支持空切片载荷 (`Full` 帧, `length = 0`) 与任意长度大载荷自动跨块分片, 返回本次实际写入物理字节数 (含头部与块尾补零).
+- **输入与输出**: `encode_internal_key_buffered` 在 `user_key.len() + 8 <= 256` 时使用栈缓冲区零堆分配; `LogFrameWriter::add_record` 支持空切片载荷 (`Full` 帧, `length = 0`) 与任意长度大载荷自动跨块分片, 并合并帧头与载荷为单次 `LogSink::write_all` 系统调用 (`<= 4 KiB` 使用栈缓冲, 其余复用内部 `scratch`), 返回本次实际写入物理字节数 (含头部与块尾补零).
 - **边界与异常处理**: `LogFrameReader` 仅在读取到物理 EOF 且存在未闭合分片或尾部零块时返回 `TruncatedTail { valid_offset }`, 供上层据此执行 `truncate(valid_offset)` 自愈; 其余所有非 EOF 位置异常一律返回 `Error::Corruption`.

@@ -38,6 +38,7 @@ impl VersionSet {
     pub fn log_and_apply(&mut self, edit: VersionEdit) -> Result<()>;
     pub fn log_and_apply_batch(&mut self, edits: &[VersionEdit]) -> Result<()>;
     pub fn rotate_manifest(&mut self) -> Result<()>;
+    pub fn next_file_number_handle(&self) -> Arc<AtomicU64>;
     pub fn alloc_file_number(&self) -> u64;
     pub fn advance_next_file_number(&self, min_next: u64);
     pub fn alloc_cf_id(&self) -> u32;

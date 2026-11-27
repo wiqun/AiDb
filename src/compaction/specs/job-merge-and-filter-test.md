@@ -6,6 +6,7 @@
 
 - `merging_iter_merges_multiple_streams_and_versions`: 构造 3 路有序流 (包含同 `user_key` 不同序列号), 验证 `MergingIterator` 的全量正反遍历, `seek` 与 `seek_for_prev` 严格遵循 `compare_internal_key` 序.
 - `level_concat_iter_crosses_files_and_propagates_errors`: 构造 3 个互不重叠的有序 SST, 验证 `LevelConcatIterator` 无缝跨文件遍历与 `seek`, 并在 `FaultFs` 注入读取损坏时通过 `status()` 准确暴露错误.
+- `level_concat_iter_uses_reader_cache_and_isolates_global_seqno`: 验证 `LevelConcatIterator::with_reader_cache` 复用 `SstReaderCache` 打开句柄且相邻文件不会泄漏 `global_seqno`.
 
 ## 2. KeyMergeProcessor 状态机测试
 

@@ -8,7 +8,7 @@ use crate::common::{
     FileSystem, LogFrameWriter, SequenceNumber, Statistics, WritableFile,
     error::{Error, Result},
 };
-use crate::wal::record::{BatchOpRef, encode_batch_refs};
+use crate::wal::record::{BatchOpRef, encode_batch_iter, encode_batch_refs};
 
 /// 生成 `wal_{file_number:06}.log` 路径.
 pub fn wal_path(dir: &Path, file_number: u64) -> PathBuf {
@@ -150,6 +150,25 @@ impl WALManager {
         res
     }
 
+    /// 流式编码并写入 `WAL` (复用内部编码缓冲, 免临时 `Vec<BatchOpRef>` 分配).
+    pub fn append_batch_iter<'a, I>(
+        &mut self,
+        first_seq: SequenceNumber,
+        op_count: usize,
+        ops: I,
+        sync: bool,
+    ) -> Result<AppendOutcome>
+    where
+        I: IntoIterator<Item = BatchOpRef<'a>>,
+    {
+        self.encode_buf.clear();
+        encode_batch_iter(first_seq, op_count, ops, &mut self.encode_buf)?;
+        let encoded = std::mem::take(&mut self.encode_buf);
+        let res = self.append_encoded(&encoded, sync);
+        self.encode_buf = encoded;
+        res
+    }
+
     /// 将已编码 `BatchRecord` 载荷写入 `WAL`.
     pub fn append_encoded(&mut self, encoded_batch: &[u8], sync: bool) -> Result<AppendOutcome> {
         let bytes_written = self.writer.add_record(encoded_batch)?;
@@ -185,6 +204,11 @@ impl WALManager {
 
     /// 优雅轮转至 `new_file_number`: 截断并刷盘旧文件后切换新文件.
     pub fn rotate(&mut self, new_file_number: u64) -> Result<()> {
+        self.rotate_with_sync(new_file_number, true)
+    }
+
+    /// 轮转至 `new_file_number`, 按 `sync_old` 决定是否对旧文件执行同步 `sync_all`.
+    pub fn rotate_with_sync(&mut self, new_file_number: u64, sync_old: bool) -> Result<()> {
         if new_file_number <= self.active_file_number {
             return Err(Error::InvalidArgument(format!(
                 "new WAL file_number {new_file_number} must be > active {}",
@@ -204,8 +228,14 @@ impl WALManager {
 
         let new_writer = LogFrameWriter::new(new_wf);
         let mut old_writer = std::mem::replace(&mut self.writer, new_writer);
-        old_writer.inner_mut().truncate(old_written)?;
-        old_writer.inner_mut().sync_all()?;
+        if self.config.preallocate_size > 0 {
+            old_writer.inner_mut().truncate(old_written)?;
+        } else {
+            old_writer.inner_mut().flush()?;
+        }
+        if sync_old || self.config.sync_on_write {
+            old_writer.inner_mut().sync_all()?;
+        }
         drop(old_writer);
 
         self.archived.push(WalFileMeta {
@@ -218,23 +248,33 @@ impl WALManager {
         Ok(())
     }
 
-    /// 清理编号严格小于 `min_log_number` 的已归档 `WAL` 文件 (绝不删除当前活跃 `WAL`).
-    pub fn purge_obsolete(&mut self, min_log_number: u64) -> Result<Vec<u64>> {
-        let mut removed = Vec::new();
+    /// 仅在内存中摘出编号严格小于 `min_log_number` 的已归档 `WAL` 元数据 (不做文件 I/O).
+    pub fn take_obsolete(&mut self, min_log_number: u64) -> Vec<WalFileMeta> {
+        let mut obsolete = Vec::new();
         let mut retained = Vec::with_capacity(self.archived.len());
 
         for meta in self.archived.drain(..) {
             if meta.file_number < min_log_number {
-                if self.fs.exists(&meta.path) {
-                    self.fs.remove_file(&meta.path)?;
-                }
                 self.archived_bytes = self.archived_bytes.saturating_sub(meta.file_size);
-                removed.push(meta.file_number);
+                obsolete.push(meta);
             } else {
                 retained.push(meta);
             }
         }
         self.archived = retained;
+        obsolete
+    }
+
+    /// 清理编号严格小于 `min_log_number` 的已归档 `WAL` 文件 (绝不删除当前活跃 `WAL`).
+    pub fn purge_obsolete(&mut self, min_log_number: u64) -> Result<Vec<u64>> {
+        let obsolete = self.take_obsolete(min_log_number);
+        let mut removed = Vec::with_capacity(obsolete.len());
+        for meta in obsolete {
+            if self.fs.exists(&meta.path) {
+                self.fs.remove_file(&meta.path)?;
+            }
+            removed.push(meta.file_number);
+        }
         Ok(removed)
     }
 
@@ -333,5 +373,53 @@ mod tests {
         assert!(fs.exists(&wal_path(dir.path(), 2)));
         assert!(stats.snapshot().wal_written_bytes > 0);
         mgr.close().unwrap();
+    }
+
+    #[test]
+    fn wal_rotate_with_sync_false_skips_fsync() {
+        let dir = tempfile::tempdir().unwrap();
+        let posix = Arc::new(PosixFs::new());
+        let fault = Arc::new(crate::common::FaultFs::new(posix));
+        let mut mgr =
+            WALManager::open(fault.clone(), dir.path(), 1, WalConfig::default(), None).unwrap();
+        let ops = [BatchOpRef::Put {
+            cf_id: 0,
+            key: b"k",
+            value: b"v",
+        }];
+        mgr.append_batch(1, &ops, false).unwrap();
+        fault.set_rules(vec![crate::common::FaultRule::FailOnSync {
+            path_prefix: dir.path().to_path_buf(),
+        }]);
+        mgr.rotate_with_sync(2, false).unwrap();
+        assert_eq!(mgr.active_file_number(), 2);
+        mgr.append_batch(2, &ops, false).unwrap();
+        assert!(matches!(mgr.rotate(3), Err(Error::Io(_))));
+    }
+
+    #[test]
+    fn wal_take_obsolete_detaches_without_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = Arc::new(PosixFs::new());
+        let mut mgr =
+            WALManager::open(fs.clone(), dir.path(), 1, WalConfig::default(), None).unwrap();
+        let ops = [BatchOpRef::Put {
+            cf_id: 0,
+            key: b"k1",
+            value: &[b'v'; 32],
+        }];
+        let out = mgr.append_batch(1, &ops, false).unwrap();
+        mgr.rotate_with_sync(2, false).unwrap();
+        let out2 = mgr.append_batch(2, &ops, false).unwrap();
+        assert_eq!(mgr.archived_wals().len(), 1);
+
+        let taken = mgr.take_obsolete(2);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].file_number, 1);
+        assert!(mgr.archived_wals().is_empty());
+        assert_eq!(mgr.total_wal_bytes(), out2.bytes_written as u64);
+        assert!(fs.exists(&wal_path(dir.path(), 1)));
+        assert!(fs.exists(&wal_path(dir.path(), 2)));
+        assert_eq!(taken[0].file_size, out.bytes_written as u64);
     }
 }

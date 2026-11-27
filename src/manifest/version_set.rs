@@ -60,7 +60,7 @@ pub struct VersionSet {
     dir: PathBuf,
     config: ManifestConfig,
     cfs: BTreeMap<u32, ColumnFamilyMeta>,
-    next_file_number: AtomicU64,
+    next_file_number: Arc<AtomicU64>,
     next_cf_id: AtomicU32,
     last_sequence: SequenceNumber,
     prev_log_number: u64,
@@ -119,7 +119,7 @@ impl VersionSet {
             dir: dir.to_path_buf(),
             config,
             cfs,
-            next_file_number: AtomicU64::new(2),
+            next_file_number: Arc::new(AtomicU64::new(2)),
             next_cf_id: AtomicU32::new(1),
             last_sequence: 0,
             prev_log_number: 0,
@@ -163,7 +163,7 @@ impl VersionSet {
             dir: dir.to_path_buf(),
             config,
             cfs: state.cfs,
-            next_file_number: AtomicU64::new(next_file),
+            next_file_number: Arc::new(AtomicU64::new(next_file)),
             next_cf_id: AtomicU32::new(max_cf_id.saturating_add(1)),
             last_sequence: state.last_sequence,
             prev_log_number: state.prev_log_number,
@@ -274,6 +274,10 @@ impl VersionSet {
             }
         }
         snap
+    }
+
+    pub fn next_file_number_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.next_file_number)
     }
 
     pub fn alloc_file_number(&self) -> u64 {

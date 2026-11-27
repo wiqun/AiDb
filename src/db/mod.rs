@@ -14,6 +14,8 @@ pub mod write_stall;
 pub mod write_thread;
 
 #[cfg(test)]
+mod regression_tests;
+#[cfg(test)]
 mod tests;
 
 pub use checkpoint_ingest::Checkpoint;

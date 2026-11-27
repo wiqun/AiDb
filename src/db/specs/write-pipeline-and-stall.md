@@ -27,12 +27,12 @@ flowchart TD
 
 ## 2. 纯 Safe Rust WriteThread Group Commit
 
-- 写线程通过安全协作队列 (`Mutex<VecDeque<Arc<WriteSlot>>>`, 零 `unsafe` 指针) 加入当前批次, 并采用接力棒式队首交接 (`SlotState::Queued | ElectedLeader | Done`) 与每槽位私有 `Condvar`, Leader 完成后精准唤醒下一任 Leader 与同组 Follower, 消除全局 `notify_all()` 惊群.
-- 提供 `WriteThread::run_exclusive` 独占屏障, 供 `freeze_cf_data`, `flush_cf` 与 `ingest_external_file` 在无并发在途写组时安全执行 WAL 轮转或 `global_seqno` 分配.
+- 写线程通过安全协作队列 (`Mutex<VecDeque<Arc<WriteSlot>>>`, 零 `unsafe` 指针) 加入当前批次, 基于 `AtomicU8` 无锁槽位状态机 (`QUEUED` / `LOCKED_WAITING` / `ELECTED_LEADER` / `PARALLEL_WORK` / `DONE_OK` / `DONE_ERR`) 与每槽位私有 `Condvar` 协调; 引入三阶段自适应等待 (纯用户态 `spin_loop` -> `!sync` 下基于 `yield_credit` 的自适应 `yield_now` -> `Condvar` 回退) 消除高频 `futex` 切换.
+- 提供无竞争单写零 `WriteSlot` 分配直通路径 (`leader_active_hint`), 并通过 `WritePayload::{Single, Batch}` 消除单条写 (`put`/`delete`/`merge`/`delete_range`) 的 `Vec` 堆分配; 同时保留 `WriteThread::run_exclusive` 独占屏障, 供 `freeze_cf_data`, `flush_cf` 与 `ingest_external_file` 串行执行.
 - **Leader 批合并执行流程**:
   1. 校验无 `BackgroundError` 并执行 `WriteStall` 准入;
   2. 队首成为 Leader, 排空队列中同组等待的 Follower (可选 `group_commit_batch_us` 微秒窗口合并更多批);
   3. 预校验批内所有目标 `ColumnFamily` 存在且未删除, 为整组操作分配连续单调 `SequenceNumber`;
-  4. 若 `use_wal = true` 且组内存在非 `disable_wal` 请求, 合并编码后单次写入 `WALManager`, 并按组内最高 `sync` 要求执行一次 `sync_data`;
-  5. 写入各目标 CF 活跃 `MemTable` (`Put`/`Delete`/`Merge`/`DeleteRange`, 单 CF 快速路径仅获取一次 `cf.state` 锁并通过 `put_bytes`/`merge_bytes` 零拷贝写入) 并合并计入 `WriteBufferManager::reserve_mem`;
-  6. `Release` 推进 `committed_sequence`, 触发达 `write_buffer_size` 或全局水位 `should_flush()` 的 CF 冻结切换新 `MemTable` 并发布新 `SuperVersion`, 最后唤醒全部 Follower 返回各自 `Result`.
+  4. 若 `use_wal = true` 且组内存在非 `disable_wal` 请求, 流式调用 `WALManager::append_batch_iter` (零中间 `Vec<BatchOpRef>`) 写入, 并按组内最高 `sync` 要求执行一次 `sync_data`;
+  5. 经 `default_cf.super_version.load()` 无锁获取 `active_mem` 并调用 `MemTable::apply_batch` (默认 CF 组满足 `slots.len() >= 2 && total_ops >= 16` 时经 `ParallelMemGroup` 与 `LeaderGuard::disarm()` 并行写入无锁跳表), 合并计入 `WriteBufferManager::reserve_mem`;
+  6. `Release` 推进 `committed_sequence`, 触发达 `write_buffer_size` 或全局水位 `should_flush()` 的 CF 冻结切换新 `MemTable` (`freeze_cf_data` 透传 `sync_wal` 至 `rotate_wal_if_non_empty(sync_wal)` 剥离 `sync=false` 前台 `sync_all()`) 并发布新 `SuperVersion`, 最后完成并唤醒全部 Follower.

@@ -14,3 +14,8 @@
 ## 3. Snapshot 隔离与双向 DBIterator 边界测试
 
 - `db_snapshot_isolation_and_bidirectional_iterator_bounds`: 创建 `Snapshot` 后继续写入/删除/覆盖范围, 验证快照 `get` 与 `iter` 严格隔离后续变更; 验证 `DBIterator` 的 `seek_to_first`, `seek_to_last`, `seek`, `seek_for_prev`, `next`, `prev` 及 `iterate_lower_bound` / `iterate_upper_bound` 边界截断.
+
+## 4. 缺陷回归测试
+
+- `[Regression]` `regression_bug_04_iterator_pins_obsolete_sst_until_drop` (`src/db/regression_tests.rs`): 持有旧 `DBIterator` 期间触发 Compaction 与 `gc_obsolete_files`, 验证旧 SST 在迭代器释放前不被物理删除且可继续遍历, 释放后由 `Drop` 补扫清理.
+- `[Regression]` `regression_bug_04_guard_and_drop_cf_pin_obsolete_sst` (`src/db/regression_tests.rs`): 验证 `FileDeletionGuard` (`disable_file_deletions`) 窗口与 `drop_column_family` 安装空 `Version` 后旧 SST 均受 `SuperVersion` 保护并在释放后回收.

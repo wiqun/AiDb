@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use bytes::Bytes;
+
 use crate::common::{
     ColumnFamilyOptions, DbOp, DbOptions, Error, ReadOptions, Result, Statistics, WriteOptions,
 };
@@ -22,8 +24,11 @@ use crate::db::options::{
 };
 use crate::db::snapshot::Snapshot;
 use crate::db::super_version::{ColumnFamilyData, lookup_in_super_version};
-use crate::db::write_batch::WriteBatch;
-use crate::manifest::{CreateColumnFamilyEdit, DEFAULT_CF_ID, DEFAULT_CF_NAME, VersionEdit};
+use crate::db::write_batch::{WriteBatch, WritePayload};
+use crate::manifest::{
+    CreateColumnFamilyEdit, DEFAULT_CF_ID, DEFAULT_CF_NAME, Version, VersionEdit,
+};
+use crate::wal::BatchOp;
 
 /// 纯同步嵌入式 LSM-Tree 存储引擎顶层入口 (`DB`).
 pub struct DB {
@@ -139,26 +144,30 @@ impl DB {
         let cf_data = self
             .inner
             .get_cf_data(cf.id())
+            .filter(|c| !c.is_dropped())
             .ok_or_else(|| Error::ColumnFamilyDropped(cf.id()))?;
         cf_data.dropped.store(true, Ordering::Release);
         self.inner.cf_names.write().remove(cf.name());
-
-        let old_files = {
-            let ver = Arc::clone(&cf_data.load_super_version().version);
-            let mut nums = Vec::new();
-            for lvl in 0..ver.max_levels() {
-                for f in ver.level(lvl) {
-                    nums.push(f.file_number);
-                }
-            }
-            nums
-        };
 
         self.inner.version_set.lock().log_and_apply(VersionEdit {
             dropped_cfs: vec![cf.id()],
             ..Default::default()
         })?;
-        self.inner.obsolete_ssts.lock().extend(old_files);
+
+        let old_files = {
+            let mut st = cf_data.state.lock();
+            let mut nums = Vec::new();
+            for lvl in 0..st.version.max_levels() {
+                for f in st.version.level(lvl) {
+                    nums.push(f.file_number);
+                }
+            }
+            st.imm_mems.clear();
+            st.version = Arc::new(Version::new(cf_data.options.max_levels));
+            cf_data.install_super_version_locked(&mut st);
+            nums
+        };
+        self.inner.mark_obsolete_ssts(old_files);
         gc_obsolete_files(&self.inner);
         Ok(())
     }
@@ -166,9 +175,16 @@ impl DB {
     // ---- 写入原语 ----
 
     pub fn put(&self, opts: &WriteOptions, key: &[u8], value: &[u8]) -> Result<()> {
-        let mut batch = WriteBatch::with_capacity(1);
-        batch.put(key, value);
-        self.write(opts, batch)
+        let approx_bytes = key.len() + value.len() + 16;
+        self.write_payload(
+            opts,
+            WritePayload::Single(BatchOp::Put {
+                cf_id: DEFAULT_CF_ID,
+                key: Bytes::copy_from_slice(key),
+                value: Bytes::copy_from_slice(value),
+            }),
+            approx_bytes,
+        )
     }
 
     pub fn put_cf(
@@ -178,15 +194,28 @@ impl DB {
         key: &[u8],
         value: &[u8],
     ) -> Result<()> {
-        let mut batch = WriteBatch::with_capacity(1);
-        batch.put_cf(cf, key, value);
-        self.write(opts, batch)
+        let approx_bytes = key.len() + value.len() + 16;
+        self.write_payload(
+            opts,
+            WritePayload::Single(BatchOp::Put {
+                cf_id: cf.id(),
+                key: Bytes::copy_from_slice(key),
+                value: Bytes::copy_from_slice(value),
+            }),
+            approx_bytes,
+        )
     }
 
     pub fn delete(&self, opts: &WriteOptions, key: &[u8]) -> Result<()> {
-        let mut batch = WriteBatch::with_capacity(1);
-        batch.delete(key);
-        self.write(opts, batch)
+        let approx_bytes = key.len() + 12;
+        self.write_payload(
+            opts,
+            WritePayload::Single(BatchOp::Delete {
+                cf_id: DEFAULT_CF_ID,
+                key: Bytes::copy_from_slice(key),
+            }),
+            approx_bytes,
+        )
     }
 
     pub fn delete_cf(
@@ -195,15 +224,28 @@ impl DB {
         cf: &ColumnFamilyHandle,
         key: &[u8],
     ) -> Result<()> {
-        let mut batch = WriteBatch::with_capacity(1);
-        batch.delete_cf(cf, key);
-        self.write(opts, batch)
+        let approx_bytes = key.len() + 12;
+        self.write_payload(
+            opts,
+            WritePayload::Single(BatchOp::Delete {
+                cf_id: cf.id(),
+                key: Bytes::copy_from_slice(key),
+            }),
+            approx_bytes,
+        )
     }
 
     pub fn merge(&self, opts: &WriteOptions, key: &[u8], operand: &[u8]) -> Result<()> {
-        let mut batch = WriteBatch::with_capacity(1);
-        batch.merge(key, operand);
-        self.write(opts, batch)
+        let approx_bytes = key.len() + operand.len() + 16;
+        self.write_payload(
+            opts,
+            WritePayload::Single(BatchOp::Merge {
+                cf_id: DEFAULT_CF_ID,
+                key: Bytes::copy_from_slice(key),
+                operand: Bytes::copy_from_slice(operand),
+            }),
+            approx_bytes,
+        )
     }
 
     pub fn merge_cf(
@@ -213,15 +255,29 @@ impl DB {
         key: &[u8],
         operand: &[u8],
     ) -> Result<()> {
-        let mut batch = WriteBatch::with_capacity(1);
-        batch.merge_cf(cf, key, operand);
-        self.write(opts, batch)
+        let approx_bytes = key.len() + operand.len() + 16;
+        self.write_payload(
+            opts,
+            WritePayload::Single(BatchOp::Merge {
+                cf_id: cf.id(),
+                key: Bytes::copy_from_slice(key),
+                operand: Bytes::copy_from_slice(operand),
+            }),
+            approx_bytes,
+        )
     }
 
     pub fn delete_range(&self, opts: &WriteOptions, start: &[u8], end: &[u8]) -> Result<()> {
-        let mut batch = WriteBatch::with_capacity(1);
-        batch.delete_range(start, end);
-        self.write(opts, batch)
+        let approx_bytes = start.len() + end.len() + 16;
+        self.write_payload(
+            opts,
+            WritePayload::Single(BatchOp::DeleteRange {
+                cf_id: DEFAULT_CF_ID,
+                start: Bytes::copy_from_slice(start),
+                end: Bytes::copy_from_slice(end),
+            }),
+            approx_bytes,
+        )
     }
 
     pub fn delete_range_cf(
@@ -231,19 +287,35 @@ impl DB {
         start: &[u8],
         end: &[u8],
     ) -> Result<()> {
-        let mut batch = WriteBatch::with_capacity(1);
-        batch.delete_range_cf(cf, start, end);
-        self.write(opts, batch)
+        let approx_bytes = start.len() + end.len() + 16;
+        self.write_payload(
+            opts,
+            WritePayload::Single(BatchOp::DeleteRange {
+                cf_id: cf.id(),
+                start: Bytes::copy_from_slice(start),
+                end: Bytes::copy_from_slice(end),
+            }),
+            approx_bytes,
+        )
     }
 
     pub fn write(&self, opts: &WriteOptions, batch: WriteBatch) -> Result<()> {
+        let approx_bytes = batch.approx_bytes();
+        self.write_payload(opts, WritePayload::Batch(batch.into_ops()), approx_bytes)
+    }
+
+    fn write_payload(
+        &self,
+        opts: &WriteOptions,
+        payload: WritePayload,
+        approx_bytes: usize,
+    ) -> Result<()> {
         if let Some(err) = self.inner.get_bg_error() {
             return Err(err);
         }
-        if batch.is_empty() {
+        if payload.is_empty() {
             return Ok(());
         }
-        let approx_bytes = batch.approx_bytes();
         self.inner.write_stall.acquire_permission(
             approx_bytes,
             opts.no_slowdown,
@@ -251,11 +323,14 @@ impl DB {
             || self.inner.get_bg_error(),
         )?;
 
-        self.inner
-            .write_thread
-            .submit(batch.into_ops(), opts.sync, opts.disable_wal, |slots| {
-                self.inner.execute_write_group(slots)
-            })
+        self.inner.write_thread.submit_adaptive(
+            payload,
+            opts.sync,
+            opts.disable_wal,
+            |p, sync, disable_wal| self.inner.execute_single_write(p, sync, disable_wal),
+            |slots, lg| self.inner.execute_write_group_adaptive(slots, lg),
+            |slot, task| self.inner.run_parallel_mem_task(slot, task),
+        )
     }
 
     // ---- 读取与快照原语 ----
@@ -378,7 +453,7 @@ impl DB {
         let target_mem_id = self
             .inner
             .write_thread
-            .run_exclusive(|| self.inner.freeze_cf_data(&cf_data, false))?;
+            .run_exclusive(|| self.inner.freeze_cf_data(&cf_data, false, false))?;
         if target_mem_id == 0 {
             return Ok(());
         }
@@ -496,6 +571,9 @@ impl Drop for DB {
         let sched = self.inner.scheduler.lock().take();
         if let Some(mut sched) = sched {
             sched.shutdown();
+        }
+        if self.inner.has_obsolete_ssts.load(Ordering::Acquire) {
+            gc_obsolete_files(&self.inner);
         }
         let wal = self.inner.wal.lock().take();
         if let Some(wal) = wal {

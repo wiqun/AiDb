@@ -247,6 +247,9 @@ pub(crate) fn execute_flush_one(db: &Arc<DbInner>, cf_id: u32) -> Result<bool> {
         wbm.free_mem(mem_bytes);
     }
     db.write_stall.notify_progress();
+    if db.has_obsolete_ssts.load(Ordering::Acquire) {
+        gc_obsolete_files(db);
+    }
     if has_more_imm && !db.is_shutting_down() {
         db.schedule_flush(cf_id);
     }
@@ -272,10 +275,7 @@ fn flush_imm_to_sst(
     let mut new_meta: Option<Arc<FileMetaData>> = None;
 
     if !imm.is_empty() {
-        let fnum = {
-            let vs = db.version_set.lock();
-            vs.alloc_file_number()
-        };
+        let fnum = db.alloc_file_number();
         let path = sst_path(&db.db_dir, fnum);
         let res = write_imm_sst(db, cf, imm, fnum, &path);
         match res {
@@ -294,7 +294,7 @@ fn flush_imm_to_sst(
         }
     }
 
-    {
+    let min_log = {
         let mut vs = db.version_set.lock();
         if let Err(e) = vs.log_and_apply(edit) {
             if let Some(fnum) = written_file_num {
@@ -302,7 +302,8 @@ fn flush_imm_to_sst(
             }
             return Err(e);
         }
-    }
+        vs.min_log_number()
+    };
 
     let has_more_imm = {
         let mut st = cf.state.lock();
@@ -318,9 +319,19 @@ fn flush_imm_to_sst(
         more
     };
 
-    let min_log = db.version_set.lock().min_log_number();
-    if let Some(wal) = db.wal.lock().as_mut() {
-        let _ = wal.purge_obsolete(min_log);
+    if db.file_deletions_disabled.load(Ordering::Acquire) == 0 {
+        let obsolete_wals = {
+            let mut wal_guard = db.wal.lock();
+            wal_guard
+                .as_mut()
+                .map(|wal| wal.take_obsolete(min_log))
+                .unwrap_or_default()
+        };
+        for meta in obsolete_wals {
+            if db.fs.exists(&meta.path) {
+                let _ = db.fs.remove_file(&meta.path);
+            }
+        }
     }
     Ok(has_more_imm)
 }
@@ -518,7 +529,7 @@ fn run_compaction_job(
         cf_options: cf.options.clone(),
         base_open_options,
         snapshot_seqs: snapshots,
-        next_file_number: Arc::new(move || db_c.version_set.lock().alloc_file_number()),
+        next_file_number: Arc::new(move || db_c.alloc_file_number()),
         point_reader: Some(point_reader),
         statistics: Some(Arc::clone(&db.statistics)),
         now_secs: now,
@@ -561,38 +572,56 @@ fn run_compaction_job(
     }
 
     if !deleted_for_gc.is_empty() {
-        db.obsolete_ssts.lock().extend(deleted_for_gc);
+        db.mark_obsolete_ssts(deleted_for_gc);
     }
     Ok(output)
 }
 
 /// 延迟清理已脱离 `VersionSet` 且无在途引用的旧 SST 文件.
 pub(crate) fn gc_obsolete_files(db: &Arc<DbInner>) {
+    if db.file_deletions_disabled.load(Ordering::Acquire) > 0
+        || !db.has_obsolete_ssts.load(Ordering::Acquire)
+    {
+        return;
+    }
+
     let live = db.version_set.lock().live_file_numbers();
     let busy = db.compacting_files.lock().clone();
     let mut sv_refs = HashSet::new();
     for cf in db.cfs.read().values() {
-        cf.load_super_version()
-            .collect_referenced_files(&mut sv_refs);
+        cf.collect_all_referenced_files(&mut sv_refs);
     }
 
-    let mut obs = db.obsolete_ssts.lock();
-    let mut retained = Vec::new();
-    for fnum in obs.drain(..) {
-        if live.contains(&fnum) || busy.contains(&fnum) || sv_refs.contains(&fnum) {
-            retained.push(fnum);
-        } else {
-            let _ = db.fs.remove_file(&sst_path(&db.db_dir, fnum));
-            db.reader_cache.evict(fnum);
-            if let Some(tc) = &db.table_cache {
-                tc.evict(&crate::cache::TableCacheKey {
-                    namespace_id: db.table_cache_namespace,
-                    file_number: fnum,
-                });
+    let to_delete = {
+        let mut obs = db.obsolete_ssts.lock();
+        if db.file_deletions_disabled.load(Ordering::Acquire) > 0 {
+            return;
+        }
+        let mut retained = Vec::new();
+        let mut doomed = Vec::new();
+        for fnum in obs.drain(..) {
+            if live.contains(&fnum) || busy.contains(&fnum) || sv_refs.contains(&fnum) {
+                retained.push(fnum);
+            } else {
+                doomed.push(fnum);
             }
         }
+        *obs = retained;
+        db.has_obsolete_ssts
+            .store(!obs.is_empty(), Ordering::Release);
+        doomed
+    };
+
+    for fnum in to_delete {
+        let _ = db.fs.remove_file(&sst_path(&db.db_dir, fnum));
+        db.reader_cache.evict(fnum);
+        if let Some(tc) = &db.table_cache {
+            tc.evict(&crate::cache::TableCacheKey {
+                namespace_id: db.table_cache_namespace,
+                file_number: fnum,
+            });
+        }
     }
-    *obs = retained;
 }
 
 fn extract_user_key_or_raw(k: &[u8]) -> &[u8] {

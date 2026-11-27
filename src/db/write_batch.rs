@@ -6,6 +6,33 @@ use crate::db::options::ColumnFamilyHandle;
 use crate::manifest::DEFAULT_CF_ID;
 use crate::wal::BatchOp;
 
+/// 写管线内部载荷: 单条操作免 `Vec` 堆分配, 多条复用 `WriteBatch` 切片.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WritePayload {
+    Single(BatchOp),
+    Batch(Vec<BatchOp>),
+}
+
+impl WritePayload {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[BatchOp] {
+        match self {
+            Self::Single(op) => std::slice::from_ref(op),
+            Self::Batch(ops) => ops.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
 /// 原子批量写操作集合 (支持跨 `ColumnFamily` 混合写入).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WriteBatch {

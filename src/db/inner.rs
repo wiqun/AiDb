@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
@@ -14,16 +14,37 @@ use crate::common::{
 };
 use crate::db::background::BackgroundScheduler;
 use crate::db::iterator::DBIterator;
-use crate::db::open::{apply_op_ref_to_memtable, op_cf_id};
+use crate::db::open::op_cf_id;
 use crate::db::options::ColumnFamilyHandle;
 use crate::db::snapshot::SnapshotList;
 use crate::db::super_version::{ColumnFamilyData, SstReadEnv, lookup_in_super_version};
+use crate::db::write_batch::WritePayload;
 use crate::db::write_stall::{StallPressure, WriteStallController};
-use crate::db::write_thread::{WriteSlot, WriteThread, clone_error};
+use crate::db::write_thread::{GroupOutcome, LeaderGuard, WriteSlot, WriteThread, clone_error};
 use crate::manifest::{DEFAULT_CF_ID, DEFAULT_CF_NAME, VersionSet};
-use crate::memtable::MemTable;
+use crate::memtable::{MemBatchOp, MemTable};
 use crate::sstable::SstReaderCache;
 use crate::wal::{BatchOp, WALManager};
+
+const PARALLEL_MEMTABLE_MIN_OPS: usize = 16;
+
+/// 并行 `MemTable` 写组共享上下文.
+pub(crate) struct ParallelMemGroup {
+    pub slots: Vec<Arc<WriteSlot<WritePayload, ParallelMemTask>>>,
+    pub active_mem: Arc<MemTable>,
+    pub last_seq: SequenceNumber,
+    pub any_sync: bool,
+    pub remaining: AtomicUsize,
+    pub total_delta: AtomicUsize,
+    pub first_err: Mutex<Option<Error>>,
+}
+
+/// 单个并行 `MemTable` 写入槽位任务描述符.
+pub(crate) struct ParallelMemTask {
+    pub group: Arc<ParallelMemGroup>,
+    pub start_seq: SequenceNumber,
+    pub slot_idx: usize,
+}
 
 /// `DB` 共享内核状态 (由 `DB` 与 `Snapshot` 共同持有).
 pub(crate) struct DbInner {
@@ -37,6 +58,7 @@ pub(crate) struct DbInner {
     pub table_cache_namespace: u64,
     pub reader_cache: Arc<SstReaderCache>,
     pub write_buffer_manager: Option<Arc<WriteBufferManager>>,
+    pub next_file_number: Arc<AtomicU64>,
     pub version_set: Mutex<VersionSet>,
     pub wal: Mutex<Option<WALManager>>,
     pub default_cf: Arc<ColumnFamilyData>,
@@ -47,9 +69,11 @@ pub(crate) struct DbInner {
     pub next_seq: AtomicU64,
     pub snapshots: SnapshotList,
     pub write_stall: WriteStallController,
-    pub write_thread: WriteThread<Vec<BatchOp>>,
+    pub write_thread: WriteThread<WritePayload, ParallelMemTask>,
     pub compacting_files: Mutex<std::collections::HashSet<u64>>,
     pub obsolete_ssts: Mutex<Vec<u64>>,
+    pub has_obsolete_ssts: AtomicBool,
+    pub file_deletions_disabled: AtomicUsize,
     pub bg_error: Mutex<Option<Error>>,
     pub has_bg_error: AtomicBool,
     pub shutting_down: AtomicBool,
@@ -58,6 +82,11 @@ pub(crate) struct DbInner {
 }
 
 impl DbInner {
+    #[inline]
+    pub fn alloc_file_number(&self) -> u64 {
+        self.next_file_number.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::Acquire)
     }
@@ -138,7 +167,7 @@ impl DbInner {
     }
 
     pub fn iter_cf_at(
-        &self,
+        self: &Arc<Self>,
         cf_id: u32,
         read_opts: ReadOptions,
         read_seq: SequenceNumber,
@@ -148,7 +177,25 @@ impl DbInner {
             .filter(|c| !c.is_dropped())
             .ok_or(Error::ColumnFamilyDropped(cf_id))?;
         let sv = cf.load_super_version();
-        DBIterator::open(sv, &self.sst_env(), read_opts, read_seq)
+        DBIterator::open(Arc::clone(self), sv, &self.sst_env(), read_opts, read_seq)
+    }
+
+    /// 登记待延迟回收的过期 SST 文件编号并置位快速检查标志.
+    pub fn mark_obsolete_ssts(&self, files: impl IntoIterator<Item = u64>) {
+        let mut obs = self.obsolete_ssts.lock();
+        let before = obs.len();
+        obs.extend(files);
+        if obs.len() > before {
+            self.has_obsolete_ssts.store(true, Ordering::Release);
+        }
+    }
+
+    /// 暂停物理文件删除 (RAII 守卫释放归零后按需触发延迟补扫).
+    pub fn disable_file_deletions(self: &Arc<Self>) -> FileDeletionGuard {
+        self.file_deletions_disabled.fetch_add(1, Ordering::AcqRel);
+        FileDeletionGuard {
+            db: Arc::clone(self),
+        }
     }
 
     pub fn schedule_flush(&self, cf_id: u32) {
@@ -170,35 +217,152 @@ impl DbInner {
         }
     }
 
-    pub fn execute_write_group(
+    /// 无竞争单写直通路径 (零 `Arc<WriteSlot>` 与临时 `Vec` 分配).
+    pub fn execute_single_write(
         &self,
-        slots: &[Arc<WriteSlot<Vec<BatchOp>>>],
-    ) -> Result<Vec<Result<()>>> {
+        payload: WritePayload,
+        sync: bool,
+        disable_wal: bool,
+    ) -> Result<()> {
         if let Some(err) = self.get_bg_error() {
             return Err(err);
         }
+        let ops = payload.as_slice();
+        if !self.has_extra_cfs.load(Ordering::Acquire)
+            && ops.iter().all(|op| op_cf_id(op) == DEFAULT_CF_ID)
+        {
+            let total_ops = ops.len() as u64;
+            if total_ops == 0 {
+                return Ok(());
+            }
+            let first_seq = self.next_seq.fetch_add(total_ops, Ordering::Relaxed);
+            let last_seq = first_seq + total_ops - 1;
+            if self.db_options.use_wal && !disable_wal {
+                self.write_wal_iter(
+                    first_seq,
+                    ops.len(),
+                    ops.iter().map(BatchOp::as_ref),
+                    sync,
+                    None,
+                )?;
+            }
+            let active_mem = Arc::clone(&self.default_cf.super_version.load().active_mem);
+            let delta = active_mem.apply_batch(first_seq, ops.len(), ops.iter().map(as_mem_op))?;
+            self.reserve_mem_delta(delta);
+            self.committed_seq.store(last_seq, Ordering::Release);
+            self.maybe_freeze_cf(&self.default_cf, &active_mem, sync)?;
+            return Ok(());
+        }
 
+        // 存在额外列族或跨列族写时走标准多 CF 路径
+        self.execute_multi_cf_ops(payload, sync, disable_wal)
+    }
+
+    fn execute_multi_cf_ops(
+        &self,
+        payload: WritePayload,
+        sync: bool,
+        disable_wal: bool,
+    ) -> Result<()> {
+        let ops = payload.as_slice();
+        let cfs_guard = self.cfs.read();
+        for op in ops {
+            let cid = op_cf_id(op);
+            if !cfs_guard.get(&cid).is_some_and(|c| !c.is_dropped()) {
+                return Err(Error::ColumnFamilyDropped(cid));
+            }
+        }
+        let total_ops = ops.len() as u64;
+        if total_ops == 0 {
+            return Ok(());
+        }
+        let first_seq = self.next_seq.fetch_add(total_ops, Ordering::Relaxed);
+        let last_seq = first_seq + total_ops - 1;
+        if self.db_options.use_wal && !disable_wal {
+            self.write_wal_iter(
+                first_seq,
+                ops.len(),
+                ops.iter().map(BatchOp::as_ref),
+                sync,
+                Some(&cfs_guard),
+            )?;
+        }
+        let mut cf_mems = Vec::new();
+        let total_delta =
+            self.apply_ops_to_cf_mems(first_seq, ops.iter(), &cfs_guard, &mut cf_mems)?;
+        self.reserve_mem_delta(total_delta);
+        self.committed_seq.store(last_seq, Ordering::Release);
+        for (_, cf, active_mem) in cf_mems {
+            self.maybe_freeze_cf(&cf, &active_mem, sync)?;
+        }
+        Ok(())
+    }
+
+    fn apply_ops_to_cf_mems<'a, I>(
+        &self,
+        first_seq: SequenceNumber,
+        ops: I,
+        cfs_guard: &BTreeMap<u32, Arc<ColumnFamilyData>>,
+        cf_mems: &mut Vec<(u32, Arc<ColumnFamilyData>, Arc<MemTable>)>,
+    ) -> Result<usize>
+    where
+        I: IntoIterator<Item = &'a BatchOp>,
+    {
+        let mut total_delta = 0usize;
+        for (cur_seq, op) in (first_seq..).zip(ops) {
+            let cid = op_cf_id(op);
+            let pos = if let Some(p) = cf_mems.iter().position(|(id, _, _)| *id == cid) {
+                p
+            } else if let Some(cf) = cfs_guard.get(&cid) {
+                let mem = Arc::clone(&cf.super_version.load().active_mem);
+                cf_mems.push((cid, Arc::clone(cf), mem));
+                cf_mems.len() - 1
+            } else {
+                continue;
+            };
+            total_delta +=
+                cf_mems[pos]
+                    .2
+                    .apply_batch(cur_seq, 1, std::iter::once(as_mem_op(op)))?;
+        }
+        Ok(total_delta)
+    }
+
+    pub fn execute_write_group_adaptive(
+        &self,
+        slots: &[Arc<WriteSlot<WritePayload, ParallelMemTask>>],
+        lg: &mut LeaderGuard<'_, WritePayload, ParallelMemTask>,
+    ) -> GroupOutcome {
+        if let Some(err) = self.get_bg_error() {
+            return GroupOutcome::Serial(Err(err));
+        }
         if !self.has_extra_cfs.load(Ordering::Acquire) {
             let all_default = slots.iter().all(|s| {
                 s.payload
                     .as_ref()
-                    .is_none_or(|ops| ops.iter().all(|op| op_cf_id(op) == DEFAULT_CF_ID))
+                    .is_none_or(|p| p.as_slice().iter().all(|op| op_cf_id(op) == DEFAULT_CF_ID))
             });
             if all_default {
-                return self.execute_default_cf_write_group(slots);
+                return self.execute_default_cf_group_adaptive(slots, lg);
             }
         }
+        GroupOutcome::Serial(self.execute_multi_cf_write_group(slots))
+    }
 
+    fn execute_multi_cf_write_group(
+        &self,
+        slots: &[Arc<WriteSlot<WritePayload, ParallelMemTask>>],
+    ) -> Result<Vec<Result<()>>> {
         let cfs_guard = self.cfs.read();
         let mut total_ops = 0u64;
+        let mut wal_count = 0usize;
         let mut any_sync = false;
-        let mut wal_ops = Vec::new();
         let mut results = Vec::with_capacity(slots.len());
         let mut valid_slots = Vec::with_capacity(slots.len());
 
         for s in slots {
             any_sync |= s.sync;
-            let Some(ops) = s.payload.as_ref() else {
+            let Some(ops) = s.payload.as_ref().map(WritePayload::as_slice) else {
                 results.push(Ok(()));
                 valid_slots.push(false);
                 continue;
@@ -217,9 +381,7 @@ impl DbInner {
             } else {
                 total_ops += ops.len() as u64;
                 if !s.disable_wal {
-                    for op in ops {
-                        wal_ops.push(op.as_ref());
-                    }
+                    wal_count += ops.len();
                 }
                 results.push(Ok(()));
                 valid_slots.push(true);
@@ -232,170 +394,234 @@ impl DbInner {
 
         let first_seq = self.next_seq.fetch_add(total_ops, Ordering::Relaxed);
         let last_seq = first_seq + total_ops - 1;
-        self.write_wal_and_maybe_rotate(first_seq, &wal_ops, any_sync, &cfs_guard)?;
+        if self.db_options.use_wal && wal_count > 0 {
+            let iter = slots
+                .iter()
+                .enumerate()
+                .filter(|&(i, s)| valid_slots[i] && !s.disable_wal)
+                .flat_map(|(_, s)| slot_ops(s).iter().map(BatchOp::as_ref));
+            self.write_wal_iter(first_seq, wal_count, iter, any_sync, Some(&cfs_guard))?;
+        }
 
-        let mut cur_seq = first_seq;
-        let mut total_delta = 0usize;
-        let mut cf_mems: Vec<(u32, Arc<ColumnFamilyData>, Arc<MemTable>)> = Vec::new();
-        for (idx, s) in slots.iter().enumerate() {
-            if !valid_slots[idx] {
-                continue;
-            }
-            let Some(ops) = s.payload.as_ref() else {
-                continue;
-            };
-            for op in ops {
-                let cid = op_cf_id(op);
-                let mem_idx = if let Some(pos) = cf_mems.iter().position(|(id, _, _)| *id == cid) {
-                    Some(pos)
-                } else if let Some(cf) = cfs_guard.get(&cid) {
-                    let mem = Arc::clone(&cf.state.lock().active_mem);
-                    cf_mems.push((cid, Arc::clone(cf), mem));
-                    Some(cf_mems.len() - 1)
-                } else {
-                    None
-                };
-                if let Some(pos) = mem_idx {
-                    total_delta += apply_op_ref_to_memtable(&cf_mems[pos].2, op, cur_seq)?;
-                }
-                cur_seq += 1;
-            }
-        }
-        if total_delta > 0
-            && let Some(wbm) = &self.write_buffer_manager
-        {
-            wbm.reserve_mem(total_delta);
-        }
+        let mut cf_mems = Vec::new();
+        let ops = slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| valid_slots[i])
+            .flat_map(|(_, s)| slot_ops(s).iter());
+        let total_delta = self.apply_ops_to_cf_mems(first_seq, ops, &cfs_guard, &mut cf_mems)?;
+        self.reserve_mem_delta(total_delta);
 
         self.committed_seq.store(last_seq, Ordering::Release);
-
-        let wbm_flush = self
-            .write_buffer_manager
-            .as_ref()
-            .is_some_and(|w| w.should_flush());
         for (_, cf, active_mem) in cf_mems {
-            let should_freeze = active_mem.approximate_memory_usage()
-                >= cf.options.write_buffer_size
-                || (wbm_flush && !active_mem.is_empty());
-            if should_freeze && let Err(e) = self.freeze_cf_data(&cf, true) {
-                self.set_background_error(clone_error(&e));
-                return Err(e);
-            }
+            self.maybe_freeze_cf(&cf, &active_mem, any_sync)?;
         }
-
         Ok(results)
     }
 
-    fn execute_default_cf_write_group(
+    fn execute_default_cf_group_adaptive(
         &self,
-        slots: &[Arc<WriteSlot<Vec<BatchOp>>>],
-    ) -> Result<Vec<Result<()>>> {
+        slots: &[Arc<WriteSlot<WritePayload, ParallelMemTask>>],
+        lg: &mut LeaderGuard<'_, WritePayload, ParallelMemTask>,
+    ) -> GroupOutcome {
         let mut total_ops = 0u64;
+        let mut wal_count = 0usize;
         let mut any_sync = false;
-        let mut wal_ops = Vec::new();
         for s in slots {
             any_sync |= s.sync;
-            if let Some(ops) = s.payload.as_ref() {
-                total_ops += ops.len() as u64;
+            if let Some(p) = s.payload.as_ref() {
+                total_ops += p.len() as u64;
                 if !s.disable_wal {
-                    for op in ops {
-                        wal_ops.push(op.as_ref());
-                    }
+                    wal_count += p.len();
                 }
             }
         }
-        let results: Vec<Result<()>> = (0..slots.len()).map(|_| Ok(())).collect();
         if total_ops == 0 {
-            return Ok(results);
+            return GroupOutcome::Serial(Ok((0..slots.len()).map(|_| Ok(())).collect()));
         }
 
         let first_seq = self.next_seq.fetch_add(total_ops, Ordering::Relaxed);
         let last_seq = first_seq + total_ops - 1;
-        if self.db_options.use_wal && !wal_ops.is_empty() {
-            let mut wal_guard = self.wal.lock();
-            if let Some(wal) = wal_guard.as_mut() {
-                let outcome = wal.append_batch(first_seq, &wal_ops, any_sync)?;
-                self.statistics
-                    .logical_write_bytes
-                    .fetch_add(outcome.bytes_written as u64, Ordering::Relaxed);
-                if outcome.needs_rotate {
-                    let next_wal = self.version_set.lock().alloc_file_number();
-                    wal.rotate(next_wal)?;
+        if self.db_options.use_wal && wal_count > 0 {
+            let iter = slots
+                .iter()
+                .filter(|s| !s.disable_wal)
+                .flat_map(|s| slot_ops(s).iter().map(BatchOp::as_ref));
+            if let Err(e) = self.write_wal_iter(first_seq, wal_count, iter, any_sync, None) {
+                return GroupOutcome::Serial(Err(e));
+            }
+        }
+
+        let active_mem = Arc::clone(&self.default_cf.super_version.load().active_mem);
+        if slots.len() >= 2 && total_ops >= PARALLEL_MEMTABLE_MIN_OPS as u64 {
+            let group = Arc::new(ParallelMemGroup {
+                slots: slots.to_vec(),
+                active_mem,
+                last_seq,
+                any_sync,
+                remaining: AtomicUsize::new(slots.len()),
+                total_delta: AtomicUsize::new(0),
+                first_err: Mutex::new(None),
+            });
+            lg.disarm();
+            let mut cur_seq = first_seq + slot_ops(&slots[0]).len() as u64;
+            for (idx, s) in slots.iter().enumerate().skip(1) {
+                let len = slot_ops(s).len() as u64;
+                WriteThread::dispatch_parallel(
+                    s,
+                    ParallelMemTask {
+                        group: Arc::clone(&group),
+                        start_seq: cur_seq,
+                        slot_idx: idx,
+                    },
+                );
+                cur_seq += len;
+            }
+            let res = self.run_parallel_mem_task(
+                &slots[0],
+                &ParallelMemTask {
+                    group,
+                    start_seq: first_seq,
+                    slot_idx: 0,
+                },
+            );
+            return GroupOutcome::ParallelDone(res);
+        }
+
+        let ops_iter = slots.iter().flat_map(|s| slot_ops(s).iter().map(as_mem_op));
+        let total_delta = match active_mem.apply_batch(first_seq, total_ops as usize, ops_iter) {
+            Ok(d) => d,
+            Err(e) => return GroupOutcome::Serial(Err(e)),
+        };
+        self.reserve_mem_delta(total_delta);
+        self.committed_seq.store(last_seq, Ordering::Release);
+        if let Err(e) = self.maybe_freeze_cf(&self.default_cf, &active_mem, any_sync) {
+            return GroupOutcome::Serial(Err(e));
+        }
+        GroupOutcome::Serial(Ok((0..slots.len()).map(|_| Ok(())).collect()))
+    }
+
+    pub fn run_parallel_mem_task(
+        &self,
+        slot: &Arc<WriteSlot<WritePayload, ParallelMemTask>>,
+        task: &ParallelMemTask,
+    ) -> Result<()> {
+        if let Some(p) = slot.payload.as_ref() {
+            let ops = p.as_slice();
+            match task.group.active_mem.apply_batch(
+                task.start_seq,
+                ops.len(),
+                ops.iter().map(as_mem_op),
+            ) {
+                Ok(delta) => {
+                    if delta > 0 {
+                        task.group.total_delta.fetch_add(delta, Ordering::Relaxed);
+                    }
                 }
-                if outcome.exceeds_total_wal_limit {
-                    drop(wal_guard);
-                    if let Err(e) = self.freeze_cf_data(&self.default_cf, true) {
-                        self.set_background_error(e);
+                Err(e) => {
+                    let mut g = task.group.first_err.lock();
+                    if g.is_none() {
+                        *g = Some(e);
                     }
                 }
             }
         }
+        slot.reset_for_commit();
 
-        let active_mem = Arc::clone(&self.default_cf.state.lock().active_mem);
-        let mut cur_seq = first_seq;
-        let mut total_delta = 0usize;
-        for s in slots {
-            let Some(ops) = s.payload.as_ref() else {
-                continue;
+        if task.group.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let group_err = task.group.first_err.lock().take();
+            let final_res = match group_err {
+                Some(e) => Err(e),
+                None => {
+                    let total_delta = task.group.total_delta.load(Ordering::Relaxed);
+                    self.reserve_mem_delta(total_delta);
+                    self.committed_seq
+                        .store(task.group.last_seq, Ordering::Release);
+                    self.maybe_freeze_cf(
+                        &self.default_cf,
+                        &task.group.active_mem,
+                        task.group.any_sync,
+                    )
+                }
             };
-            for op in ops {
-                total_delta += apply_op_ref_to_memtable(&active_mem, op, cur_seq)?;
-                cur_seq += 1;
+            self.write_thread.release_leadership();
+            match &final_res {
+                Ok(()) => {
+                    for (idx, s) in task.group.slots.iter().enumerate() {
+                        if idx != task.slot_idx {
+                            WriteThread::complete_slot_ok(s);
+                        }
+                    }
+                }
+                Err(e) => {
+                    for (idx, s) in task.group.slots.iter().enumerate() {
+                        if idx != task.slot_idx {
+                            WriteThread::complete_slot_err(s, clone_error(e));
+                        }
+                    }
+                }
             }
-        }
-        if total_delta > 0
-            && let Some(wbm) = &self.write_buffer_manager
-        {
-            wbm.reserve_mem(total_delta);
+            return final_res;
         }
 
-        self.committed_seq.store(last_seq, Ordering::Release);
-
-        let wbm_flush = self
-            .write_buffer_manager
-            .as_ref()
-            .is_some_and(|w| w.should_flush());
-        let should_freeze = active_mem.approximate_memory_usage()
-            >= self.default_cf.options.write_buffer_size
-            || (wbm_flush && !active_mem.is_empty());
-        if should_freeze && let Err(e) = self.freeze_cf_data(&self.default_cf, true) {
-            self.set_background_error(clone_error(&e));
-            return Err(e);
-        }
-
-        Ok(results)
+        self.write_thread.await_done(slot, !slot.sync)
     }
 
-    fn write_wal_and_maybe_rotate(
+    fn write_wal_iter<'a, I>(
         &self,
         first_seq: SequenceNumber,
-        wal_ops: &[crate::wal::BatchOpRef<'_>],
-        any_sync: bool,
-        cfs_guard: &BTreeMap<u32, Arc<ColumnFamilyData>>,
-    ) -> Result<()> {
-        if self.db_options.use_wal && !wal_ops.is_empty() {
-            let mut wal_guard = self.wal.lock();
-            if let Some(wal) = wal_guard.as_mut() {
-                let outcome = wal.append_batch(first_seq, wal_ops, any_sync)?;
-                self.statistics
-                    .logical_write_bytes
-                    .fetch_add(outcome.bytes_written as u64, Ordering::Relaxed);
-                if outcome.needs_rotate {
-                    let next_wal = self.version_set.lock().alloc_file_number();
-                    wal.rotate(next_wal)?;
-                }
-                if outcome.exceeds_total_wal_limit
-                    && let Some((cold_cf, _)) = self.version_set.lock().coldest_cf_for_wal()
-                {
-                    drop(wal_guard);
-                    self.freeze_cf_if_non_empty(cold_cf, cfs_guard);
+        op_count: usize,
+        ops: I,
+        sync: bool,
+        cfs_guard: Option<&BTreeMap<u32, Arc<ColumnFamilyData>>>,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = crate::wal::BatchOpRef<'a>>,
+    {
+        let mut wal_guard = self.wal.lock();
+        if let Some(wal) = wal_guard.as_mut() {
+            let outcome = wal.append_batch_iter(first_seq, op_count, ops, sync)?;
+            self.statistics
+                .logical_write_bytes
+                .fetch_add(outcome.bytes_written as u64, Ordering::Relaxed);
+            if outcome.needs_rotate {
+                let next_wal = self.alloc_file_number();
+                wal.rotate_with_sync(next_wal, sync)?;
+            }
+            if outcome.exceeds_total_wal_limit {
+                drop(wal_guard);
+                if let Some(cfs) = cfs_guard {
+                    if let Some((cold_cf, _)) = self.version_set.lock().coldest_cf_for_wal() {
+                        self.freeze_cf_if_non_empty(cold_cf, cfs, sync);
+                    }
+                } else if let Err(e) = self.freeze_cf_data(&self.default_cf, true, sync) {
+                    self.set_background_error(e);
                 }
             }
         }
         Ok(())
     }
 
-    pub fn rotate_wal_if_non_empty(&self) -> Result<u64> {
+    fn maybe_freeze_cf(
+        &self,
+        cf: &ColumnFamilyData,
+        active_mem: &MemTable,
+        sync_wal: bool,
+    ) -> Result<()> {
+        let wbm_flush = self
+            .write_buffer_manager
+            .as_ref()
+            .is_some_and(|w| w.should_flush());
+        let should_freeze = active_mem.approximate_memory_usage() >= cf.options.write_buffer_size
+            || (wbm_flush && !active_mem.is_empty());
+        if should_freeze && let Err(e) = self.freeze_cf_data(cf, true, sync_wal) {
+            self.set_background_error(clone_error(&e));
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn rotate_wal_if_non_empty(&self, sync_old: bool) -> Result<u64> {
         if !self.db_options.use_wal {
             return Ok(0);
         }
@@ -404,8 +630,8 @@ impl DbInner {
             return Ok(0);
         };
         if wal.active_wal_bytes() > 0 {
-            let next_wal = self.version_set.lock().alloc_file_number();
-            wal.rotate(next_wal)?;
+            let next_wal = self.alloc_file_number();
+            wal.rotate_with_sync(next_wal, sync_old)?;
         }
         Ok(wal.active_file_number())
     }
@@ -414,16 +640,22 @@ impl DbInner {
         &self,
         cf_id: u32,
         cfs_guard: &BTreeMap<u32, Arc<ColumnFamilyData>>,
+        sync_wal: bool,
     ) {
         let Some(cf) = cfs_guard.get(&cf_id).filter(|c| !c.is_dropped()) else {
             return;
         };
-        if let Err(e) = self.freeze_cf_data(cf, true) {
+        if let Err(e) = self.freeze_cf_data(cf, true, sync_wal) {
             self.set_background_error(e);
         }
     }
 
-    pub fn freeze_cf_data(&self, cf: &ColumnFamilyData, schedule_bg: bool) -> Result<u64> {
+    pub fn freeze_cf_data(
+        &self,
+        cf: &ColumnFamilyData,
+        schedule_bg: bool,
+        sync_wal: bool,
+    ) -> Result<u64> {
         {
             let st = cf.state.lock();
             if st.active_mem.is_empty() {
@@ -431,7 +663,7 @@ impl DbInner {
             }
         }
 
-        let active_wal = self.rotate_wal_if_non_empty()?;
+        let active_wal = self.rotate_wal_if_non_empty(sync_wal)?;
 
         let (frozen_id, imm_bytes) = {
             let mut st = cf.state.lock();
@@ -456,6 +688,15 @@ impl DbInner {
             self.schedule_flush(cf.id);
         }
         Ok(frozen_id)
+    }
+
+    #[inline]
+    fn reserve_mem_delta(&self, delta: usize) {
+        if delta > 0
+            && let Some(wbm) = &self.write_buffer_manager
+        {
+            wbm.reserve_mem(delta);
+        }
     }
 
     pub fn sample_stall_pressure(&self) -> StallPressure {
@@ -507,5 +748,41 @@ impl DbInner {
             p.hard_pending_limit = cf.options.hard_pending_compaction_bytes_limit;
         }
         p
+    }
+}
+
+#[inline]
+fn slot_ops(slot: &WriteSlot<WritePayload, ParallelMemTask>) -> &[BatchOp] {
+    slot.payload
+        .as_ref()
+        .map_or(&[][..], WritePayload::as_slice)
+}
+
+fn as_mem_op(op: &BatchOp) -> MemBatchOp<'_> {
+    match op {
+        BatchOp::Put { key, value, .. } => MemBatchOp::Put(key, value.clone()),
+        BatchOp::Delete { key, .. } => MemBatchOp::Delete(key),
+        BatchOp::Merge { key, operand, .. } => MemBatchOp::Merge(key, operand.clone()),
+        BatchOp::DeleteRange { start, end, .. } => MemBatchOp::DeleteRange(start, end),
+    }
+}
+
+/// 暂停过期 SST 物理删除的 RAII 守卫 (用于 `Checkpoint` 硬链接窗口).
+pub(crate) struct FileDeletionGuard {
+    db: Arc<DbInner>,
+}
+
+impl Drop for FileDeletionGuard {
+    fn drop(&mut self) {
+        if self
+            .db
+            .file_deletions_disabled
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+            && !self.db.is_shutting_down()
+            && self.db.has_obsolete_ssts.load(Ordering::Acquire)
+        {
+            crate::db::background::gc_obsolete_files(&self.db);
+        }
     }
 }

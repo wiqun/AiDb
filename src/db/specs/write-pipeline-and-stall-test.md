@@ -16,3 +16,4 @@
 - `db_cross_cf_atomic_write_batch_and_isolation`: 验证跨多个 `ColumnFamily` 的 `WriteBatch` 原子可见性与各列族数据隔离.
 - `db_concurrent_group_commit_write_thread`: 验证多并发写线程同时写入 `DB` 的数据完整性和并发安全.
 - `write_thread_run_exclusive_never_skipped_under_concurrent_submits`: 多线程高并发提交写批期间穿插调用 `run_exclusive`, 验证独占回调永不被跳过且严格串行于写组之外执行.
+- `write_thread_uncontended_and_parallel_dispatch`: 验证无竞争单写直通路径, `ParallelMemGroup` 多槽位并行派发与 `LeaderGuard::disarm()` 末位完成者交接领导权后队列持续可用.
