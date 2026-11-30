@@ -26,7 +26,7 @@
 ## 4. 关联决策与详细契约导航
 
 - 关联决策: [ADR-0001](../../.agents/adr/0001-layered-dag-and-public-api.md), [ADR-0003](../../.agents/adr/0003-wal-batch-framing-and-recovery.md), [ADR-0007](../../.agents/adr/0007-compaction-merge-and-write-stall.md).
-- 错误类型与配置规约: [specs/error-and-options.md](./specs/error-and-options.md) | 对应组内测试: [specs/error-and-options-test.md](./specs/error-and-options-test.md)
-- 键编码, 范围墓碑与 32 KiB 物理帧规约: [specs/encoding-and-keys.md](./specs/encoding-and-keys.md) | 对应组内测试: [specs/encoding-and-keys-test.md](./specs/encoding-and-keys-test.md)
-- 同步文件系统与故障注入抽象规约: [specs/filesystem.md](./specs/filesystem.md) | 对应组内测试: [specs/filesystem-test.md](./specs/filesystem-test.md)
-- 扩展回调, 内部迭代器与原子指标规约: [specs/extensions-and-stats.md](./specs/extensions-and-stats.md) | 对应组内测试: [specs/extensions-and-stats-test.md](./specs/extensions-and-stats-test.md)
+- 错误类型与配置规约: [specs/error-and-options.md](./specs/error-and-options.md) | 对应组件白盒: [specs/error-and-options-test.md](./specs/error-and-options-test.md)
+- 键编码, 范围墓碑与 32 KiB 物理帧规约: [specs/encoding-and-keys.md](./specs/encoding-and-keys.md) | 对应组件白盒: [specs/encoding-and-keys-test.md](./specs/encoding-and-keys-test.md)
+- 同步文件系统与故障注入抽象规约: [specs/filesystem.md](./specs/filesystem.md) | 对应组件白盒: [specs/filesystem-test.md](./specs/filesystem-test.md)
+- 扩展回调, 内部迭代器与原子指标规约: [specs/extensions-and-stats.md](./specs/extensions-and-stats.md) | 对应组件白盒: [specs/extensions-and-stats-test.md](./specs/extensions-and-stats-test.md)

@@ -7,6 +7,7 @@
 3. 契约与测试配对: 校验 src/*/specs/ 下每份 <contract>.md 是否存在对应的 <contract>-test.md 并互链.
 4. 历史决策格式: 校验 .agents/adr/ (及可选 .agents/tests/adr/) 下无 INDEX.md, 文件名符合序号格式且包含必填章节.
 5. 标题与图表规范: 校验 Markdown 标题无括号英文翻译后缀, 且单张 Mermaid 图不超过容量上限.
+6. 外部技能越界路径: 拦截 docs/adr, docs/agents, GLOSSARY-MAP.md, CODING_STANDARDS.md 等违背目录约定的产物.
 
 用法:
   uv run python .agents/scripts/check_docs.py          # 运行全部文档门禁检查
@@ -29,6 +30,12 @@ SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 HEADING_EN_PAREN_RE = re.compile(r"^#{1,6}\s+.*[\u4e00-\u9fff].*\([A-Za-z][A-Za-z0-9\s_/-]*\)\s*$")
 # 全角中文标点 (保留 「」 和 《》)
 CN_PUNCT_RE = re.compile(r"[，。；：？！、（）【】“”‘’]")
+DEFAULT_FORBIDDEN_PATHS: dict[str, str] = {
+    "docs/adr": "ADR 统一归属 .agents/adr/ (黑盒归属 .agents/tests/adr/)",
+    "docs/agents": "Agent 门禁与工具配置统一归属 .agents/",
+    "GLOSSARY-MAP.md": "术语统一维护于仓根 GLOSSARY.md (黑盒增量见 .agents/tests/GLOSSARY.md)",
+    "CODING_STANDARDS.md": "开发与评审规范统一收敛于 AGENTS.md 或确定性门禁脚本",
+}
 
 
 def strip_fenced_code_blocks(text: str) -> list[tuple[int, str]]:
@@ -391,6 +398,22 @@ def check_cn_punctuation(root: Path, manifest: dict) -> list[str]:
     return errors
 
 
+def check_forbidden_paths(root: Path, manifest: dict) -> list[str]:
+    """拦截违背 DocAsCode 目录约定的外部技能越界产物."""
+    raw_paths = manifest.get("forbidden_paths", list(DEFAULT_FORBIDDEN_PATHS.keys()))
+    if not raw_paths:
+        return []
+    errors: list[str] = []
+    for raw in raw_paths:
+        rel = str(raw).strip().strip("/")
+        if not rel:
+            continue
+        if (root / rel).exists():
+            hint = DEFAULT_FORBIDDEN_PATHS.get(rel, "请遵守 DocAsCode 目录约定")
+            errors.append(f"禁止外部技能越界路径: {rel} ({hint})")
+    return errors
+
+
 def run_all_checks(root: Path, manifest: dict) -> tuple[list[str], list[str]]:
     """执行全部文档门禁检查, 返回 (错误列表, 预算明细行)."""
     budget_errors, budget_rows = check_budgets(root, manifest)
@@ -403,6 +426,7 @@ def run_all_checks(root: Path, manifest: dict) -> tuple[list[str], list[str]]:
         *check_glossary_synonyms(root, manifest),
         *check_architecture_adr_list(root, manifest),
         *check_cn_punctuation(root, manifest),
+        *check_forbidden_paths(root, manifest),
     ]
     return all_errors, budget_rows
 

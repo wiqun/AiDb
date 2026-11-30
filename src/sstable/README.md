@@ -25,6 +25,6 @@
 ## 4. 关联决策与详细契约导航
 
 - 关联决策: [ADR-0004](../../.agents/adr/0004-sstable-storage-format.md), [ADR-0008](../../.agents/adr/0008-sst-reader-cache-and-deferred-file-gc.md).
-- 格式与块级存储规约: [specs/format-and-block.md](./specs/format-and-block.md) | 对应组内测试: [specs/format-and-block-test.md](./specs/format-and-block-test.md)
-- 构建与外部生成规约: [specs/builder-and-writer.md](./specs/builder-and-writer.md) | 对应组内测试: [specs/builder-and-writer-test.md](./specs/builder-and-writer-test.md)
-- 读取与双向迭代规约: [specs/reader-and-iterator.md](./specs/reader-and-iterator.md) | 对应组内测试: [specs/reader-and-iterator-test.md](./specs/reader-and-iterator-test.md)
+- 格式与块级存储规约: [specs/format-and-block.md](./specs/format-and-block.md) | 对应组件白盒: [specs/format-and-block-test.md](./specs/format-and-block-test.md)
+- 构建与外部生成规约: [specs/builder-and-writer.md](./specs/builder-and-writer.md) | 对应组件白盒: [specs/builder-and-writer-test.md](./specs/builder-and-writer-test.md)
+- 读取与双向迭代规约: [specs/reader-and-iterator.md](./specs/reader-and-iterator.md) | 对应组件白盒: [specs/reader-and-iterator-test.md](./specs/reader-and-iterator-test.md)

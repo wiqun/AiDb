@@ -24,7 +24,7 @@ fi
 # 3. 按项目语言触发代码格式化与静态检查 (示例: Rust Cargo 项目自动检测)
 if [ -f "Cargo.toml" ] && echo "$staged" | grep -qE '(\.rs$|Cargo\.(toml|lock)$)'; then
     cargo fmt --check
-    RUSTFLAGS='-D warnings' cargo clippy --all-targets --all-features
+    cargo clippy --all-targets --all-features -- -D warnings
 fi
 
 echo "=== pre-commit: all checks passed ==="
