@@ -26,3 +26,7 @@ cargo test db::
 | `[W] 并发 Flush 与压实乱序` `[Regression]` | 多线程并发写 + `flush_cf` + `compact_range_cf` | 单 CF 最老优先串行 Flush 与等待机制保证键值不乱序, 已删键不复活 |
 | `[W] 崩溃残留高编号 WAL 文件号回卷` `[Regression]` | 目录存在高编号残留 WAL 时执行 `DB::open` 并继续写入轮转 | 启动阶段推进 `next_file_number` 越过历史最大 WAL 编号, 不覆盖旧文件 |
 | `[W] 在途读视图与保护窗口延迟回收` `[Regression]` | 持有 `DBIterator` 或文件删除保护窗口期间触发 Compaction / `drop_column_family` | 引用释放前旧 SST 不被提前删除, 释放后完成补扫回收 |
+| `[W] `CompactionRemovalListener` 长键透传不截断` `[Regression]` | 写入 `7B`, `8B` 与 `17B` 被过滤移除的键并执行压实 | 回调列表精确保留完整原始 `UserKey`, 无 8B 误截断 |
+| `[W] `CompactionPointReader::get_cf` 跨 CF 点查与已删 CF 拦截` | 在 `subkey` CF 挂载过滤器跨 CF 点查 `default` CF 并探测已删 CF | 准确按跨 CF 元键保留/移除子键, 已删 CF 返回 `ColumnFamilyDropped`, 前台 `Get` 统计不变 |
+| `[W] `DB::sync_wal` 轮转补刷, 故障传播与禁用 WAL` | 非同步写入触发 WAL 轮转后注入 `FailOnSync` 并恢复重开, 同时测试 `use_wal = false` | 故障时显式报错, 恢复后 `sync_wal()` 刷盘成功且重启全量恢复, `use_wal = false` 返回 `Ok(())` |
+| `[W] 跨旋转切分边界 `RangeTombstone` 压实与边界点查` `[Regression]` | 小 `target_file_size_base` 下写入跨切分边界 `delete_range` 与边界新写并压实至 `L1` | `L1` 各 SST 键范围不重叠, 全部未删键 (含切分边界键) 点查准确, 被删键返回 `None` |

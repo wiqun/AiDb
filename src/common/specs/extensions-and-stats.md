@@ -75,6 +75,12 @@ pub enum FilterDecision {
 
 pub trait CompactionPointReader: Send + Sync {
     fn get(&self, user_key: &[u8]) -> Result<Option<Vec<u8>>>;
+
+    fn get_cf(&self, _cf_id: u32, _user_key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Err(crate::common::error::Error::InvalidArgument(
+            "CompactionPointReader::get_cf is not supported by this reader".into(),
+        ))
+    }
 }
 
 pub trait CompactionFilter: Send + Sync {

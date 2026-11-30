@@ -293,6 +293,8 @@ impl CompactionJob {
             iter.seek_to_first();
         }
 
+        let kept_tombstones =
+            clip_kept_tombstones(all_tombstones, range, is_bottommost, earliest_snap);
         let mut writer_state = OutputWriterState::new(
             &self.ctx.db_dir,
             self.ctx.fs.as_ref(),
@@ -300,6 +302,7 @@ impl CompactionJob {
             self.ctx.cf_options.target_file_size_base,
             self.ctx.next_file_number.as_ref(),
             created_files,
+            kept_tombstones,
         );
         let mut removed_latest_puts = Vec::new();
 
@@ -324,21 +327,19 @@ impl CompactionJob {
                 .map(|(s, t, v)| (*s, *t, v.as_slice()))
                 .collect();
             let outcome = processor.process_user_key(&cur_user_key, &refs)?;
-            if outcome.removed_latest_put {
-                removed_latest_puts.push(Bytes::from(cur_user_key));
-            }
             if !outcome.entries.is_empty() {
-                writer_state.maybe_rotate_for_next_user_key()?;
+                writer_state.maybe_rotate_for_next_user_key(&cur_user_key)?;
                 for entry in outcome.entries {
                     writer_state.add_entry(&entry.internal_key, &entry.value)?;
                 }
             }
+            if outcome.removed_latest_put {
+                removed_latest_puts.push(Bytes::from(cur_user_key));
+            }
         }
         iter.status()?;
 
-        let kept_tombstones =
-            clip_kept_tombstones(all_tombstones, range, is_bottommost, earliest_snap);
-        writer_state.finish_with_tombstones(&kept_tombstones)?;
+        writer_state.finish()?;
 
         Ok(SubcompactionResult {
             bytes_written: writer_state.bytes_written,

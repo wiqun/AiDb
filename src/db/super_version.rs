@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwap;
@@ -11,11 +11,12 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::cache::{BlockCache, TableCache};
 use crate::common::{
-    ColumnFamilyOptions, CompactionPointReader, FileSystem, InternalIterator, MergeOperator,
+    ColumnFamilyOptions, CompactionPointReader, Error, FileSystem, InternalIterator, MergeOperator,
     MergeOutput, ReadOptions, Result, SequenceNumber, Statistics, ValueType,
     encode_internal_key_buffered, extract_sequence, extract_user_key, extract_value_type,
 };
 use crate::compaction::CompactionPicker;
+use crate::db::inner::DbInner;
 use crate::manifest::{FileMetaData, Version};
 use crate::memtable::{ImmutableMemTable, MemLookup, MemTable};
 use crate::sstable::{
@@ -257,10 +258,9 @@ pub fn lookup_in_super_version(
         if files.is_empty() {
             continue;
         }
-        let idx = files.partition_point(|f| f.largest_user_key() < user_key);
-        if idx < files.len()
-            && files[idx].smallest_user_key() <= user_key
-            && let StepOutcome::Value(res) = lookup_single_sst(
+        let mut idx = files.partition_point(|f| f.largest_user_key() < user_key);
+        while idx < files.len() && files[idx].smallest_user_key() <= user_key {
+            if let StepOutcome::Value(res) = lookup_single_sst(
                 &files[idx],
                 sv,
                 env,
@@ -269,9 +269,10 @@ pub fn lookup_in_super_version(
                 read_seq,
                 merge_op,
                 &mut operands_newest_first,
-            )?
-        {
-            return Ok(res);
+            )? {
+                return Ok(res);
+            }
+            idx += 1;
         }
     }
 
@@ -498,33 +499,43 @@ fn fold_merge_operands(
 }
 
 /// 供 `CompactionFilter::filter_with_reader` 使用的只读点查句柄 (不计入前台统计).
-pub struct DbCompactionPointReader {
-    pub cf: Arc<ColumnFamilyData>,
-    pub committed_seq: Arc<AtomicU64>,
-    pub db_dir: std::path::PathBuf,
-    pub fs: Arc<dyn FileSystem>,
-    pub block_cache: Option<Arc<BlockCache>>,
-    pub block_cache_namespace: u64,
-    pub table_cache: Option<Arc<TableCache>>,
-    pub table_cache_namespace: u64,
-    pub reader_cache: Arc<SstReaderCache>,
+pub(crate) struct DbCompactionPointReader {
+    db: Arc<DbInner>,
+    cf: Arc<ColumnFamilyData>,
+}
+
+impl DbCompactionPointReader {
+    pub(crate) fn new(db: Arc<DbInner>, cf: Arc<ColumnFamilyData>) -> Self {
+        Self { db, cf }
+    }
+
+    fn read_from_cf(&self, cf: &ColumnFamilyData, user_key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let sv = cf.super_version.load();
+        let seq = self.db.committed_seq.load(Ordering::Acquire);
+        let mut env = self.db.sst_env();
+        env.statistics = None;
+        let res = lookup_in_super_version(&sv, &env, &ReadOptions::default(), user_key, seq)?;
+        Ok(res.map(|b| b.to_vec()))
+    }
 }
 
 impl CompactionPointReader for DbCompactionPointReader {
     fn get(&self, user_key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let sv = self.cf.super_version.load();
-        let seq = self.committed_seq.load(Ordering::Acquire);
-        let env = SstReadEnv {
-            db_dir: &self.db_dir,
-            fs: &self.fs,
-            block_cache: self.block_cache.as_ref(),
-            block_cache_namespace: self.block_cache_namespace,
-            table_cache: self.table_cache.as_ref(),
-            table_cache_namespace: self.table_cache_namespace,
-            reader_cache: &self.reader_cache,
-            statistics: None,
-        };
-        let res = lookup_in_super_version(&sv, &env, &ReadOptions::default(), user_key, seq)?;
-        Ok(res.map(|b| b.to_vec()))
+        self.read_from_cf(&self.cf, user_key)
+    }
+
+    fn get_cf(&self, cf_id: u32, user_key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if cf_id == self.cf.id {
+            if self.cf.is_dropped() {
+                return Err(Error::ColumnFamilyDropped(cf_id));
+            }
+            return self.read_from_cf(&self.cf, user_key);
+        }
+        let target = self
+            .db
+            .get_cf_data(cf_id)
+            .filter(|c| !c.is_dropped())
+            .ok_or(Error::ColumnFamilyDropped(cf_id))?;
+        self.read_from_cf(&target, user_key)
     }
 }

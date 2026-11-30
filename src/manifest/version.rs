@@ -108,16 +108,8 @@ impl Version {
         }
 
         for (level_idx, &changed) in touched.iter().enumerate() {
-            if !changed {
-                continue;
-            }
-            if level_idx == 0 {
-                // L0 按 file_number 降序排列 (最新文件在前).
-                next.levels[0].sort_by_key(|a| std::cmp::Reverse(a.file_number));
-            } else {
-                // L1+ 按 smallest_user_key 升序排列.
-                next.levels[level_idx]
-                    .sort_by(|a, b| a.smallest_user_key().cmp(b.smallest_user_key()));
+            if changed {
+                sort_level(level_idx, &mut next.levels[level_idx]);
             }
         }
 
@@ -140,6 +132,20 @@ impl Version {
         self.levels
             .iter()
             .any(|l| l.iter().any(|f| f.file_number == file_number))
+    }
+}
+
+fn sort_level(level_idx: usize, files: &mut [Arc<FileMetaData>]) {
+    if level_idx == 0 {
+        // L0 按 file_number 降序排列 (最新文件在前).
+        files.sort_by_key(|a| std::cmp::Reverse(a.file_number));
+    } else {
+        // L1+ 按 smallest_user_key 升序排列 (同起点以 largest_user_key 决胜).
+        files.sort_by(|a, b| {
+            a.smallest_user_key()
+                .cmp(b.smallest_user_key())
+                .then_with(|| a.largest_user_key().cmp(b.largest_user_key()))
+        });
     }
 }
 

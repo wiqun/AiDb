@@ -85,6 +85,7 @@ pub(crate) struct OutputWriterState<'a> {
     pub(crate) target_file_size_base: u64,
     pub(crate) next_file_number: &'a dyn Fn() -> u64,
     pub(crate) created_files: &'a mut Vec<u64>,
+    pending_tombstones: Vec<RangeTombstone>,
     current: Option<(u64, SSTableBuilder)>,
     pub(crate) output_files: Vec<Arc<FileMetaData>>,
     pub(crate) bytes_written: u64,
@@ -98,6 +99,7 @@ impl<'a> OutputWriterState<'a> {
         target_file_size_base: u64,
         next_file_number: &'a dyn Fn() -> u64,
         created_files: &'a mut Vec<u64>,
+        pending_tombstones: Vec<RangeTombstone>,
     ) -> Self {
         Self {
             db_dir,
@@ -106,6 +108,7 @@ impl<'a> OutputWriterState<'a> {
             target_file_size_base,
             next_file_number,
             created_files,
+            pending_tombstones,
             current: None,
             output_files: Vec::new(),
             bytes_written: 0,
@@ -131,14 +134,45 @@ impl<'a> OutputWriterState<'a> {
         self.ensure_open()?.add(internal_key, value)
     }
 
-    pub(crate) fn maybe_rotate_for_next_user_key(&mut self) -> Result<()> {
+    pub(crate) fn maybe_rotate_for_next_user_key(&mut self, next_user_key: &[u8]) -> Result<()> {
         let should_rotate = self
             .current
             .as_ref()
             .is_some_and(|(_, b)| b.file_size() >= self.target_file_size_base);
         if should_rotate {
+            self.flush_tombstones_before(next_user_key)?;
             self.finish_current()?;
         }
+        Ok(())
+    }
+
+    fn flush_tombstones_before(&mut self, cut: &[u8]) -> Result<()> {
+        if self.pending_tombstones.is_empty() {
+            return Ok(());
+        }
+        let drained = std::mem::take(&mut self.pending_tombstones);
+        let mut remaining = Vec::new();
+        for rt in drained {
+            let cut_bytes = (rt.start.as_ref() < cut && rt.end.as_ref() > cut)
+                .then(|| bytes::Bytes::copy_from_slice(cut));
+            if rt.start.as_ref() < cut {
+                let end = cut_bytes.clone().unwrap_or_else(|| rt.end.clone());
+                self.ensure_open()?.add_range_tombstone(RangeTombstone {
+                    start: rt.start.clone(),
+                    end,
+                    sequence: rt.sequence,
+                })?;
+            }
+            if rt.end.as_ref() > cut {
+                let start = cut_bytes.unwrap_or(rt.start);
+                remaining.push(RangeTombstone {
+                    start,
+                    end: rt.end,
+                    sequence: rt.sequence,
+                });
+            }
+        }
+        self.pending_tombstones = remaining;
         Ok(())
     }
 
@@ -152,11 +186,12 @@ impl<'a> OutputWriterState<'a> {
         Ok(())
     }
 
-    pub(crate) fn finish_with_tombstones(&mut self, kept: &[RangeTombstone]) -> Result<()> {
-        if !kept.is_empty() {
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        let leftover = std::mem::take(&mut self.pending_tombstones);
+        if !leftover.is_empty() {
             let builder = self.ensure_open()?;
-            for rt in kept {
-                builder.add_range_tombstone(rt.clone())?;
+            for rt in leftover {
+                builder.add_range_tombstone(rt)?;
             }
         }
         self.finish_current()
@@ -213,4 +248,86 @@ pub(crate) fn clip_kept_tombstones(
         }
     }
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    use bytes::Bytes;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::common::{PosixFs, ValueType, encode_internal_key};
+    use crate::sstable::{SSTableOpenOptions, SSTableReader};
+
+    fn collect_sst_tombstones(
+        dir: &std::path::Path,
+        fs: &PosixFs,
+        files: &[Arc<FileMetaData>],
+    ) -> Vec<(Bytes, Bytes, SequenceNumber)> {
+        let mut out = Vec::new();
+        for (idx, meta) in files.iter().enumerate() {
+            if idx > 0 {
+                let prev = &files[idx - 1];
+                assert!(prev.smallest_user_key() < meta.smallest_user_key());
+                assert!(prev.largest_user_key() <= meta.smallest_user_key());
+            }
+            let path = sst_path(dir, meta.file_number);
+            let reader =
+                SSTableReader::open(fs, &path, SSTableOpenOptions::default()).expect("open sst");
+            for frag in reader.range_tombstones().fragments() {
+                out.push((frag.start.clone(), frag.end.clone(), frag.seqs[0]));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn rotated_ssts_split_pending_range_tombstones_without_overlap() {
+        let dir = TempDir::new().expect("tempdir");
+        let fs = PosixFs::new();
+        let next_num = AtomicU64::new(1);
+        let alloc = || next_num.fetch_add(1, AtomicOrdering::Relaxed);
+        let mut created = Vec::new();
+        let tombstones = vec![RangeTombstone {
+            start: Bytes::from_static(b"k001"),
+            end: Bytes::from_static(b"k099"),
+            sequence: 50,
+        }];
+        let mut writer = OutputWriterState::new(
+            dir.path(),
+            &fs,
+            SSTableBuilderOptions::default(),
+            128,
+            &alloc,
+            &mut created,
+            tombstones,
+        );
+
+        for i in 0..18usize {
+            let uk = format!("k{i:03}");
+            let ik = encode_internal_key(uk.as_bytes(), 60, ValueType::Put);
+            writer
+                .maybe_rotate_for_next_user_key(uk.as_bytes())
+                .expect("rotate");
+            writer.add_entry(&ik, &[b'v'; 40]).expect("add");
+        }
+        writer.finish().expect("finish");
+
+        assert!(writer.output_files.len() >= 3);
+        let merged_tombstones = collect_sst_tombstones(dir.path(), &fs, &writer.output_files);
+        assert_eq!(
+            merged_tombstones.first().map(|t| t.0.as_ref()),
+            Some(&b"k001"[..])
+        );
+        assert_eq!(
+            merged_tombstones.last().map(|t| t.1.as_ref()),
+            Some(&b"k099"[..])
+        );
+        for pair in merged_tombstones.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0);
+            assert_eq!(pair[0].2, 50);
+        }
+    }
 }

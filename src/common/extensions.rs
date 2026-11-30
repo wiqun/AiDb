@@ -49,6 +49,13 @@ pub enum FilterDecision {
 /// 压实期按最新可见版本点查 `user_key` 的只读句柄 (不计入前台 `Get` 指标).
 pub trait CompactionPointReader: Send + Sync {
     fn get(&self, user_key: &[u8]) -> Result<Option<Vec<u8>>>;
+
+    /// 按 `cf_id` 跨列族点查最新可见版本 (不计入前台 `Get` 指标).
+    fn get_cf(&self, _cf_id: u32, _user_key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Err(crate::common::error::Error::InvalidArgument(
+            "CompactionPointReader::get_cf is not supported by this reader".into(),
+        ))
+    }
 }
 
 /// 压实过滤器 (`user_key` 不含 8B 内部编码后缀; 严禁写入引擎或 panic).
@@ -142,5 +149,9 @@ mod tests {
             filter.filter_with_reader(1, b"k", &[4], &reader),
             FilterDecision::Keep
         );
+        assert!(matches!(
+            reader.get_cf(0, b"k"),
+            Err(crate::common::error::Error::InvalidArgument(_))
+        ));
     }
 }

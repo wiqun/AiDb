@@ -20,7 +20,7 @@ flowchart LR
 
 ## 2. 多层点查与 MergeOperator 折叠
 
-- 查表顺序严格按从新到旧: 活跃 `MemTable` -> 不可变 `MemTable` 链 (从新到旧) -> `L0` (按 `file_number` 降序且跳过键范围不相交文件) -> `L1..Lmax` (每层按 `largest_user_key >= user_key` 二分定位唯一候选文件).
+- 查表顺序严格按从新到旧: 活跃 `MemTable` -> 不可变 `MemTable` 链 (从新到旧) -> `L0` (按 `file_number` 降序且跳过键范围不相交文件) -> `L1..Lmax` (每层按 `largest_user_key >= user_key` 二分定位首个候选文件, 当相邻文件因半开 `RangeTombstone` 上界哨兵重合导致 `smallest_user_key <= user_key` 仍成立时向后步进扫描).
 - **全层操作数顺序保证**: 每层内部或跨层收集 `ValueType::Merge` 操作数时, 必须确保最终传给 `MergeOperator::full_merge(user_key, base, &operands)` 的 `operands` 严格按写入时间**从旧到新**排列.
 - **同一 SST 内连续 Merge 处理**: 若 `SSTableReader::get` 返回 `SstLookup::Merge(_)`, 读路径必须在该 SST 上通过 `reader.iter(read_opts)` 从 `(user_key, read_seq, ValueType::Put)` 向后扫描该键在当前 SST 内的所有可见连续 `Merge`, 直到遇到 `Put`/`Delete`/同范围 `RangeTombstone` 或切换 `user_key`, 确保非最底层未折叠的多条 `Merge` 一条不漏.
 - **`get_pinned` 与 `multi_get`**: `get_pinned` 返回 `PinnableSlice` 避免额外堆拷贝; `multi_get` 复用同一 `SuperVersion` 守卫与已提交序列号快照批处理多个键, 保证整批读处于同一一致性时间点.

@@ -1,5 +1,6 @@
 //! `WALManager`: 顺序写入, 预分配, 优雅轮转与多 `ColumnFamily` 安全回收.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -86,6 +87,11 @@ pub struct AppendOutcome {
     pub exceeds_total_wal_limit: bool,
 }
 
+struct PendingSyncWal {
+    file_number: u64,
+    path: PathBuf,
+}
+
 /// `WAL` 管理器 (不持有目录 `LOCK`, 不私自分配全局文件号).
 pub struct WALManager {
     fs: Arc<dyn FileSystem>,
@@ -95,6 +101,8 @@ pub struct WALManager {
     writer: LogFrameWriter<Box<dyn WritableFile>>,
     archived: Vec<WalFileMeta>,
     archived_bytes: u64,
+    unsynced_archived: VecDeque<PendingSyncWal>,
+    dir_needs_sync: bool,
     encode_buf: Vec<u8>,
     stats: Option<Arc<Statistics>>,
 }
@@ -130,6 +138,8 @@ impl WALManager {
             writer: LogFrameWriter::new(wf),
             archived,
             archived_bytes,
+            unsynced_archived: VecDeque::new(),
+            dir_needs_sync: true,
             encode_buf: Vec::with_capacity(4096),
             stats,
         })
@@ -196,10 +206,31 @@ impl WALManager {
         })
     }
 
-    /// 显式刷盘当前活跃 `WAL`.
+    fn sync_unsynced_archived(&mut self) -> Result<()> {
+        while let Some(pending) = self.unsynced_archived.front() {
+            if self.fs.exists(&pending.path) {
+                let mut wf = self.fs.open_append(&pending.path)?;
+                wf.sync_data()?;
+            }
+            self.unsynced_archived.pop_front();
+        }
+        Ok(())
+    }
+
+    fn sync_dir_if_needed(&mut self) -> Result<()> {
+        if self.dir_needs_sync {
+            self.fs.sync_dir(&self.dir)?;
+            self.dir_needs_sync = false;
+        }
+        Ok(())
+    }
+
+    /// 显式刷盘未同步归档 `WAL`, 当前活跃 `WAL` 及目录元数据.
     pub fn sync(&mut self) -> Result<()> {
+        self.sync_unsynced_archived()?;
         self.writer.inner_mut().flush()?;
-        self.writer.inner_mut().sync_data()
+        self.writer.inner_mut().sync_data()?;
+        self.sync_dir_if_needed()
     }
 
     /// 优雅轮转至 `new_file_number`: 截断并刷盘旧文件后切换新文件.
@@ -235,7 +266,13 @@ impl WALManager {
         }
         if sync_old || self.config.sync_on_write {
             old_writer.inner_mut().sync_all()?;
+        } else {
+            self.unsynced_archived.push_back(PendingSyncWal {
+                file_number: old_num,
+                path: old_path.clone(),
+            });
         }
+        self.dir_needs_sync = true;
         drop(old_writer);
 
         self.archived.push(WalFileMeta {
@@ -250,6 +287,8 @@ impl WALManager {
 
     /// 仅在内存中摘出编号严格小于 `min_log_number` 的已归档 `WAL` 元数据 (不做文件 I/O).
     pub fn take_obsolete(&mut self, min_log_number: u64) -> Vec<WalFileMeta> {
+        self.unsynced_archived
+            .retain(|pending| pending.file_number >= min_log_number);
         let mut obsolete = Vec::new();
         let mut retained = Vec::with_capacity(self.archived.len());
 
@@ -302,11 +341,13 @@ impl WALManager {
         &self.archived
     }
 
-    /// 优雅关闭: 截断尾部预分配空洞并刷盘.
+    /// 优雅关闭: 补刷未同步归档 `WAL`, 截断尾部预分配空洞, 刷盘并按需同步目录元数据.
     pub fn close(mut self) -> Result<()> {
+        self.sync_unsynced_archived()?;
         let written = self.writer.total_bytes_written();
         self.writer.inner_mut().truncate(written)?;
-        self.writer.inner_mut().sync_all()
+        self.writer.inner_mut().sync_all()?;
+        self.sync_dir_if_needed()
     }
 }
 
@@ -421,5 +462,83 @@ mod tests {
         assert!(fs.exists(&wal_path(dir.path(), 1)));
         assert!(fs.exists(&wal_path(dir.path(), 2)));
         assert_eq!(taken[0].file_size, out.bytes_written as u64);
+    }
+
+    #[cfg(test)]
+    fn put_op(key: &[u8]) -> [BatchOpRef<'_>; 1] {
+        [BatchOpRef::Put {
+            cf_id: 0,
+            key,
+            value: b"v1",
+        }]
+    }
+
+    #[test]
+    fn wal_sync_flushes_unsynced_archived_and_skips_taken_obsolete() {
+        let dir = tempfile::tempdir().unwrap();
+        let fault = Arc::new(crate::common::FaultFs::new(Arc::new(PosixFs::new())));
+        fault.set_rules(vec![crate::common::FaultRule::DropUnsyncedOnCrash {
+            path_prefix: dir.path().to_path_buf(),
+        }]);
+        let mut mgr =
+            WALManager::open(fault.clone(), dir.path(), 1, WalConfig::default(), None).unwrap();
+        mgr.append_batch(1, &put_op(b"k1"), false).unwrap();
+        mgr.rotate_with_sync(2, false).unwrap();
+        mgr.append_batch(2, &put_op(b"k2"), false).unwrap();
+        mgr.rotate_with_sync(3, false).unwrap();
+        mgr.append_batch(3, &put_op(b"k3"), false).unwrap();
+
+        let _ = mgr.take_obsolete(2);
+        fault.set_rules(vec![
+            crate::common::FaultRule::DropUnsyncedOnCrash {
+                path_prefix: dir.path().to_path_buf(),
+            },
+            crate::common::FaultRule::FailOnSync {
+                path_prefix: wal_path(dir.path(), 2),
+            },
+        ]);
+        assert!(matches!(mgr.sync(), Err(Error::Io(_))));
+
+        // 保留对已淘汰文件 1 的 FailOnSync, 确认 sync() 绝不触碰它
+        fault.set_rules(vec![
+            crate::common::FaultRule::DropUnsyncedOnCrash {
+                path_prefix: dir.path().to_path_buf(),
+            },
+            crate::common::FaultRule::FailOnSync {
+                path_prefix: wal_path(dir.path(), 1),
+            },
+        ]);
+        mgr.sync().unwrap();
+        drop(mgr);
+        fault.simulate_crash().unwrap();
+        fault.clear_rules();
+
+        let mut iter = crate::wal::WalRecoveryIter::open(fault, dir.path(), 2, None).unwrap();
+        assert_eq!(iter.next_batch().unwrap().unwrap().file_number, 2);
+        assert_eq!(iter.next_batch().unwrap().unwrap().file_number, 3);
+        assert!(iter.next_batch().unwrap().is_none());
+    }
+
+    #[test]
+    fn wal_close_flushes_unsynced_archived_and_survives_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let fault = Arc::new(crate::common::FaultFs::new(Arc::new(PosixFs::new())));
+        fault.set_rules(vec![crate::common::FaultRule::DropUnsyncedOnCrash {
+            path_prefix: dir.path().to_path_buf(),
+        }]);
+        let mut mgr =
+            WALManager::open(fault.clone(), dir.path(), 1, WalConfig::default(), None).unwrap();
+        mgr.append_batch(1, &put_op(b"k1"), false).unwrap();
+        mgr.rotate_with_sync(2, false).unwrap();
+        mgr.append_batch(2, &put_op(b"k2"), false).unwrap();
+        mgr.close().unwrap();
+
+        fault.simulate_crash().unwrap();
+        fault.clear_rules();
+
+        let mut iter = crate::wal::WalRecoveryIter::open(fault, dir.path(), 1, None).unwrap();
+        assert_eq!(iter.next_batch().unwrap().unwrap().file_number, 1);
+        assert_eq!(iter.next_batch().unwrap().unwrap().file_number, 2);
+        assert!(iter.next_batch().unwrap().is_none());
     }
 }

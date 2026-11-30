@@ -38,6 +38,6 @@ flowchart LR
 - `CompactionJob::run(self) -> Result<CompactionOutput>`:
   - `TrivialMove`: 直接返回仅包含文件移动 `VersionEdit` 的结果并更新 `Statistics::trivial_moves`.
   - 常规压实: 读取 `ReadOptions { fill_cache: false, verify_checksums: true, .. }`, 单任务直接执行或 `std::thread::scope` 并行执行多个 `SubcompactionRange`.
-  - 仅在切换 `user_key` 且当前输出块估算长度 `>= target_file_size_base` 时切分输出 SST, 严禁将同一 `user_key` 拆到两个文件.
-  - 对需保留的 `RangeTombstone` (`!is_bottommost || seq > earliest_snapshot`) 按子任务范围裁切并写入对应输出 SST (即使子区间无存活点键也需单独落盘保留墓碑).
+  - 仅在切换 `user_key` 且当前输出块估算长度 `>= target_file_size_base` 时切分输出 SST, 严禁将同一 `user_key` 拆到两个文件; 触发切分时同步按切分边界 `cut` 裁切待保留的 `RangeTombstone` (`[start, min(end, cut))` 随当前 SST 落盘, 剩余部分 `[max(start, cut), end)` 留待后续 SST), 确保各输出 SST 键范围严格不重叠.
+  - 对需保留的 `RangeTombstone` (`!is_bottommost || seq > earliest_snapshot`) 按子任务范围裁切并分片写入对应输出 SST (即使子区间无存活点键也需单独落盘保留墓碑).
   - 任一子任务或落盘失败时, 自动删除本次已创建的全部输出 SST 文件 (`remove_file`), 不留孤儿文件.
