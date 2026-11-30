@@ -1,4 +1,4 @@
-//! `STD-SNAP-01`, `STD-ITER-01`, `STD-DR-01`: Snapshot 隔离, 双向迭代器与 DeleteRange.
+//! Snapshot 隔离, 双向迭代器与 DeleteRange.
 
 use std::collections::BTreeMap;
 
@@ -27,8 +27,8 @@ fn collect_backward<I: KvIterator>(iter: &mut I) -> Vec<(Vec<u8>, Vec<u8>)> {
     out
 }
 
-/// `STD-SNAP-01`: 多 Snapshot 跨 Flush/Compaction 版本隔离.
-pub fn std_snap_01_isolation_across_compaction<E: KvEngine>() {
+/// 多 Snapshot 跨 Flush/Compaction 版本隔离.
+pub fn snapshot_isolation_across_compaction<E: KvEngine>() {
     let dir = TempDir::new().expect("tempdir");
     let db = E::open(dir.path(), &EngineConfig::for_testing()).expect("open");
     let wo = ContractWriteOptions::default();
@@ -68,16 +68,55 @@ pub fn std_snap_01_isolation_across_compaction<E: KvEngine>() {
     assert_eq!(db.get(&ro, b"k3").expect("cur k3"), Some(b"v2".to_vec()));
 }
 
-/// `STD-ITER-01`: 双向迭代器 (`seek_to_first`/`seek_to_last`/`seek`/`seek_for_prev`/转向/边界裁剪).
-pub fn std_iter_01_bidirectional_and_bounds<E: KvEngine>() {
+fn verify_seek_and_bounds<E: KvEngine>(db: &E, expected: &[(Vec<u8>, Vec<u8>)]) {
+    let mut it = db.iter(&ContractReadOptions::default()).expect("iter");
+    it.seek(b"key_013");
+    assert!(it.valid() && it.key() == b"key_015");
+    it.prev();
+    assert!(it.valid() && it.key() == b"key_012");
+
+    it.seek_for_prev(b"key_017");
+    assert!(it.valid() && it.key() == b"key_016");
+    it.next();
+    assert!(it.valid() && it.key() == b"key_018");
+
+    it.seek(b"key_999");
+    assert!(!it.valid());
+    it.seek_for_prev(b"key_00");
+    assert!(!it.valid());
+
+    let bounded_ro = ContractReadOptions {
+        lower_bound: Some(b"key_010".to_vec()),
+        upper_bound: Some(b"key_020".to_vec()),
+        ..Default::default()
+    };
+    let bounded: Vec<_> = expected
+        .iter()
+        .filter(|(k, _)| {
+            k.as_slice() >= b"key_010".as_slice() && k.as_slice() < b"key_020".as_slice()
+        })
+        .cloned()
+        .collect();
+    let mut bit = db.iter(&bounded_ro).expect("bounded iter");
+    bit.seek_to_first();
+    assert_eq!(collect_forward(&mut bit), bounded);
+    bit.seek_to_last();
+    let mut bounded_rev = bounded;
+    bounded_rev.reverse();
+    assert_eq!(collect_backward(&mut bit), bounded_rev);
+}
+
+/// 双向迭代器 (`seek_to_first`/`seek_to_last`/`seek`/`seek_for_prev`/转向/边界裁剪).
+pub fn iter_bidirectional_and_bounds<E: KvEngine>() {
     let dir = TempDir::new().expect("tempdir");
     let db = E::open(dir.path(), &EngineConfig::for_testing()).expect("open");
     let wo = ContractWriteOptions::default();
-
     let mut oracle = BTreeMap::new();
     for i in (0..40).step_by(2) {
-        let k = format!("key_{i:03}").into_bytes();
-        let v = format!("val_{i:03}").into_bytes();
+        let (k, v) = (
+            format!("key_{i:03}").into_bytes(),
+            format!("val_{i:03}").into_bytes(),
+        );
         db.put(&wo, &k, &v).expect("put");
         oracle.insert(k, v);
     }
@@ -89,69 +128,34 @@ pub fn std_iter_01_bidirectional_and_bounds<E: KvEngine>() {
     }
     db.put(&wo, b"key_015", b"val_015").expect("put 15");
     oracle.insert(b"key_015".to_vec(), b"val_015".to_vec());
-
-    let expected: Vec<_> = oracle.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let ro = ContractReadOptions::default();
-
-    let mut it = db.iter(&ro).expect("iter");
+    let expected: Vec<_> = oracle.into_iter().collect();
+    let mut it = db.iter(&ContractReadOptions::default()).expect("iter");
     it.seek_to_first();
     assert_eq!(collect_forward(&mut it), expected);
-
     it.seek_to_last();
     let mut rev_expected = expected.clone();
     rev_expected.reverse();
     assert_eq!(collect_backward(&mut it), rev_expected);
-
-    // `seek` 落空定位到大于目标的最小键; `seek_for_prev` 落空定位到小于目标的最大键
-    it.seek(b"key_013");
-    assert!(it.valid());
-    assert_eq!(it.key(), b"key_015");
-    it.prev();
-    assert!(it.valid());
-    assert_eq!(it.key(), b"key_012");
-
-    it.seek_for_prev(b"key_017");
-    assert!(it.valid());
-    assert_eq!(it.key(), b"key_016");
-    it.next();
-    assert!(it.valid());
-    assert_eq!(it.key(), b"key_018");
-
-    // 越界边界测试
-    it.seek(b"key_999");
-    assert!(!it.valid());
-    it.seek_for_prev(b"key_00");
-    assert!(!it.valid());
-
-    // 半开区间 `[lower_bound, upper_bound)` 裁剪
-    let bounded_ro = ContractReadOptions {
-        lower_bound: Some(b"key_010".to_vec()),
-        upper_bound: Some(b"key_020".to_vec()),
-        ..Default::default()
-    };
-    let bounded_expected: Vec<_> = expected
-        .into_iter()
-        .filter(|(k, _)| {
-            k.as_slice() >= b"key_010".as_slice() && k.as_slice() < b"key_020".as_slice()
-        })
-        .collect();
-    let mut bit = db.iter(&bounded_ro).expect("bounded iter");
-    bit.seek_to_first();
-    assert_eq!(collect_forward(&mut bit), bounded_expected);
-
-    bit.seek_to_last();
-    let mut bounded_rev = bounded_expected;
-    bounded_rev.reverse();
-    assert_eq!(collect_backward(&mut bit), bounded_rev);
+    verify_seek_and_bounds(&db, &expected);
 }
 
-/// `STD-DR-01`: `DeleteRange` 跨 MemTable/SST/Compaction 遮蔽旧版本、不遮蔽更新版本.
-pub fn std_dr_01_delete_range_across_layers<E: KvEngine>() {
+fn assert_delete_range_state<E: KvEngine>(db: &E, ro: &ContractReadOptions) {
+    assert_eq!(db.get(ro, b"k_0020").expect("k20"), None);
+    assert_eq!(
+        db.get(ro, b"k_0050").expect("k50"),
+        Some(b"v2_resurrected".to_vec())
+    );
+    assert_eq!(db.get(ro, b"k_0080").expect("k80"), Some(b"v1".to_vec()));
+}
+
+/// `DeleteRange` 跨 MemTable/SST/Compaction 遮蔽旧版本, 不遮蔽更新版本.
+pub fn delete_range_across_layers<E: KvEngine>() {
     let dir = TempDir::new().expect("tempdir");
     let cfg = EngineConfig::for_testing();
-    let wo = ContractWriteOptions::default();
-    let ro = ContractReadOptions::default();
-
+    let (wo, ro) = (
+        ContractWriteOptions::default(),
+        ContractReadOptions::default(),
+    );
     {
         let db = E::open(dir.path(), &cfg).expect("open");
         for i in 0..100 {
@@ -159,30 +163,21 @@ pub fn std_dr_01_delete_range_across_layers<E: KvEngine>() {
                 .expect("put");
         }
         db.flush().expect("flush1");
-
         let snap_before = db.snapshot();
         db.delete_range(&wo, b"k_0020", b"k_0080")
             .expect("delete_range");
         db.put(&wo, b"k_0050", b"v2_resurrected")
-            .expect("resurrect k_0050");
-
+            .expect("resurrect");
         assert_eq!(
             snap_before.get(&ro, b"k_0030").expect("snap"),
             Some(b"v1".to_vec())
         );
         assert_eq!(db.get(&ro, b"k_0019").expect("k19"), Some(b"v1".to_vec()));
-        assert_eq!(db.get(&ro, b"k_0020").expect("k20"), None);
-        assert_eq!(
-            db.get(&ro, b"k_0050").expect("k50"),
-            Some(b"v2_resurrected".to_vec())
-        );
         assert_eq!(db.get(&ro, b"k_0079").expect("k79"), None);
-        assert_eq!(db.get(&ro, b"k_0080").expect("k80"), Some(b"v1".to_vec()));
-
+        assert_delete_range_state(&db, &ro);
         db.flush().expect("flush2");
         drop(snap_before);
         db.compact_range(None, None).expect("compact");
-
         let mut it = db.iter(&ro).expect("iter after compact");
         it.seek_to_first();
         let rows = collect_forward(&mut it);
@@ -192,19 +187,10 @@ pub fn std_dr_01_delete_range_across_layers<E: KvEngine>() {
                 .any(|(k, v)| k == b"k_0050" && v == b"v2_resurrected")
         );
     }
-
     let db = E::open(dir.path(), &cfg).expect("reopen");
-    assert_eq!(db.get(&ro, b"k_0020").expect("reopen k20"), None);
-    assert_eq!(
-        db.get(&ro, b"k_0050").expect("reopen k50"),
-        Some(b"v2_resurrected".to_vec())
-    );
-    assert_eq!(
-        db.get(&ro, b"k_0080").expect("reopen k80"),
-        Some(b"v1".to_vec())
-    );
+    assert_delete_range_state(&db, &ro);
 }
 
-dual_test!(std_snap_01_isolation_across_compaction);
-dual_test!(std_iter_01_bidirectional_and_bounds);
-dual_test!(std_dr_01_delete_range_across_layers);
+dual_test!(snapshot_isolation_across_compaction);
+dual_test!(iter_bidirectional_and_bounds);
+dual_test!(delete_range_across_layers);

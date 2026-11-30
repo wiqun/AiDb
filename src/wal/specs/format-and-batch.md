@@ -13,8 +13,8 @@ flowchart LR
     Decode -->|尾字节残留或越界| Err["Error::Corruption"]
 ```
 
-- **批级原子封装**: 单个 `WriteBatch` 或 Group Commit 合并后的 `WriteGroup` 整体编码为一条逻辑 `BatchRecord`, 复用 `common::LogFrameWriter` / `LogFrameReader` 的 `32 KiB` 分块 CRC32C 物理帧持久化; 单条逻辑 Record 落盘失败或尾部截断即整批回滚, 彻底废除旧版 `BatchStart` 哨兵与每条 op 独立帧头.
-- **解除键长截断**: `cf_id`, `key_len` 与 `val_len` 均采用 LEB128 `Varint` (`u32`) 编码, 彻底消除旧版 `u16` 强转静默截断 `> 65535 B` 键长的缺陷.
+- **批级原子封装**: 单个 `WriteBatch` 或 Group Commit 合并后的 `WriteGroup` 整体编码为一条逻辑 `BatchRecord`, 复用 `common::LogFrameWriter` / `LogFrameReader` 的 `32 KiB` 分块 CRC32C 物理帧持久化; 单条逻辑 Record 落盘失败或尾部截断即整批回滚.
+- **键值长度编码**: `cf_id`, `key_len` 与 `val_len` 均采用 LEB128 `Varint` (`u32`) 编码, 单键/单值支持上限至 `u32::MAX` (超限返回 `Error::InvalidArgument`, 严禁静默截断).
 
 ## 2. 精确字节布局与字段定义
 
@@ -69,8 +69,6 @@ pub struct BatchRecord {
 }
 
 impl BatchRecord {
-    pub fn last_seq(&self) -> SequenceNumber;
-    pub fn encode(&self) -> Result<Vec<u8>>;
     pub fn encode_into(&self, buf: &mut Vec<u8>) -> Result<()>;
     pub fn decode(data: &[u8]) -> Result<Self>;
 }

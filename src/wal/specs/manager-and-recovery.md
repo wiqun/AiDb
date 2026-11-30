@@ -11,7 +11,7 @@ flowchart LR
     Stream -->|非末文件 TruncatedTail| Corrupt["Error::Corruption"]
     Stream -->|末文件 TruncatedTail| Heal["truncate(valid_offset) + sync_all"]
     Heal --> Mgr["WALManager 顺序追加与按需轮转"]
-    Mgr -->|rotate| TruncOld["关闭前 truncate + sync_all"]
+    Mgr -->|rotate| TruncOld["关闭前按需 truncate / sync_all"]
 ```
 
 - **职责与边界**: `wal` **不持有数据目录独占 `LOCK`** (由 `db` 持有), 不私自分配全局文件号; `WALManager::open` 与 `rotate` 均由上层传入递增的 `file_number`, 避免与 `SSTable` / `MANIFEST` 编号冲突.
@@ -55,11 +55,6 @@ impl WALManager {
     pub fn rotate_with_sync(&mut self, new_file_number: u64, sync_old: bool) -> Result<()>;
     pub fn take_obsolete(&mut self, min_log_number: u64) -> Vec<WalFileMeta>;
     pub fn purge_obsolete(&mut self, min_log_number: u64) -> Result<Vec<u64>>;
-    pub fn active_file_number(&self) -> u64;
-    pub fn oldest_wal_number(&self) -> u64;
-    pub fn total_wal_bytes(&self) -> u64;
-    pub fn active_wal_bytes(&self) -> u64;
-    pub fn archived_wals(&self) -> &[WalFileMeta];
     pub fn close(self) -> Result<()>;
 }
 

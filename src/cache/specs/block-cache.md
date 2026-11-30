@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart LR
-    Insert["insert / get"] --> Route["FxHasher 路由至 64 分片"]
+    Insert["insert / get"] --> Route["哈希路由至配置分片"]
     Route -->|High| HP["high_pri 链表 (默认 25%)"]
     Route -->|Data 新插入| Cold["cold_data 链表 (Midpoint)"]
     Cold -->|二次命中| Hot["hot_data 链表 (默认 50%)"]
@@ -17,9 +17,9 @@ flowchart LR
 ```
 
 - **实例级命名空间隔离**: `BlockCache::new_namespace_id(&self) -> u64` 基于实例内 `AtomicU64` 递增分配, 零全局静态变量; 多 `DB` 或多 `ColumnFamily` 通过不同的 `namespace_id` 在同一 `BlockCache` 内安全隔离共享配额.
-- **三段真实 O(1) LRU Slab**: 每个分片内部基于纯 Safe Rust 索引式双向链表 (`LruArena`) 维护 `high_pri`, `cold_data`, `hot_data` 三条独立链表, 消除惰性队列膨胀与整理抖动.
+- **三段真实 O(1) LRU Slab**: 每个分片内部基于纯 Safe Rust 索引式双向链表维护 `high_pri`, `cold_data`, `hot_data` 三条独立链表, 消除惰性队列膨胀与整理抖动.
 - **防扫描污染策略**:
-  - `BlockPriority::High` (Index / Filter / RangeDel 块) 准入 `high_pri` 链表, 命中移至表头;
+  - `BlockPriority::High` (Index / Filter / RangeTombstone 块) 准入 `high_pri` 链表, 命中移至表头;
   - `BlockPriority::Data` 新插入块落入 `cold_data` 表头; 仅当 `cold_data` 中的块被**再次命中**时晋升至 `hot_data` 表头 (`hot_data` 超出 `hot_budget` 时将其表尾降级回 `cold_data` 表头); 一次性范围扫描或大块读取在冷段末尾被快速淘汰, 不污染热块与索引块.
 - **驱逐与 `PinGuard` 保护**: 分片总字节超出 `shard_cap` 时按 `cold_data 表尾 -> hot_data 表尾 -> high_pri 表尾` 顺序跳过 `pin_count > 0` 节点执行 O(1) 驱逐; `PinGuard` 在 `Drop` 时递减 `pin_count` 并按需触发补驱逐.
 - **单块超限保护**: 当 `capacity == 0` 时跳过入缓存; 普通块 (`BlockPriority::Data`) 单块上限为 `shard_cap`, 高优元数据块 (`BlockPriority::High`, 如大文件 `IndexBlock`/`Filter`) 单块准入上限放宽至 `max(shard_cap, round(capacity * high_pri_pool_ratio))`, 避免多分片下大型元数据块被误拒导致反复重解码; 超限块跳过入缓存 (不清空热数据), `insert_pinned` 仍返回持有该 `Bytes` 的 `PinGuard`.
@@ -51,9 +51,6 @@ impl BlockCache {
     pub fn insert(&self, key: CacheKey, value: Bytes, priority: BlockPriority);
     pub fn insert_pinned(self: &Arc<Self>, key: CacheKey, value: Bytes, priority: BlockPriority) -> PinGuard;
     pub fn erase(&self, key: &CacheKey) -> bool;
-    pub fn capacity(&self) -> usize;
-    pub fn usage_bytes(&self) -> usize;
-    pub fn high_pri_usage_bytes(&self) -> usize;
     pub fn stats(&self) -> CacheStats;
 }
 ```

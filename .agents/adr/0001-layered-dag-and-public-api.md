@@ -12,12 +12,12 @@ reason:
 
 ## 1. 问题与背景
 
-重构后的 `AiDb` 定位为纯同步, 零运行时耦合的嵌入式 LSM-Tree 存储引擎. 历史对照组 `aidb-origin` 存在以下结构性问题:
-1. 存储引擎与集群控制面, 远端备份管理及 OpenTelemetry SDK 强耦合, 引入重型异步依赖并膨胀编译与维护成本;
-2. `engine/db` 内部模块边界不清, 且出现全局静态可变映射 (`DIR_IDS`, `BLOOM_FALSE_POSITIVES`) 与裸指针 `unsafe` 并发原语;
-3. 缺少可注入的同步文件系统抽象, 导致断电 torn write 与 `ENOSPC` 等故障测试难以在本地与 CI 确定性复现.
+`AiDb` 定位为纯同步, 零运行时耦合的嵌入式 LSM-Tree 存储引擎. 在嵌入式存储内核设计中, 若采用以下常见做法会带来严重架构隐患:
+1. 将存储引擎与集群控制面, 远端备份管理及重型异步可观测 SDK 耦合, 会引入异步运行时依赖并膨胀编译与维护成本;
+2. 扁平化大模块边界不清并夹杂进程级全局静态可变状态与裸指针 `unsafe` 并发原语, 易演变为隐式循环依赖, 破坏同进程多实例隔离并引入内存安全隐患;
+3. 直接裸调宿主文件系统而缺少可注入的同步抽象, 导致断电 torn write 与 `ENOSPC` 等故障测试难以在本地与 CI 确定性复现.
 
-需要在从零重构之初锁定清晰的组件分层依赖, 公开 API 能力边界与内存安全红线.
+因此需要在设计之初锁定清晰的组件分层依赖, 公开 API 能力边界与内存安全红线.
 
 ## 2. 最终决策
 
@@ -26,10 +26,10 @@ reason:
    - 原子层 `cache`, `wal`, `memtable`, `manifest` (仅依赖 `common`) 与 `sstable` (依赖 `common`, `cache`). 将 `manifest` 与 `sstable` 解耦, 避免元数据与块级存储双向依赖.
    - 协同层 `compaction`: 依赖 `common`, `sstable`, `manifest`.
    - 编排层 `db`: 依赖上述全部组件, 对外暴露最终产品 API.
-2. **公开 API「留, 增, 砍」定界**:
-   - **保留并精炼**: `get`, `get_pinned` (`PinnableSlice`/`Bytes`), `multi_get`, `key_exists`, `put`, `delete`, `delete_range`, `write(WriteBatch)`, `Snapshot`, 双向 `DBIterator`, `flush`, `compact_range`, `Checkpoint` 硬链接目录快照, `CompactionFilter` (含 `CompactionPointReader`) 与 `CompactionRemovalListener`.
-   - **新增**: 原生 `MergeOperator` (`merge` 写入原语与读/压实期折叠), `SstFileWriter` 与 `ingest_external_file` (外部 SST 零重写导入).
-   - **裁剪移出内核**: 彻底移除 `cluster/`, `backup/` (内核仅提供 `Checkpoint` 目录快照, 远端增量备份由上层工具承担) 与内置 OTel/Prometheus 导出器 (内核仅暴露零外部依赖的原子 `Statistics` 快照).
+2. **公开 API 核心能力与内核边界**:
+   - **核心读写与扩展回调**: `get`, `get_pinned` (`PinnableSlice`/`Bytes`), `multi_get`, `key_exists`, `put`, `delete`, `delete_range`, `write(WriteBatch)`, `Snapshot`, 双向 `DBIterator`, `flush`, `compact_range`, `Checkpoint` 硬链接目录快照, `CompactionFilter` (含 `CompactionPointReader`) 与 `CompactionRemovalListener`.
+   - **写入聚合与外部灌数**: 原生 `MergeOperator` (`merge` 写入原语与读/压实期折叠), `SstFileWriter` 与 `ingest_external_file` (外部 SST 零重写导入).
+   - **显式移出内核的非核心职责**: 不内置集群控制面, 远端备份管理 (内核仅提供 `Checkpoint` 目录快照, 远端增量备份由上层工具承担) 与 OTel/Prometheus 导出器 (内核仅暴露零外部依赖的原子 `Statistics` 快照).
 3. **全仓 Safe Rust 与零全局单例**:
    - 全仓启用 `#![forbid(unsafe_code)]`, 严禁任何裸指针并发技巧或 `unsafe` 块;
    - 严禁全局可变静态单例, 所有缓存, 线程池, 统计与 `FileSystem` 均按 `DB` 实例或显式 `Arc` 注入管理.
@@ -38,7 +38,7 @@ reason:
 
 - **备选方案 A: 单一大 `engine` 模块或允许同层组件互相调用**:
   - **放弃原因**: 极易退化为隐式循环依赖与大锁耦合, 破坏自底向上独立装配与契约级白盒测试边界.
-- **备选方案 B: 在 `AiDb` 内保留 `backup` 与 OpenTelemetry Exporter**:
+- **备选方案 B: 在 `AiDb` 内置远端备份与 OpenTelemetry Exporter**:
   - **放弃原因**: `backup` 引入加密/校验/存储后端依赖且上层 `AiKv` 零调用; OTel SDK 绑定重型异步与导出依赖, 与轻量嵌入式纯同步内核定位冲突.
 - **备选方案 C: 首版在热路径保留局部 `unsafe` 并直接裸调 `std::fs`**:
   - **放弃原因**: `unsafe` 裸指针在复杂并发状态机下维护成本与 UAF 风险极高; 直接裸调 `std::fs` 使断电/磁盘满故障注入无法做到确定性单元测试覆盖.

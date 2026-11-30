@@ -4,11 +4,16 @@
     "GLOSSARY.md": 300,
     "ARCHITECTURE.md": 300,
     "ROADMAP.md": 300,
-    "src/*/README.md": 300
+    "src/*/README.md": 300,
+    ".agents/tests/README.md": 300
   },
   "diagram_max_nodes": 15,
+  "ignore_dirs": [
+    "issues"
+  ],
   "adr": {
     "dir": ".agents/adr",
+    "test_dir": ".agents/tests/adr",
     "filename_pattern": "^[0-9]{4}-[a-z0-9-]+\\.md$",
     "allowed_statuses": [
       "Proposed",
@@ -25,6 +30,20 @@
   },
   "component_specs": {
     "glob": "src/*/specs",
-    "require_test_pair": true
+    "require_test_pair": true,
+    "require_test_link": true,
+    "check_test_doc_structure": true
+  },
+  "glossary": {
+    "file": "GLOSSARY.md",
+    "test_file": ".agents/tests/GLOSSARY.md",
+    "check_forbidden_synonyms": true
+  },
+  "architecture": {
+    "file": "ARCHITECTURE.md",
+    "forbid_adr_list": true
+  },
+  "style": {
+    "forbid_cn_punctuation": true
   }
 }

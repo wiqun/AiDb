@@ -1,6 +1,6 @@
-# 多信号挑选与子任务切分契约
+# compaction: 多信号挑选与子任务切分规约
 
-定义 `CompactionPicker` 的多信号 Leveled Compaction 评分模型, 动态层目标计算, `TrivialMove` 判定与 `Subcompaction` 区间切分契约.
+定义 `CompactionPicker` 的多信号 Leveled Compaction 评分模型, 动态层目标计算, `TrivialMove` 判定与 `Subcompaction` 区间切分契约. 对应测试见 [picker-and-scheduling-test.md](./picker-and-scheduling-test.md).
 
 ## 1. 层目标计算与待压实字节估算
 

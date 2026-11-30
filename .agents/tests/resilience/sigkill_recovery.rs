@@ -1,4 +1,4 @@
-//! `DEST-KILL-01`: 多轮真实子进程 `SIGKILL` 强杀恢复与目录锁释放校验.
+//! 多轮真实子进程 `SIGKILL` 强杀恢复与目录锁释放校验.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -7,6 +7,29 @@ use std::time::Duration;
 
 use aidb_blackbox_tests::contract::{ContractReadOptions, EngineConfig, KvEngine, KvIterator};
 use tempfile::TempDir;
+
+fn assert_batch_atomicity<E: KvEngine>(db: &E, ro: &ContractReadOptions) {
+    let mut batch_a = std::collections::BTreeMap::new();
+    let mut batch_b = std::collections::BTreeMap::new();
+    let mut it = db.iter(ro).expect("iter after recovery");
+    it.seek_to_first();
+    while it.valid() {
+        let key = std::str::from_utf8(it.key()).unwrap_or("");
+        if let Some(seq) = key.strip_prefix("batch_a_") {
+            batch_a.insert(seq.to_string(), it.value().to_vec());
+        } else if let Some(seq) = key.strip_prefix("batch_b_") {
+            batch_b.insert(seq.to_string(), it.value().to_vec());
+        }
+        it.next();
+    }
+    it.status().expect("iter status ok after recovery");
+    assert_eq!(
+        batch_a,
+        batch_b,
+        "{} torn WriteBatch after SIGKILL",
+        E::ENGINE_NAME
+    );
+}
 
 fn verify_ack_records<E: KvEngine>(db_dir: &std::path::Path, ack_path: &std::path::Path) -> usize {
     let mut cfg = EngineConfig::for_testing();
@@ -29,19 +52,12 @@ fn verify_ack_records<E: KvEngine>(db_dir: &std::path::Path, ack_path: &std::pat
         assert_eq!(actual, v.as_bytes(), "value mismatch for key {k}");
         count += 1;
     }
-
-    // 全库扫描确认无损坏且迭代器正常收尾
-    let mut it = db.iter(&ro).expect("iter after recovery");
-    it.seek_to_first();
-    while it.valid() {
-        it.next();
-    }
-    it.status().expect("iter status ok after recovery");
+    assert_batch_atomicity(&db, &ro);
     count
 }
 
-/// `DEST-KILL-01`: 3 轮真实 `SIGKILL` 强杀恢复 (`AiDb` + `RocksDB`).
-pub fn dest_kill_01_sigkill_recovery<E: KvEngine>() {
+/// 3 轮真实 `SIGKILL` 强杀恢复 (`AiDb` + `RocksDB`).
+pub fn sigkill_recovery<E: KvEngine>() {
     let dir = TempDir::new().expect("tempdir");
     let db_dir = dir.path().join("db");
     let ack_path = dir.path().join("ack.tsv");
@@ -74,4 +90,4 @@ pub fn dest_kill_01_sigkill_recovery<E: KvEngine>() {
     }
 }
 
-dual_destructive_test!(dest_kill_01_sigkill_recovery);
+dual_resilience_test!(sigkill_recovery);

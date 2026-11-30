@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart LR
-    Req["get_or_open(key, fs, path)"] --> Lookup["短暂持分片锁查找 LruArena"]
+    Req["get_or_open(key, fs, path)"] --> Lookup["短暂持分片锁查找分片 LRU"]
     Lookup -->|命中| Hit["移动至表头并返回 Arc dyn RandomAccessFile"]
     Lookup -->|未命中| Open["释放锁后调用 fs.open_random_access"]
     Open -->|成功| Insert["重新持锁插入并按配额驱逐最旧 FD"]
@@ -24,7 +24,7 @@ flowchart LR
 | 类型 / 常量 | 说明与约束 |
 | :--- | :--- |
 | `TableCacheKey` | `{ pub namespace_id: u64, pub file_number: u64 }`, 支持多实例隔离共享 |
-| 分片数 | 固定 `16` 分片 (`FxHasher` 散列 `TableCacheKey`), 按 `max_open_files` 均分容量 |
+| 分片数 | 固定 `16` 分片 (按 `TableCacheKey` 散列路由), 按 `max_open_files` 均分容量 |
 | `capacity == 0` | 禁用缓存, `get_or_open` 每次直接调用 `fs.open_random_access(path)` |
 
 ### `WriteBufferManager` 水位模型
@@ -49,19 +49,11 @@ impl TableCache {
         path: &Path,
     ) -> Result<Arc<dyn RandomAccessFile>>;
     pub fn evict(&self, key: &TableCacheKey) -> bool;
-    pub fn len(&self) -> usize;
-    pub fn is_empty(&self) -> bool;
-    pub fn capacity(&self) -> usize;
     pub fn stats(&self) -> CacheStats;
 }
 
 impl WriteBufferManager {
     pub fn new(buffer_size: usize, allow_stall: bool) -> Self;
-    pub fn enabled(&self) -> bool;
-    pub fn buffer_size(&self) -> usize;
-    pub fn mutable_limit(&self) -> usize;
-    pub fn memory_usage(&self) -> usize;
-    pub fn mutable_memtable_usage(&self) -> usize;
     pub fn reserve_mem(&self, bytes: usize);
     pub fn schedule_free_mem(&self, bytes: usize);
     pub fn free_mem(&self, bytes: usize);

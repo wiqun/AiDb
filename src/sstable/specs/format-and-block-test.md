@@ -1,27 +1,24 @@
-# 格式与块级存储白盒测试计划
+# sstable: 格式与块级存储 测试说明
 
-针对 [format-and-block.md](./format-and-block.md) 的物理布局, CRC32C 校验, 压缩算法, 块内 Hash Index 与布隆过滤器建立白盒验证.
+本文件对应 [format-and-block.md](./format-and-block.md), 说明 `Footer`, 5B Trailer, 按层压缩, 前缀压缩 `DataBlock`, 块内 Hash Index 与元数据块编解码的白盒测试场景.
 
-## 1. Footer 与 BlockHandle 编解码测试
+## 1. 测试代码位置与运行命令
 
-- `footer_roundtrip_and_corruption`: 验证有效 `metaindex_handle` 与 `index_handle` 编码固定 48 字节, 解码后完全一致; 篡改任意载荷字节, 篡改校验码或修改 Magic 字节均返回 `Error::Corruption`; 截断长度 `< 48` 返回 `Error::Corruption`.
+- **代码位置**: `src/sstable/{format,block,filter,properties}.rs` 底部 `#[cfg(test)] mod tests`.
+- **按需执行命令**:
 
-## 2. 5B Trailer 与按层压缩测试
+```sh
+cargo test sstable::
+```
 
-- `block_trailer_checksum_before_decompress`: 分别使用 `CompressionType::None`, `Lz4`, `Snappy` 写入数据块并读取还原; 构造损坏压缩载荷的字节流 (修改 payload 中间字节但保留错误/正确长度头), 验证在 `verify_checksums = true` 时在解压前即被 CRC32C 拦截并返回 `Error::Corruption`, 不会触发解压器 panic 或解码错误; 验证 `verify_checksums = false` 时跳过 CRC 检查.
-- `compression_fallback_to_none`: 对高熵随机字节启用 `Lz4`/`Snappy` 时, 若压缩后未缩小体积, 验证块 Trailer 自动记录 `CompressionType::None`.
-- `zstd_feature_gate`: 验证在未启用 `zstd` feature 时调用 `CompressionType::Zstd.validate_supported()` 返回 `Error::InvalidArgument`; 在 `--all-features` 下完成 roundtrip.
+## 2. 测试场景清单
 
-## 3. DataBlock 前缀压缩与 Hash Index 测试
-
-- `data_block_prefix_compression_and_seek`: 构造多组共享前缀的 `InternalKey`, 以 `restart_interval = 4` 与 `16` 构建 `DataBlock`, 验证 `BlockIterator` 的 `seek_to_first`, `seek_to_last`, `seek(target)`, `next`, `prev` 全量遍历与原数据集严格一致.
-- `data_block_hash_index_multi_version_and_collision`:
-  - 构造同一 `user_key` 带有多个降序 `SequenceNumber` 跨越多 restart 的样本, 开启 `enable_block_hash_index = true`, 验证 `seek` 能精准命中最新版本及指定历史版本;
-  - 构造超过 253 个 restarts 的大块, 验证自动禁用 Hash Index 而不越界或 panic;
-  - 构造哈希碰撞桶 (`COLLISION_BUCKET`), 验证自动回退到 restarts 二分查找且结果正确.
-
-## 4. IndexBlock, Bloom Filter 与元数据测试
-
-- `shortest_separator_preserves_order`: 对多组相邻 `InternalKey` (`last_key < next_first_key`) 生成 `find_shortest_separator`, 验证满足 `last_key <= sep < next_first_key`.
-- `blocked_bloom_filter_zero_false_negative_and_fpr`: 插入 10,000 个随机 key, 验证所有已插入 key 的 `key_may_match` 100% 返回 `true` (零假阴性), 未插入 key 的假阳性率 `< 2%`.
-- `properties_and_range_del_roundtrip`: 编码并解码包含多条 `RangeTombstone` 与完整指标字段的 `SstProperties`, 验证所有字段无损还原.
+| 场景名称 | 测试输入与前置条件 | 预期结果 |
+| :--- | :--- | :--- |
+| `[W] `Footer` 编解码与损坏拦截` | 有效 `metaindex_handle` / `index_handle` 编码, 或篡改载荷, 校验码, Magic 字节及截断长度 `< 48` | 正常输入精确还原 48B; 任意篡改或截断均返回 `Error::Corruption` |
+| `[W] 5B Trailer 先验校验与按层压缩` | `None`, `Lz4`, `Snappy` 压缩往返; 篡改压缩载荷中间字节 (`verify_checksums = true/false`) | `verify_checksums = true` 在解压前即返回 `Error::Corruption`; `false` 时跳过 CRC 校验 |
+| `[W] 压缩不可缩回退与 `zstd` 门控` | 对高熵随机字节启用 `Lz4`/`Snappy`; 未启用与启用 `zstd` feature 校验 `CompressionType::Zstd` | 膨胀时自动回退存储为 `None`; 未启用 `zstd` 返回 `InvalidArgument`, 启用后正常往返 |
+| `[W] `DataBlock` 前缀压缩与双向定位` | 多组共享前缀 `InternalKey`, 分别以 `restart_interval = 4` 与 `16` 构建并正反遍历 | `seek_to_first`, `seek_to_last`, `seek`, `next`, `prev` 与原数据集严格一致 |
+| `[W] 块内 Hash Index 多版本与碰撞回退` | 同 `user_key` 多版本跨多 restart, 超 `253` restarts 大块, 以及碰撞桶样本 | 多版本精准命中目标序列; 超 `253` restarts 自动禁用; 碰撞桶自动回退 restarts 二分查找 |
+| `[W] `IndexBlock` 分隔键与 Bloom 过滤` | 相邻 `InternalKey` 生成最短分隔键; 插入 `10,000` 个随机键验证 Bloom 过滤 | 满足 `last_key <= sep < next_first_key`; 已插入键零假阴性, 未插入键假阳性率 `< 2%` |
+| `[W] `SstProperties` 与 `RangeTombstone` 往返` | 编码并解码包含多条 `RangeTombstone` 与完整统计字段的元数据块 | 所有指标字段与范围墓碑端点/序列号无损还原 |

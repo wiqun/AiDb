@@ -1,4 +1,4 @@
-//! `EXT-FILTER-01`, `EXT-LISTENER-01`, `EXT-MERGE-DEL-01`: Layer B 宿主专有扩展契约 (`AiDb`).
+//! Layer B 宿主专有扩展契约 (`AiDb`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -81,9 +81,9 @@ impl ExtDeleteMergeOperator for ZeroDeleteMerge {
     }
 }
 
-/// `EXT-FILTER-01` & `EXT-LISTENER-01`: 压实期点查清理孤儿 Subkey 与后置监听器计数.
+/// 压实期点查清理孤儿 Subkey 与后置监听器计数.
 #[test]
-fn aidb_ext_filter_with_reader_and_removal_listener() {
+fn filter_with_reader_and_removal_listener() {
     let dir = TempDir::new().expect("tempdir");
     let cfg = EngineConfig::for_testing();
     let removed = Arc::new(AtomicUsize::new(0));
@@ -123,9 +123,9 @@ fn aidb_ext_filter_with_reader_and_removal_listener() {
     assert_eq!(removed.load(Ordering::Relaxed), 3);
 }
 
-/// `EXT-MERGE-DEL-01`: `MergeOutput::Delete` 累加归零自动转逻辑删除.
+/// `MergeOutput::Delete` 累加归零自动转逻辑删除.
 #[test]
-fn aidb_ext_merge_output_delete() {
+fn merge_output_delete() {
     let dir = TempDir::new().expect("tempdir");
     let cfg = EngineConfig::for_testing();
     let wo = ContractWriteOptions::default();

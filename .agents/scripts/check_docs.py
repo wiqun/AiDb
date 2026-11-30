@@ -4,8 +4,8 @@
 检查项:
 1. 篇幅预算: 校验架构目录层与组件 README.md 是否超出 manifest.json 行数上限.
 2. 相对路径与死链: 拦截 file:// 等本地绝对路径, 校验 Markdown 相对路径链接是否存在.
-3. 契约与测试配对: 校验 src/*/specs/ 下每份 <contract>.md 是否存在对应的 <contract>-test.md.
-4. 历史决策格式: 校验 .agents/adr/ 下无 INDEX.md, 文件名符合序号格式且包含必填章节.
+3. 契约与测试配对: 校验 src/*/specs/ 下每份 <contract>.md 是否存在对应的 <contract>-test.md 并互链.
+4. 历史决策格式: 校验 .agents/adr/ (及可选 .agents/tests/adr/) 下无 INDEX.md, 文件名符合序号格式且包含必填章节.
 5. 标题与图表规范: 校验 Markdown 标题无括号英文翻译后缀, 且单张 Mermaid 图不超过容量上限.
 
 用法:
@@ -27,6 +27,8 @@ LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 # 匹配包含中文的 Markdown 标题末尾跟了纯英文括号 (如: ## 1. 最终决策 (Decision))
 HEADING_EN_PAREN_RE = re.compile(r"^#{1,6}\s+.*[\u4e00-\u9fff].*\([A-Za-z][A-Za-z0-9\s_/-]*\)\s*$")
+# 全角中文标点 (保留 「」 和 《》)
+CN_PUNCT_RE = re.compile(r"[，。；：？！、（）【】“”‘’]")
 
 
 def strip_fenced_code_blocks(text: str) -> list[tuple[int, str]]:
@@ -85,8 +87,13 @@ def check_links_and_style(root: Path, manifest: dict) -> list[str]:
     # 单张 Mermaid 代码块有效内容行数上限约为 max_nodes * 1.5 (兼容 sequenceDiagram participant 声明)
     max_mermaid_lines = int(max_nodes * 1.5)
 
+    ignore_dirs = set(manifest.get("ignore_dirs", []))
+    skip_dirs = {".git", "node_modules", "target", ".venv"}
     md_files = sorted(
-        p for p in root.rglob("*.md") if ".git" not in p.parts and "node_modules" not in p.parts and "target" not in p.parts and ".venv" not in p.parts
+        p
+        for p in root.rglob("*.md")
+        if not (skip_dirs & set(p.relative_to(root).parts))
+        and not (ignore_dirs & set(p.relative_to(root).parts))
     )
 
     for md_file in md_files:
@@ -112,7 +119,12 @@ def check_links_and_style(root: Path, manifest: dict) -> list[str]:
                             f"超出上限 {max_mermaid_lines} 行 (对应最多 {max_nodes} 个节点, 请拆分或下沉细节)"
                         )
                     in_mermaid = False
-                elif stripped and not stripped.startswith("%%") and not stripped.startswith(("flowchart", "sequenceDiagram", "stateDiagram", "graph", "direction")):
+                elif (
+                    stripped
+                    and not stripped.startswith("%%")
+                    and not stripped.startswith(("flowchart", "sequenceDiagram", "stateDiagram", "graph", "direction", "classDef ", "class ", "style ", "linkStyle ", "subgraph ", "xychart-beta"))
+                    and stripped != "end"
+                ):
                     mermaid_content_lines += 1
 
         # 2. 检查非代码块正文中的标题规范与相对链接
@@ -144,12 +156,13 @@ def check_links_and_style(root: Path, manifest: dict) -> list[str]:
 
 
 def check_component_pairs(root: Path, manifest: dict) -> list[str]:
-    """检查每个组件 specs/ 下的 <contract>.md 是否都有配对的 <contract>-test.md."""
+    """检查每个组件 specs/ 下的 <contract>.md 是否配对 <contract>-test.md 并互链."""
     cfg = manifest.get("component_specs", {})
     if not cfg.get("require_test_pair", True):
         return []
 
     spec_glob = cfg.get("glob", "src/*/specs")
+    require_link = cfg.get("require_test_link", True)
     errors: list[str] = []
     for spec_dir_str in sorted(glob.glob(str(root / spec_glob))):
         spec_dir = Path(spec_dir_str)
@@ -161,9 +174,13 @@ def check_component_pairs(root: Path, manifest: dict) -> list[str]:
                 continue
             stem = name[:-3]
             expected_test = f"{stem}-test.md"
+            rel_dir = spec_dir.relative_to(root).as_posix()
             if expected_test not in md_files:
-                rel_dir = spec_dir.relative_to(root).as_posix()
                 errors.append(f"缺少配对测试契约: {rel_dir}/{name} 缺少对应的 {rel_dir}/{expected_test}")
+            elif require_link:
+                prose = "\n".join(line for _, line in strip_fenced_code_blocks((spec_dir / name).read_text(encoding="utf-8")))
+                if not re.search(rf"\]\((?:\./)?{re.escape(expected_test)}(?:#[^)]*)?\)", prose):
+                    errors.append(f"契约文档缺少测试回链: {rel_dir}/{name} 未链接至配对的 {expected_test}")
     return errors
 
 
@@ -185,13 +202,15 @@ def parse_frontmatter(text: str) -> dict[str, str] | None:
     return None
 
 
-def check_adrs(root: Path, manifest: dict) -> list[str]:
-    """检查 .agents/adr/ 下的命名规范, 元数据状态与必填章节结构."""
+def _adr_prefixes(manifest: dict) -> tuple[str, ...]:
+    """返回配置的主 ADR 与可选黑盒测试 ADR 目录前缀元组."""
     cfg = manifest.get("adr", {})
-    adr_dir = root / cfg.get("dir", ".agents/adr")
-    if not adr_dir.exists():
-        return []
+    raw_dirs = [cfg.get("dir", ".agents/adr"), cfg.get("test_dir", ".agents/tests/adr")]
+    return tuple(dict.fromkeys(f"{d.strip('/')}/" for d in raw_dirs if d and d.strip("/")))
 
+
+def _check_adr_dir(root: Path, adr_dir: Path, cfg: dict) -> list[str]:
+    """检查单个 ADR 目录下的命名规范, 元数据状态与必填章节结构."""
     pattern = re.compile(cfg.get("filename_pattern", r"^[0-9]{4}-[a-z0-9-]+\.md$"))
     allowed_statuses = set(cfg.get("allowed_statuses", ["Proposed", "Accepted", "Superseded", "Deprecated"]))
     required_headings: list[str] = cfg.get("required_headings", [])
@@ -202,7 +221,7 @@ def check_adrs(root: Path, manifest: dict) -> list[str]:
             continue
         rel = p.relative_to(root).as_posix()
         if p.name.upper() == "INDEX.MD":
-            errors.append(f"禁止中心化索引: {rel} (.agents/adr/ 下严禁维护 INDEX.md)")
+            errors.append(f"禁止中心化索引: {rel} (ADR 目录下严禁维护 INDEX.md)")
             continue
         if p.is_file() and p.suffix == ".md":
             if not pattern.match(p.name):
@@ -227,6 +246,167 @@ def check_adrs(root: Path, manifest: dict) -> list[str]:
     return errors
 
 
+def check_adrs(root: Path, manifest: dict) -> list[str]:
+    """检查主 ADR 目录与可选黑盒 ADR 目录的命名规范, 元数据状态与必填章节."""
+    cfg = manifest.get("adr", {})
+    raw_dirs = [cfg.get("dir", ".agents/adr"), cfg.get("test_dir", ".agents/tests/adr")]
+    errors: list[str] = []
+    for rel_dir in dict.fromkeys(d.strip("/") for d in raw_dirs if d and d.strip("/")):
+        adr_dir = root / rel_dir
+        if adr_dir.is_dir():
+            errors.extend(_check_adr_dir(root, adr_dir, cfg))
+    return errors
+
+
+def check_test_doc_structure(root: Path, manifest: dict) -> list[str]:
+    """校验 src/*/specs/*-test.md 必须包含运行命令代码块与场景清单表格."""
+    cfg = manifest.get("component_specs", {})
+    if not cfg.get("check_test_doc_structure", True):
+        return []
+    spec_glob = cfg.get("glob", "src/*/specs")
+    cmd_re = re.compile(r"^```(?:sh|bash|shell)\s*$", re.MULTILINE)
+    table_re = re.compile(r"^\|[\s:]*-{3,}", re.MULTILINE)
+    errors: list[str] = []
+    for spec_dir_str in sorted(glob.glob(str(root / spec_glob))):
+        spec_dir = Path(spec_dir_str)
+        if not spec_dir.is_dir():
+            continue
+        for test_doc in sorted(spec_dir.glob("*-test.md")):
+            text = test_doc.read_text(encoding="utf-8")
+            rel = test_doc.relative_to(root).as_posix()
+            if not cmd_re.search(text):
+                errors.append(f"测试文档缺少运行命令代码块 (```sh): {rel}")
+            if not table_re.search(text):
+                errors.append(f"测试文档缺少场景清单表格: {rel}")
+    return errors
+
+
+def _parse_glossary(glossary_path: Path) -> tuple[set[str], list[tuple[str, str]]]:
+    """从 GLOSSARY.md 四列表格提取 (标准术语集合, [(标准术语, 禁用同义词)])."""
+    terms: set[str] = set()
+    pairs: list[tuple[str, str]] = []
+    for line in glossary_path.read_text(encoding="utf-8").splitlines():
+        if not (line.startswith("| `") and line.count("|") >= 5):
+            continue
+        cols = [c.strip() for c in line.strip("|").split("|")]
+        if len(cols) != 4 or cols[3] == "禁用同义词":
+            continue
+        term = cols[0].strip("`")
+        terms.add(term)
+        for alias in re.findall(r"`([^`]+)`", cols[3]):
+            pairs.append((term, alias))
+    return terms, pairs
+
+
+def _scan_forbidden_in_files(root: Path, md_files: list[Path], pairs: list[tuple[str, str]]) -> list[str]:
+    """在指定 Markdown 文件列表正文中扫描禁用反引号同义词."""
+    errors: list[str] = []
+    for md_file in md_files:
+        rel = md_file.relative_to(root).as_posix()
+        prose = strip_fenced_code_blocks(md_file.read_text(encoding="utf-8"))
+        for term, alias in pairs:
+            pat = re.compile(rf"`{re.escape(alias)}`")
+            for line_no, line in prose:
+                if pat.search(line):
+                    errors.append(f"使用了禁用同义词 `{alias}` (应改用 `{term}`): {rel}:{line_no}")
+    return errors
+
+
+def check_glossary_synonyms(root: Path, manifest: dict) -> list[str]:
+    """校验仓根与可选黑盒 GLOSSARY.md 禁用同义词及双词典重名冲突."""
+    cfg = manifest.get("glossary", {})
+    if not cfg.get("check_forbidden_synonyms", True):
+        return []
+    glossary_path = root / cfg.get("file", "GLOSSARY.md")
+    if not glossary_path.is_file():
+        return []
+    root_terms, root_pairs = _parse_glossary(glossary_path)
+    ignore_dirs = set(manifest.get("ignore_dirs", []))
+    skip_dirs = {".git", "node_modules", "target", ".venv"}
+    adr_prefixes = _adr_prefixes(manifest)
+    md_files = sorted(
+        p for p in root.rglob("*.md")
+        if p != glossary_path
+        and not (skip_dirs & set(p.relative_to(root).parts))
+        and not (ignore_dirs & set(p.relative_to(root).parts))
+        and not p.relative_to(root).as_posix().startswith(adr_prefixes)
+    )
+    errors = _scan_forbidden_in_files(root, md_files, root_pairs) if root_pairs else []
+    test_rel = cfg.get("test_file", ".agents/tests/GLOSSARY.md")
+    test_path = root / test_rel
+    if test_path.is_file():
+        test_terms, test_pairs = _parse_glossary(test_path)
+        for dup in sorted(root_terms & test_terms):
+            errors.append(f"黑盒术语表重定义冲突: {test_rel} 不得重复定义仓根 GLOSSARY.md 已有术语 `{dup}`")
+        if test_pairs:
+            test_mds = sorted(
+                p for p in test_path.parent.rglob("*.md")
+                if p != test_path
+                and not (skip_dirs & set(p.relative_to(root).parts))
+                and not p.relative_to(root).as_posix().startswith(adr_prefixes)
+            )
+            errors.extend(_scan_forbidden_in_files(root, test_mds, test_pairs))
+    return errors
+
+
+def check_architecture_adr_list(root: Path, manifest: dict) -> list[str]:
+    """禁止在 ARCHITECTURE.md 或 .agents/tests/README.md 中逐条枚举 ADR 列表."""
+    cfg = manifest.get("architecture", {})
+    if not cfg.get("forbid_adr_list", True):
+        return []
+    targets = [cfg.get("file", "ARCHITECTURE.md"), ".agents/tests/README.md"]
+    adr_link_re = re.compile(r"\]\([^)]*(?:\.agents/(?:tests/)?|\./|\.\./)adr/[0-9]{4}-[^)]+\.md\)")
+    errors: list[str] = []
+    for rel_path in dict.fromkeys(targets):
+        target = root / rel_path
+        if not target.is_file():
+            continue
+        for line_no, line in strip_fenced_code_blocks(target.read_text(encoding="utf-8")):
+            if adr_link_re.search(line):
+                errors.append(f"禁止在 {rel_path}:{line_no} 枚举 ADR 链接 (由看板自动聚合)")
+    return errors
+
+
+def check_cn_punctuation(root: Path, manifest: dict) -> list[str]:
+    """校验受控 Markdown 正文不得出现全角中文标点 (保留 「」 和 《》)."""
+    if not manifest.get("style", {}).get("forbid_cn_punctuation", True):
+        return []
+    ignore_dirs = set(manifest.get("ignore_dirs", []))
+    skip_dirs = {".git", "node_modules", "target", ".venv"}
+    adr_prefixes = _adr_prefixes(manifest)
+    md_files = sorted(
+        p for p in root.rglob("*.md")
+        if not (skip_dirs & set(p.relative_to(root).parts))
+        and not (ignore_dirs & set(p.relative_to(root).parts))
+        and not p.relative_to(root).as_posix().startswith(adr_prefixes)
+    )
+    errors: list[str] = []
+    for md_file in md_files:
+        rel = md_file.relative_to(root).as_posix()
+        for line_no, line in strip_fenced_code_blocks(md_file.read_text(encoding="utf-8")):
+            cleaned = re.sub(r"`[^`]*`", "", line)
+            found = "".join(dict.fromkeys(CN_PUNCT_RE.findall(cleaned)))
+            if found:
+                errors.append(f"禁止全角中文标点 ({found}): {rel}:{line_no} (请改用英文标点, 仅「」与《》允许使用)")
+    return errors
+
+
+def run_all_checks(root: Path, manifest: dict) -> tuple[list[str], list[str]]:
+    """执行全部文档门禁检查, 返回 (错误列表, 预算明细行)."""
+    budget_errors, budget_rows = check_budgets(root, manifest)
+    all_errors = [
+        *budget_errors,
+        *check_links_and_style(root, manifest),
+        *check_component_pairs(root, manifest),
+        *check_test_doc_structure(root, manifest),
+        *check_adrs(root, manifest),
+        *check_glossary_synonyms(root, manifest),
+        *check_architecture_adr_list(root, manifest),
+        *check_cn_punctuation(root, manifest),
+    ]
+    return all_errors, budget_rows
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="DocAsCode 自动化文档门禁")
     parser.add_argument("--root", type=Path, default=None, help="指定检查的仓库根目录")
@@ -242,18 +422,11 @@ def main() -> int:
         return 1
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    budget_errors, budget_rows = check_budgets(root, manifest)
+    all_errors, budget_rows = run_all_checks(root, manifest)
 
     if args.list:
         print("\n".join(budget_rows))
         return 0
-
-    all_errors = [
-        *budget_errors,
-        *check_links_and_style(root, manifest),
-        *check_component_pairs(root, manifest),
-        *check_adrs(root, manifest),
-    ]
 
     if all_errors:
         print("check_docs: 文档门禁检查未通过:\n", file=sys.stderr)

@@ -21,8 +21,8 @@
 - 挑选与调度: `CompactionPicker`, `CompactionReason`, `CompactionTask`, `SubcompactionRange`
 - 归并执行: `LevelConcatIterator`, `MergingIterator`, `KeyMergeProcessor`, `CompactionExecutionContext`, `CompactionJob`, `CompactionOutput`
 
-## 4. 关联决策与契约文档
+## 4. 关联决策与详细契约导航
 
-- 关联决策: [ADR-0007](../../.agents/adr/0007-compaction-merge-and-write-stall.md).
-- 多信号挑选与子任务切分: [picker-and-scheduling](./specs/picker-and-scheduling.md) | [白盒测试](./specs/picker-and-scheduling-test.md)
-- 归并执行, 合并算子与过滤: [job-merge-and-filter](./specs/job-merge-and-filter.md) | [白盒测试](./specs/job-merge-and-filter-test.md)
+- 关联决策: [ADR-0007](../../.agents/adr/0007-compaction-merge-and-write-stall.md), [ADR-0008](../../.agents/adr/0008-sst-reader-cache-and-deferred-file-gc.md).
+- 多信号挑选与子任务切分规约: [specs/picker-and-scheduling.md](./specs/picker-and-scheduling.md) | 对应组内测试: [specs/picker-and-scheduling-test.md](./specs/picker-and-scheduling-test.md)
+- 归并执行, 合并算子与过滤规约: [specs/job-merge-and-filter.md](./specs/job-merge-and-filter.md) | 对应组内测试: [specs/job-merge-and-filter-test.md](./specs/job-merge-and-filter-test.md)

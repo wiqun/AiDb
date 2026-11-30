@@ -4,27 +4,33 @@
 
 ## 全局架构
 
-- 全局架构只展示组件级别与单向依赖边, 组件内部机制与契约见各组件 `README.md` 及 `specs/`.
+- 全局架构按传递约简展示组件层级依赖骨架 (上层可沿有向路径依赖下游), 各组件精确直连依赖与内部契约见对应 `README.md` 及 `specs/`.
 
 ```mermaid
-flowchart LR
-    db["db 编排组件"] --> compaction["compaction 协同组件"]
-    db --> sstable["sstable 原子组件"]
-    db --> manifest["manifest 原子组件"]
-    db --> memtable["memtable 原子组件"]
-    db --> wal["wal 原子组件"]
-    db --> cache["cache 原子组件"]
-    db --> common["common 基础组件"]
-    compaction --> sstable
+flowchart TD
+    db --> wal
+    db --> memtable
+    db --> compaction
     compaction --> manifest
-    compaction --> common
+    compaction --> sstable
     sstable --> cache
-    sstable --> common
-    manifest --> common
-    memtable --> common
     wal --> common
+    memtable --> common
+    manifest --> common
     cache --> common
+
+    classDef orch fill:#e5dbff,stroke:#7950f2,color:#3b1f82
+    classDef coord fill:#ffe8cc,stroke:#f76707,color:#7c2d00
+    classDef atomic fill:#d0ebff,stroke:#1c7ed6,color:#0b3d70
+    classDef base fill:#f1f3f5,stroke:#868e96,color:#343a40
+
+    class db orch
+    class compaction coord
+    class wal,memtable,manifest,sstable,cache atomic
+    class common base
 ```
+
+> 图例: 紫 = 编排组件 | 橙 = 协同组件 | 蓝 = 原子组件 | 灰 = 基础组件
 
 ## 架构不变量
 
@@ -49,14 +55,3 @@ flowchart LR
 | `sstable` | 原子组件 | `src/sstable/` | `SSTable` 布局, 全块先验 CRC32C 5B Trailer, 按层压缩, Blocked Bloom, `SstFileWriter` 与读取器 | [README.md](./src/sstable/README.md) |
 | `compaction` | 协同组件 | `src/compaction/` | 多信号 Leveled `CompactionPicker`, `CompactionJob`, `TrivialMove`, `Subcompaction`, `MergeOperator` 与 `CompactionFilter` | [README.md](./src/compaction/README.md) |
 | `db` | 编排组件 | `src/db/` | `DB` 与 `ColumnFamilyHandle`, `SuperVersion` 无锁读, Safe `WriteThread`, `WriteStall`, 后台线程池, `Checkpoint` 与外部 SST 导入 | [README.md](./src/db/README.md) |
-
-## 核心架构决策导航
-
-系统演进与关键取舍记录于 `.agents/adr/`:
-- [ADR-0001](./.agents/adr/0001-layered-dag-and-public-api.md): 8 组件单向无环 DAG, 公开 API 边界与全仓 Safe Rust
-- [ADR-0002](./.agents/adr/0002-multi-instance-and-column-family.md): 多实例资源隔离与 ColumnFamily 共享 WAL 模型
-- [ADR-0003](./.agents/adr/0003-wal-batch-framing-and-recovery.md): WAL 32 KiB 批级单 Record 格式, 流式恢复与多 CF 回收
-- [ADR-0004](./.agents/adr/0004-sstable-storage-format.md): SSTable 物理格式, 统一先验 CRC32C 与压缩 Filter 策略
-- [ADR-0005](./.agents/adr/0005-manifest-batch-atomic-versioning.md): Manifest 批量原子持久化, 合并提交与严格 CURRENT 恢复
-- [ADR-0006](./.agents/adr/0006-superversion-cache-and-group-commit.md): SuperVersion 无锁读视图, 分级防污染 BlockCache 与 Safe WriteThread
-- [ADR-0007](./.agents/adr/0007-compaction-merge-and-write-stall.md): 多信号 Leveled Compaction, MergeOperator 与平滑 Write Stall 背压

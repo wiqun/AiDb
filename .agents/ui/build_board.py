@@ -23,11 +23,8 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from check_docs import (  # noqa: E402
-    check_adrs,
-    check_budgets,
-    check_component_pairs,
-    check_links_and_style,
     parse_frontmatter,
+    run_all_checks,
 )
 
 
@@ -72,8 +69,8 @@ def extract_commands(md: str) -> list[str]:
 
 
 def parse_gate(root: Path, manifest: dict) -> dict:
-    """复用 check_docs.py 的门禁检查函数并汇总预算与异常."""
-    budget_errors, budget_rows = check_budgets(root, manifest)
+    """复用 check_docs.py 的统一门禁检查并汇总预算与异常."""
+    errors, budget_rows = run_all_checks(root, manifest)
     budgets = []
     for row in budget_rows:
         parts = row.split()
@@ -85,23 +82,17 @@ def parse_gate(root: Path, manifest: dict) -> dict:
                 "ceiling": int(ceil_s) if ceil_s.isdigit() else 0,
                 "over": parts[0] != "OK",
             })
-    errors = [
-        *budget_errors,
-        *check_links_and_style(root, manifest),
-        *check_component_pairs(root, manifest),
-        *check_adrs(root, manifest),
-    ]
     return {"passed": len(errors) == 0, "errors": errors, "budgets": budgets}
 
 
 def parse_component_types(arch_md: str) -> dict[str, str]:
-    """从 ARCHITECTURE.md 的组件目录表解析组件类型."""
+    """从 ARCHITECTURE.md 的组件目录表动态解析组件类型."""
     types: dict[str, str] = {}
     for line in arch_md.splitlines():
         if not line.strip().startswith("|"):
             continue
         cols = [c.strip().strip("`") for c in line.strip().strip("|").split("|")]
-        if len(cols) >= 2 and cols[0] and cols[1] in ("基础组件", "原子组件", "编排组件"):
+        if len(cols) >= 3 and cols[0] and cols[1] and not cols[0].startswith(("组件", ":")):
             types[cols[0]] = cols[1]
     return types
 
@@ -149,11 +140,8 @@ def extract_section(md: str, heading: str) -> str:
     return m.group(1).strip() if m else ""
 
 
-def collect_adrs(root: Path) -> list[dict]:
-    """扫描 .agents/adr/*.md 收集历史决策与否决方案."""
-    adr_dir = root / ".agents" / "adr"
-    if not adr_dir.is_dir():
-        return []
+def _collect_adrs_in_dir(adr_dir: Path, scope: str) -> list[dict]:
+    """扫描单个 ADR 目录并收集历史决策与否决方案."""
     adrs: list[dict] = []
     for p in sorted(adr_dir.glob("*.md")):
         if p.name.upper() == "INDEX.MD":
@@ -161,7 +149,10 @@ def collect_adrs(root: Path) -> list[dict]:
         raw = read_text(p)
         meta = parse_frontmatter(raw) or {}
         h1 = extract_h1(raw, p.stem)
-        adr_id, title = (h1.split(":", 1) + [""])[:2]
+        adr_id_raw, title = (h1.split(":", 1) + [""])[:2]
+        adr_id = adr_id_raw.strip()
+        if scope == "tests" and not adr_id.startswith("TEST-"):
+            adr_id = f"TEST-{adr_id}"
         status_m = re.search(r"-\s*\*\*状态\*\*:\s*(.+)", raw)
         comp_m = re.search(r"-\s*\*\*关联组件\*\*:\s*(.+)", raw)
         fm_comps = meta.get("components", "").strip("[] ")
@@ -173,8 +164,9 @@ def collect_adrs(root: Path) -> list[dict]:
             comps = []
         status = meta.get("status") or (status_m.group(1).strip() if status_m else "Accepted")
         adrs.append({
-            "id": adr_id.strip(),
-            "title": (title or adr_id).strip(),
+            "id": adr_id,
+            "scope": scope,
+            "title": (title or adr_id_raw).strip(),
             "status": status,
             "components": comps,
             "problem": extract_section(raw, "## 1. 问题与背景"),
@@ -184,37 +176,51 @@ def collect_adrs(root: Path) -> list[dict]:
     return adrs
 
 
+def collect_adrs(root: Path, manifest: dict | None = None) -> list[dict]:
+    """扫描主 ADR 目录与可选黑盒测试 ADR 目录."""
+    cfg = (manifest or {}).get("adr", {})
+    main_rel = cfg.get("dir", ".agents/adr").strip("/")
+    test_rel = cfg.get("test_dir", ".agents/tests/adr").strip("/")
+    adrs: list[dict] = []
+    if main_rel and (root / main_rel).is_dir():
+        adrs.extend(_collect_adrs_in_dir(root / main_rel, "main"))
+    if test_rel and test_rel != main_rel and (root / test_rel).is_dir():
+        adrs.extend(_collect_adrs_in_dir(root / test_rel, "tests"))
+    return adrs
+
+
 def collect_tests(root: Path, components: list[dict]) -> list[dict]:
-    """按五级递进阶梯汇总全仓测试套件."""
+    """按四盒递进阶梯汇总全仓测试套件."""
     suites: list[dict] = []
     for comp in components:
         for sp in comp["specs"]:
             if sp["test"]:
                 suites.append({
-                    "tier": "组内白盒",
-                    "title": f"{comp['name']} / {sp['name']} 组内测试",
+                    "tier": "组件白盒",
+                    "title": f"{comp['name']} / {sp['name']} 组件白盒",
                     "path": f"src/{comp['name']}/specs/{sp['name']}-test.md",
                     "commands": extract_commands(sp["test"]),
                     "has_regression": "[Regression]" in sp["test"],
                     "raw": sp["test"],
                 })
     candidates = [
-        ("跨组件白盒", "tests/README.md", "跨组件白盒集成测试"),
-        ("常规功能黑盒", ".agents/tests/functional/standard/README.md", "常规功能黑盒测试"),
-        ("破坏性黑盒", ".agents/tests/functional/destructive/README.md", "破坏性功能黑盒测试"),
-        ("性能基准", ".agents/tests/benchmark/README.md", "性能基准测试"),
+        ("常规功能黑盒", [".agents/tests/functional/README.md", ".agents/tests/functional/standard/README.md"], "常规功能黑盒测试"),
+        ("容错稳定性黑盒", [".agents/tests/resilience/README.md", ".agents/tests/functional/destructive/README.md"], "容错与稳定性黑盒测试"),
+        ("性能基准", [".agents/tests/benchmark/README.md"], "性能基准测试"),
     ]
-    for tier, rel_path, default_title in candidates:
-        raw = read_text(root / rel_path)
-        if raw:
-            suites.append({
-                "tier": tier,
-                "title": extract_h1(raw, default_title),
-                "path": rel_path,
-                "commands": extract_commands(raw),
-                "has_regression": "[Regression]" in raw,
-                "raw": raw,
-            })
+    for tier, rel_paths, default_title in candidates:
+        for rel_path in rel_paths:
+            raw = read_text(root / rel_path)
+            if raw:
+                suites.append({
+                    "tier": tier,
+                    "title": extract_h1(raw, default_title),
+                    "path": rel_path,
+                    "commands": extract_commands(raw),
+                    "has_regression": "[Regression]" in raw,
+                    "raw": raw,
+                })
+                break
     return suites
 
 
@@ -255,7 +261,7 @@ def main() -> int:
             "glossary": read_text(root / "GLOSSARY.md"),
         },
         "components": components,
-        "adrs": collect_adrs(root),
+        "adrs": collect_adrs(root, manifest),
         "tests": collect_tests(root, components),
     }
 

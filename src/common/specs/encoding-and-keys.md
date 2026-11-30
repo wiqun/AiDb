@@ -27,11 +27,11 @@ flowchart LR
 
 ```text
 +--------------------+-------------------------+----------------+
-| user_key (N bytes) | !(seq << 8)[0..7] (7B)  | value_type (1B)|
+| user_key (N bytes) | !(seq << 8)[0..7] (7B BE)| value_type (1B)|
 +--------------------+-------------------------+----------------+
 ```
 
-- **排序语义 (`compare_internal_key`)**: 按 `user_key` 字节字典序**升序** -> `sequence` **降序** -> `value_type` **升序**. 相同 `user_key` 下最新版本排在最前.
+- **排序语义 (`compare_internal_key`)**: 8B 序列号与类型后缀按大端字节序 (BE) 编码, 总体按 `user_key` 字节字典序**升序** -> `sequence` **降序** -> `value_type` **升序**. 相同 `user_key` 下最新版本排在最前.
 - **校验约束**: 解码或构造时校验 `encoded.len() >= 8`, `sequence < SEQUENCE_LIMIT`, 以及合法 `ValueType`, 违者返回 `Error::Corruption` 或 `Error::InvalidState`.
 
 ### `Varint` 与 `CRC32C`
@@ -90,23 +90,15 @@ impl<W: LogSink> LogFrameWriter<W> {
     pub fn new(writer: W) -> Self;
     pub fn with_offset(writer: W, initial_offset: u64) -> Self;
     pub fn add_record(&mut self, payload: &[u8]) -> Result<usize>;
-    pub fn block_offset(&self) -> usize;
-    pub fn total_bytes_written(&self) -> u64;
-    pub fn inner(&self) -> &W;
-    pub fn inner_mut(&mut self) -> &mut W;
-    pub fn into_inner(self) -> W;
 }
 
 pub struct LogFrameReader<R: LogSource> { /* 流式重组缓冲区 */ }
 impl<R: LogSource> LogFrameReader<R> {
     pub fn new(reader: R) -> Self;
     pub fn read_record(&mut self) -> Result<ReadFrameOutcome>;
-    pub fn inner(&self) -> &R;
-    pub fn inner_mut(&mut self) -> &mut R;
-    pub fn into_inner(self) -> R;
 }
 ```
 
 - **零适配桥接**: `LogSink` 默认实现覆盖 `Vec<u8>`, `&mut Vec<u8>`, `Box<dyn WritableFile>` 与 `&mut dyn WritableFile`; `LogSource` 默认实现覆盖 `&[u8]`, `Box<dyn SequentialFile>` 与 `&mut dyn SequentialFile`, 使 `wal` 与 `manifest` 无需额外包装即可直连 `FileSystem` 句柄并无损透传 `common::Error`.
-- **输入与输出**: `encode_internal_key_buffered` 在 `user_key.len() + 8 <= 256` 时使用栈缓冲区零堆分配; `LogFrameWriter::add_record` 支持空切片载荷 (`Full` 帧, `length = 0`) 与任意长度大载荷自动跨块分片, 并合并帧头与载荷为单次 `LogSink::write_all` 系统调用 (`<= 4 KiB` 使用栈缓冲, 其余复用内部 `scratch`), 返回本次实际写入物理字节数 (含头部与块尾补零).
+- **输入与输出**: `encode_internal_key_buffered` 在 `user_key.len() + 8 <= 256` 时使用栈缓冲区零堆分配; `LogFrameWriter::add_record` 支持空切片载荷 (`Full` 帧, `length = 0`) 与任意长度大载荷自动跨块分片, 并合并帧头与载荷为单次 `LogSink::write_all` 系统调用 (`<= 4 KiB` 使用栈缓冲, 其余复用内部可重用缓冲), 返回本次实际写入物理字节数 (含头部与块尾补零).
 - **边界与异常处理**: `LogFrameReader` 仅在读取到物理 EOF 且存在未闭合分片或尾部零块时返回 `TruncatedTail { valid_offset }`, 供上层据此执行 `truncate(valid_offset)` 自愈; 其余所有非 EOF 位置异常一律返回 `Error::Corruption`.

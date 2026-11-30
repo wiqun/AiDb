@@ -30,7 +30,7 @@ reason:
    - **执行顺序**: 归并期先执行 `MergeOperator` 折叠, 再对产出的最终 `Put` 调用 `CompactionFilter::filter_with_reader`; `CompactionRemovalListener` 严格在 `SuperVersion` 原子安装**之后**后置回调, 确保监听器点查看到最新视图.
 3. **四维梯度 Write Stall 与平滑背压**:
    - 监控 4 维压力: 不可变 `MemTable` 数量上限, `WriteBufferManager` 全局内存上限, `L0` 文件数 `slowdown` / `stop` 阈值, `pending_compaction_bytes` 软/硬上限;
-   - `Delayed` 阶段采用基于写入字节率的**平滑令牌桶限速**替代固定长睡眠; `Stopped` 阶段阻塞在 `Condvar` 上由 Flush/Compaction 完成事件即时唤醒, 废除 `10 ms` 轮询;
+   - `Delay` 阶段采用基于写入字节率的**平滑令牌桶限速**替代固定长睡眠; `Stop` 阶段阻塞在 `Condvar` 上由 Flush/Compaction 完成事件即时唤醒, 废除 `10 ms` 轮询;
    - `WriteOptions` 提供 `no_slowdown: bool`: 开启后遭遇任何停顿条件时立即返回 `Error::Busy`, 允许上层异步调用方显式退避而不阻塞宿主线程.
 
 ## 3. 否决的备选方案

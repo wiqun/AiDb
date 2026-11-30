@@ -153,6 +153,7 @@ fn build_db_opts(cfg: &EngineConfig, cache: &Cache, wbm: Option<&WriteBufferMana
     opts.set_max_background_jobs(
         (cfg.max_background_flushes + cfg.max_background_compactions) as i32,
     );
+    opts.set_use_fsync(false);
     opts.set_wal_recovery_mode(rocksdb::DBRecoveryMode::TolerateCorruptedTailRecords);
     opts.enable_statistics();
     opts
@@ -314,12 +315,11 @@ impl KvEngine for RocksDbAdapter {
             None => (Cache::new_lru_cache(db_cfg.block_cache_capacity), None),
         };
         let mut db_opts = build_db_opts(db_cfg, &cache, wbm.as_ref());
-        let db_exists = path.join("CURRENT").exists();
-        if !db_exists && db_cfg.create_if_missing {
+        if !path.join("CURRENT").exists() && db_cfg.create_if_missing {
             db_opts.create_missing_column_families(true);
         }
         let mut cf_configs = HashMap::new();
-        let descriptors: Vec<ColumnFamilyDescriptor> = cfs
+        let descriptors: Vec<_> = cfs
             .into_iter()
             .map(|spec| {
                 let opts = build_cf_opts(
@@ -333,10 +333,14 @@ impl KvEngine for RocksDbAdapter {
                 ColumnFamilyDescriptor::new(spec.name, opts)
             })
             .collect();
-
         let db = Rdb::open_cf_descriptors(&db_opts, path, descriptors).map_err(map_kind_err)?;
+        let suffix = if cfg!(target_os = "macos") {
+            "; macOS sync=true caveat: librocksdb-sys lacks HAVE_FULLFSYNC (fdatasync vs Rust F_FULLFSYNC)"
+        } else {
+            ""
+        };
         let notes = format!(
-            "RocksDB: LRU BlockCache={}B (crate default high_pri), block_size={}B, compression={:?}, bloom_fp={}",
+            "RocksDB: LRU BlockCache={}B (crate default high_pri), block_size={}B, compression={:?}, bloom_fp={}{suffix}",
             db_cfg.block_cache_capacity,
             db_cfg.block_size,
             db_cfg.compression,
@@ -606,7 +610,8 @@ impl KvEngine for RocksDbAdapter {
         let hits = self.db_opts.get_ticker_count(Ticker::BlockCacheHit);
         let misses = self.db_opts.get_ticker_count(Ticker::BlockCacheMiss);
         let compact_written = self.db_opts.get_ticker_count(Ticker::CompactWriteBytes);
-        let stall_us = self.db_opts.get_ticker_count(Ticker::StallMicros);
+        let wal_written = self.db_opts.get_ticker_count(Ticker::WalFileBytes);
+        let flush_written = self.db_opts.get_ticker_count(Ticker::FlushWriteBytes);
         let _ = map_err;
         EngineStatsSnapshot {
             block_cache_hits: hits,
@@ -624,8 +629,10 @@ impl KvEngine for RocksDbAdapter {
                 self.db_opts.get_ticker_count(Ticker::BlockCacheDataMiss),
             ),
             compaction_written_bytes: compact_written,
+            wal_written_bytes: wal_written,
+            flush_written_bytes: flush_written,
             tombstone_compactions: None,
-            write_stall_rejects: stall_us,
+            write_stall_rejects: None,
         }
     }
 

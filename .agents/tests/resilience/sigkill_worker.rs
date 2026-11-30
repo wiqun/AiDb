@@ -8,20 +8,33 @@ use std::path::PathBuf;
 use aidb_blackbox_tests::adapter::AiDbAdapter;
 #[cfg(feature = "rocksdb-backend")]
 use aidb_blackbox_tests::adapter::RocksDbAdapter;
-use aidb_blackbox_tests::contract::{ContractWriteOptions, EngineConfig, KvEngine};
+use aidb_blackbox_tests::contract::{
+    ContractWriteBatch, ContractWriteOptions, EngineConfig, KvEngine,
+};
+
+fn write_volatile_traffic<E: KvEngine>(db: &E, seq: u64, async_wo: &ContractWriteOptions) {
+    let mut batch = ContractWriteBatch::new();
+    let bval = format!("bv_{seq:08}");
+    batch.put(format!("batch_a_{seq:08}").as_bytes(), bval.as_bytes());
+    batch.put(format!("batch_b_{seq:08}").as_bytes(), bval.as_bytes());
+    db.write(async_wo, batch).expect("worker async batch");
+    for sub in 0..4u64 {
+        let ak = format!("async_k_{seq:08}_{sub}");
+        db.put(async_wo, ak.as_bytes(), b"volatile_tail")
+            .expect("worker async put");
+    }
+}
 
 fn run_worker<E: KvEngine>(db_dir: &std::path::Path, ack_path: &std::path::Path) {
     let mut cfg = EngineConfig::for_testing();
     cfg.write_buffer_size = 256 * 1024;
     let db = E::open(db_dir, &cfg).expect("worker open db");
-
     let ack_file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(ack_path)
         .expect("open ack log");
     let mut ack_writer = BufWriter::new(ack_file);
-
     let sync_wo = ContractWriteOptions {
         sync: true,
         ..Default::default()
@@ -30,25 +43,18 @@ fn run_worker<E: KvEngine>(db_dir: &std::path::Path, ack_path: &std::path::Path)
         sync: false,
         ..Default::default()
     };
-
-    let mut seq = 0u64;
-    let mut ready_sent = false;
+    let (mut seq, mut ready_sent) = (0u64, false);
     loop {
-        let key = format!("sync_k_{seq:08}");
-        let val = format!("sync_v_{seq:08}_payload");
+        let (key, val) = (
+            format!("sync_k_{seq:08}"),
+            format!("sync_v_{seq:08}_payload"),
+        );
         db.put(&sync_wo, key.as_bytes(), val.as_bytes())
             .expect("worker sync put");
         writeln!(ack_writer, "{key}\t{val}").expect("write ack");
         ack_writer.flush().expect("flush ack");
         ack_writer.get_ref().sync_all().expect("sync ack");
-
-        // 穿插非同步写入以制造崩溃瞬间未刷盘尾部流量
-        for sub in 0..4u64 {
-            let ak = format!("async_k_{seq:08}_{sub}");
-            db.put(&async_wo, ak.as_bytes(), b"volatile_tail")
-                .expect("worker async put");
-        }
-
+        write_volatile_traffic(&db, seq, &async_wo);
         seq += 1;
         if !ready_sent && seq >= 30 {
             println!("READY");
