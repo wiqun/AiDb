@@ -204,23 +204,21 @@ def collect_tests(root: Path, components: list[dict]) -> list[dict]:
                     "raw": sp["test"],
                 })
     candidates = [
-        ("常规功能黑盒", [".agents/tests/functional/README.md", ".agents/tests/functional/standard/README.md"], "常规功能黑盒测试"),
-        ("容错稳定性黑盒", [".agents/tests/resilience/README.md", ".agents/tests/functional/destructive/README.md"], "容错与稳定性黑盒测试"),
-        ("性能基准", [".agents/tests/benchmark/README.md"], "性能基准测试"),
+        ("常规功能黑盒", ".agents/tests/functional/README.md", "常规功能黑盒测试"),
+        ("容错稳定性黑盒", ".agents/tests/resilience/README.md", "容错与稳定性黑盒测试"),
+        ("性能基准", ".agents/tests/benchmark/README.md", "性能基准测试"),
     ]
-    for tier, rel_paths, default_title in candidates:
-        for rel_path in rel_paths:
-            raw = read_text(root / rel_path)
-            if raw:
-                suites.append({
-                    "tier": tier,
-                    "title": extract_h1(raw, default_title),
-                    "path": rel_path,
-                    "commands": extract_commands(raw),
-                    "has_regression": "[Regression]" in raw,
-                    "raw": raw,
-                })
-                break
+    for tier, rel_path, default_title in candidates:
+        raw = read_text(root / rel_path)
+        if raw:
+            suites.append({
+                "tier": tier,
+                "title": extract_h1(raw, default_title),
+                "path": rel_path,
+                "commands": extract_commands(raw),
+                "has_regression": "[Regression]" in raw,
+                "raw": raw,
+            })
     return suites
 
 

@@ -4,12 +4,19 @@
     "GLOSSARY.md": 300,
     "ARCHITECTURE.md": 300,
     "ROADMAP.md": 300,
+    "AGENTS.md": 300,
     "src/*/README.md": 300,
     ".agents/tests/README.md": 300
   },
   "diagram_max_nodes": 15,
   "ignore_dirs": [
     "issues"
+  ],
+  "forbidden_paths": [
+    "docs/adr",
+    "docs/agents",
+    "GLOSSARY-MAP.md",
+    "CODING_STANDARDS.md"
   ],
   "adr": {
     "dir": ".agents/adr",

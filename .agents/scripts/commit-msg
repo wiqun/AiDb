@@ -26,7 +26,7 @@ def main() -> int:
     subject = lines[0]
     if not PATTERN.match(subject):
         print("ERROR: 提交说明不符合 Conventional Commits 规范.", file=sys.stderr)
-        print("格式要求: <type>(<scope>): <中文或英文简述>", file=sys.stderr)
+        print("格式要求: <type>(<scope>): <中文描述>", file=sys.stderr)
         print("允许的 type: feat, fix, refactor, test, docs, chore, perf, style, ci", file=sys.stderr)
         print(f"当前提交首行: {subject}", file=sys.stderr)
         return 1

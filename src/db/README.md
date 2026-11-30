@@ -24,6 +24,6 @@
 ## 4. 关联决策与详细契约导航
 
 - 关联决策: [ADR-0001](../../.agents/adr/0001-layered-dag-and-public-api.md), [ADR-0002](../../.agents/adr/0002-multi-instance-and-column-family.md), [ADR-0003](../../.agents/adr/0003-wal-batch-framing-and-recovery.md), [ADR-0005](../../.agents/adr/0005-manifest-batch-atomic-versioning.md), [ADR-0006](../../.agents/adr/0006-superversion-cache-and-group-commit.md), [ADR-0007](../../.agents/adr/0007-compaction-merge-and-write-stall.md), [ADR-0008](../../.agents/adr/0008-sst-reader-cache-and-deferred-file-gc.md), [ADR-0009](../../.agents/adr/0009-adaptive-write-thread-and-nonblocking-write-path.md).
-- 无锁读视图与读路径规约: [specs/superversion-and-read-path.md](./specs/superversion-and-read-path.md) | 对应组内测试: [specs/superversion-and-read-path-test.md](./specs/superversion-and-read-path-test.md)
-- 写入管线与四维背压规约: [specs/write-pipeline-and-stall.md](./specs/write-pipeline-and-stall.md) | 对应组内测试: [specs/write-pipeline-and-stall-test.md](./specs/write-pipeline-and-stall-test.md)
-- 生命周期, 后台与运维规约: [specs/lifecycle-bg-and-ops.md](./specs/lifecycle-bg-and-ops.md) | 对应组内测试: [specs/lifecycle-bg-and-ops-test.md](./specs/lifecycle-bg-and-ops-test.md)
+- 无锁读视图与读路径规约: [specs/superversion-and-read-path.md](./specs/superversion-and-read-path.md) | 对应组件白盒: [specs/superversion-and-read-path-test.md](./specs/superversion-and-read-path-test.md)
+- 写入管线与四维背压规约: [specs/write-pipeline-and-stall.md](./specs/write-pipeline-and-stall.md) | 对应组件白盒: [specs/write-pipeline-and-stall-test.md](./specs/write-pipeline-and-stall-test.md)
+- 生命周期, 后台与运维规约: [specs/lifecycle-bg-and-ops.md](./specs/lifecycle-bg-and-ops.md) | 对应组件白盒: [specs/lifecycle-bg-and-ops-test.md](./specs/lifecycle-bg-and-ops-test.md)

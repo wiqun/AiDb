@@ -24,5 +24,5 @@
 ## 4. 关联决策与详细契约导航
 
 - 关联决策: [ADR-0002](../../.agents/adr/0002-multi-instance-and-column-family.md), [ADR-0005](../../.agents/adr/0005-manifest-batch-atomic-versioning.md), [ADR-0009](../../.agents/adr/0009-adaptive-write-thread-and-nonblocking-write-path.md).
-- 多列族版本模型与增量编辑规约: [specs/version-and-edit.md](./specs/version-and-edit.md) | 对应组内测试: [specs/version-and-edit-test.md](./specs/version-and-edit-test.md)
-- 版本集合持久化, 合并提交与原子轮转规约: [specs/version-set-and-rotation.md](./specs/version-set-and-rotation.md) | 对应组内测试: [specs/version-set-and-rotation-test.md](./specs/version-set-and-rotation-test.md)
+- 多列族版本模型与增量编辑规约: [specs/version-and-edit.md](./specs/version-and-edit.md) | 对应组件白盒: [specs/version-and-edit-test.md](./specs/version-and-edit-test.md)
+- 版本集合持久化, 合并提交与原子轮转规约: [specs/version-set-and-rotation.md](./specs/version-set-and-rotation.md) | 对应组件白盒: [specs/version-set-and-rotation-test.md](./specs/version-set-and-rotation-test.md)
