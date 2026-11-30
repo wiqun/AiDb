@@ -2,13 +2,13 @@
 status: Accepted
 date: 2026-11-26
 components: [tests]
-related: [0008-user-storage-contract]
+related: [0001-user-storage-contract]
 supersedes:
 superseded_by:
 reason:
 ---
 
-# ADR-0009: 性能基准公平对齐口径与自定义运行器选型
+# ADR-0002: 性能基准公平对齐口径与自定义运行器选型
 
 ## 1. 问题与背景
 

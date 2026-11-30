@@ -5,7 +5,7 @@
 ## 1. 职责边界
 
 - **做什么**:
-  - 提供分片并发, 分级防扫描污染的 `BlockCache` (64 分片, 实例级 `namespace_id`, High-Pri Pool 优先驻留 Index/Filter/RangeDel 并支持 `PinGuard` 保护, Data Pool 采用 Midpoint Insertion 冷热双段真实 O(1) LRU);
+  - 提供分片并发, 分级防扫描污染的 `BlockCache` (64 分片, 实例级 `namespace_id`, High-Pri Pool 优先驻留 Index/Filter/RangeTombstone 并支持 `PinGuard` 保护, Data Pool 采用 Midpoint Insertion 冷热双段真实 O(1) LRU);
   - 提供锁外打开, 容量有界的 `TableCache`, 缓存 `Arc<dyn RandomAccessFile>` 句柄;
   - 提供全无锁双水位 `WriteBufferManager`, 支持跨 `ColumnFamily` 或跨 `DB` 实例统计写缓冲内存占用并触发刷盘与写停顿背压信号;
   - 支持通过 `Arc` 显式注入实现多实例共享或隔离.

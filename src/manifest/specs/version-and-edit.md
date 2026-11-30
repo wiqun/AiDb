@@ -58,16 +58,12 @@ impl FileMetaData {
 
 impl Version {
     pub fn new(max_levels: usize) -> Self;
-    pub fn max_levels(&self) -> usize;
     pub fn level(&self, level: usize) -> &[Arc<FileMetaData>];
     pub fn apply_edits(
         &self,
         adds: &[(usize, Arc<FileMetaData>)],
         deletes: &[(usize, u64)],
     ) -> Result<Self>;
-    pub fn num_files(&self) -> usize;
-    pub fn total_size(&self) -> u64;
-    pub fn contains_file(&self, file_number: u64) -> bool;
 }
 
 impl VersionEdit {

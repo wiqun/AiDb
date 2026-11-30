@@ -25,15 +25,15 @@ path = "src/lib.rs"
 
 [[bin]]
 name = "sigkill_worker"
-path = "functional/destructive/sigkill_worker.rs"
+path = "resilience/sigkill_worker.rs"
 
 [[test]]
-name = "standard"
-path = "functional/standard/mod.rs"
+name = "functional"
+path = "functional/mod.rs"
 
 [[test]]
-name = "destructive"
-path = "functional/destructive/mod.rs"
+name = "resilience"
+path = "resilience/mod.rs"
 
 [[bench]]
 name = "suite"

@@ -427,11 +427,24 @@ pub struct EngineStatsSnapshot {
     pub block_cache_data_hits: Option<u64>,
     pub block_cache_data_misses: Option<u64>,
     pub compaction_written_bytes: u64,
+    pub wal_written_bytes: u64,
+    pub flush_written_bytes: u64,
     pub tombstone_compactions: Option<u64>,
-    pub write_stall_rejects: u64,
+    pub write_stall_rejects: Option<u64>,
 }
 
 impl EngineStatsSnapshot {
+    pub fn total_written_bytes(&self, prev: &Self) -> u64 {
+        self.wal_written_bytes
+            .saturating_sub(prev.wal_written_bytes)
+            + self
+                .flush_written_bytes
+                .saturating_sub(prev.flush_written_bytes)
+            + self
+                .compaction_written_bytes
+                .saturating_sub(prev.compaction_written_bytes)
+    }
+
     pub fn total_hit_rate(&self, prev: &Self) -> f64 {
         let hits = self.block_cache_hits.saturating_sub(prev.block_cache_hits);
         let misses = self

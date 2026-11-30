@@ -12,11 +12,11 @@ reason:
 
 ## 1. 问题与背景
 
-`aidb-origin` 在并发控制与缓存层存在四项深层隐患:
-1. 读路径拆分持有 5 把 `RwLock` (`memtable`, `immutable_memtables`, `sstables`, `sst_range_tombstones`, `version_set`), 且 `get()` 取已分配 `sequence` 而 `scan()`/`snapshot()` 取 `committed_sequence`, 存在视图撕裂与读未提交数据的风险;
-2. `WriteThread` 依赖裸指针 `*mut Writer` 与 `unsafe impl Send/Sync`, 违反全仓 Safe Rust 红线;
-3. 单池 LRU `BlockCache` 极易被上层大范围扫描 (`ZRANGEBYSCORE` 等) 与 `1.5 MiB` 状态表大块读取冲刷, 挤出热点索引与点查块;
-4. `RowCache` 在多 CF, `DeleteRange`, `MergeOperator` 与 `Snapshot` 语义下难以做到 O(1) 精准失效, 分散宝贵内存预算; 后台线程依赖固定 `500 ms` 轮询导致唤醒延迟.
+在高并发读写混合与大范围扫描负载下, 并发控制与缓存层若采用以下常见做法会引入深层隐患:
+1. 读路径拆分持有多把独立 `RwLock` (`memtable`, `immutable_memtables`, `sstables`, `range_tombstones`, `version_set`), 且点查与扫描/快照采用不一致的序列号上界 (`allocated` vs `committed`), 存在视图撕裂与读未提交数据的风险;
+2. 写入协调队列依赖栈上裸指针与 `unsafe impl Send/Sync` 串联等待者, 违反全仓 Safe Rust 红线并放大生命周期维护风险;
+3. 单池 LRU `BlockCache` 极易被上层大范围扫描与大块读取冲刷, 挤出热点索引与点查块;
+4. 独立 `RowCache` 在多 CF, `DeleteRange`, `MergeOperator` 与 `Snapshot` 语义下难以做到 O(1) 精准失效并分散宝贵内存预算; 后台线程依赖固定 `500 ms` 轮询则会导致唤醒延迟.
 
 ## 2. 最终决策
 
@@ -25,7 +25,7 @@ reason:
    - 全部读入口 (`get`, `get_pinned`, `multi_get`, `key_exists`, `DBIterator`, `Snapshot`) **零大锁**: 一次原子 load 获取 `SuperVersion` 守卫并统一以 `committed_sequence.load(Acquire)` 为可见上界; 仅在释放/替换旧 `SuperVersion` 时延迟回收不再被引用的 `MemTable` 与 SST.
 2. **统一分级防扫描污染 `BlockCache`, 彻底移除 `RowCache`**:
    - 移除 `RowCache`, 将全部缓存内存集中于 32 或 64 分片并发 `BlockCache`, 使用实例内分配的 `(cache_namespace_id, file_number, block_offset)` 作为键;
-   - 每个分片按 `high_pri_pool_ratio` (默认 `0.25`) 划分为 **High-Pri Pool** (Index / Filter / RangeDel 块优先准入并支持 `PinGuard` 保护) 与 **Data Pool** (采用 Midpoint Insertion 冷热双段 LRU: 新块进冷段头部, 二次命中才晋升热段, 一次扫描块在冷段快速驱逐而不冲刷热块);
+   - 每个分片按 `high_pri_pool_ratio` (默认 `0.25`) 划分为 **High-Pri Pool** (Index / Filter / RangeTombstone 块优先准入并支持 `PinGuard` 保护) 与 **Data Pool** (采用 Midpoint Insertion 冷热双段 LRU: 新块进冷段头部, 二次命中才晋升热段, 一次扫描块在冷段快速驱逐而不冲刷热块);
    - 支持 `ReadOptions::fill_cache = false` (Compaction 读默认不填缓存).
 3. **纯 Safe Rust `WriteThread` Group Commit 写入管线**:
    - 写线程通过安全协作队列 (`Mutex<VecDeque<Arc<WriteSlot>>>` + `Condvar`, 零裸指针) 加入 `WriteGroup`;

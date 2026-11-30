@@ -1,6 +1,6 @@
-# 归并执行, 合并算子与过滤契约
+# compaction: 归并执行, 合并算子与过滤规约
 
-定义 `LevelConcatIterator` / `MergingIterator` 多路归并, `KeyMergeProcessor` 快照安全状态机与 `CompactionJob` 并行落盘及故障清理契约.
+定义 `LevelConcatIterator` / `MergingIterator` 多路归并, `KeyMergeProcessor` 快照安全状态机与 `CompactionJob` 并行落盘及故障清理契约. 对应测试见 [job-merge-and-filter-test.md](./job-merge-and-filter-test.md).
 
 ## 1. 多路归并迭代器
 
@@ -12,7 +12,7 @@
 ```mermaid
 flowchart LR
   In["同一 user_key 版本流 (seq DESC)"] --> Stripe["按 snapshots 划分可见分段"]
-  Stripe --> RDel{"同段 RangeDel 覆盖"}
+  Stripe --> RDel{"同段 RangeTombstone 覆盖"}
   RDel -->|是| Shadow["视为基底 Delete, 停止同段更旧版本"]
   RDel -->|否| Kind{"类型Put / Delete / Merge"}
   Kind -->|Merge| Acc["累积操作数并在遇基底或段末折叠"]
@@ -27,7 +27,7 @@ flowchart LR
 - **`MergeOperator` 折叠契约**:
   - 归并产出顺序为新到旧 (`seq DESC`), 传给 `full_merge` / `partial_merge` 的 `operands` **必须反转为从旧到新** (`seq ASC`).
   - 遇同段 `Put` 基底 -> `full_merge(key, Some(base_val), ops)` -> 输出 `Put` 或 `Delete`;
-  - 遇同段 `Delete` / 同段 `RangeDel` -> `full_merge(key, None, ops)`;
+  - 遇同段 `Delete` / 同段 `RangeTombstone` -> `full_merge(key, None, ops)`;
   - 抵达段末无基底: 若处于最底层且该 `user_key` 后续不再有任何更旧版本, 执行 `full_merge(key, None, ops)`; 否则若 `ops.len() >= 2` 调用 `partial_merge(key, ops)` 合并为单条 `Merge`, 未支持时原样保留.
 - **`CompactionFilter` 与防僵尸复活**:
   - 严格在 `MergeOperator` 折叠之后, 对最终产出的 `Put` 调用 `filter_with_reader(output_level, user_key, val, reader)`.

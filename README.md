@@ -2,23 +2,12 @@
 
 纯同步, 零运行时耦合的 Rust 嵌入式 LSM-Tree 存储引擎, 专为持久化键值存储与上层分布式数据库内核构建.
 
-## 核心设计立场
+## 核心特性
 
-- **纯同步内核, 零 `tokio` 依赖**: 公开 API (`get`, `put`, `write_batch`, `scan`) 全部同步执行, 避免 `async` 染色与微秒级缓存命中的调度开销; 后台 `Flush` 与 `Compaction` 运行在独立可控的 OS 线程池.
-- **读无大锁, 写有流水线**: 读路径基于不可变视图 (`SuperVersion` / `Snapshot`) 最小化锁竞争; 写路径通过 Group Commit 与批写聚合降低 `WAL` 刷盘放大.
-- **多实例与列族隔离**: 不使用全局可变单例, 支持同进程运行多个独立 `DB` 实例或多个 `ColumnFamily`, 使业务数据, 元数据与上层共识日志按工作负载隔离 `BlockCache` 与刷盘策略.
-- **完整性优先, 零历史包袱**: `WAL` 与 `SSTable` 块级强 Checksum, `Manifest` 原子持久化; 从零设计落盘格式与 Rust API, 不兼容旧版本格式, 命名不带历史版本号后缀.
-
-## 架构分层
-
-```mermaid
-flowchart LR
-    API["DB / ColumnFamily / WriteBatch / Snapshot"] --> WAL["WAL 顺序写"]
-    API --> MEM["MemTable 内存表"]
-    MEM --> COMP["后台 Flush 与 Compaction 线程池"]
-    COMP --> SST["SSTable 不可变分层文件"]
-    COMP --> MAN["Manifest 原子版本元数据"]
-```
+- **纯同步内核, 零异步运行时依赖**: 全部读写, 原子写批, 范围删除, 合并写与双向扫描均同步执行; 后台 `Flush` 与 `Compaction` 运行在独立可控的 OS 线程池.
+- **无大锁读与流水线写**: 读路径基于不可变 `SuperVersion` / `Snapshot` 视图与 `BlockCache` / `SstReaderCache` 分级缓存; 写路径通过纯 Safe Rust `WriteThread` 组提交与四维 `WriteStall` 平滑背压降低 `WAL` 刷盘放大.
+- **多实例与列族隔离**: 零全局可变单例, 支持同进程多独立 `DB` 实例与动态 `ColumnFamily`, 按工作负载独立配置与隔离资源配额.
+- **完整扩展与运维原语**: 原生支持 `MergeOperator`, `CompactionFilter`, `CompactionRemovalListener`, 目录级 `Checkpoint`, 外部静态表离线导入与按层压缩 (内置 `Lz4`/`Snappy`, 可选 `zstd` feature), `WAL`/`SSTable` 块级校验与 `Manifest` 原子持久化.
 
 ## 明确不做什么
 
@@ -38,10 +27,10 @@ flowchart LR
 
 ```sh
 cargo build --release
-cargo test
+cargo test --all-features
 ```
 
-## 文档导航
+## 架构目录导航
 
 - 仓级工程红线与常用命令: [AGENTS.md](./AGENTS.md)
 - 领域术语词典: [GLOSSARY.md](./GLOSSARY.md)

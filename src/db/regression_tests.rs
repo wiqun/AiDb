@@ -43,8 +43,9 @@ fn all_sst_files(ver: &crate::manifest::Version) -> Vec<u64> {
     out
 }
 
+/// `[Regression]`: 迭代器持有期间阻止过时 SST 物理删除直至 Drop.
 #[test]
-fn regression_bug_04_iterator_pins_obsolete_sst_until_drop() {
+fn iterator_pins_obsolete_sst_until_drop() {
     let dir = TempDir::new().expect("tempdir");
     let db = open_test_db(dir.path());
     let wo = WriteOptions::default();
@@ -105,8 +106,9 @@ fn regression_bug_04_iterator_pins_obsolete_sst_until_drop() {
     }
 }
 
+/// `[Regression]`: FileDeletionGuard 与删列族期间保护在途读视图引用的过时 SST.
 #[test]
-fn regression_bug_04_guard_and_drop_cf_pin_obsolete_sst() {
+fn guard_and_drop_cf_pin_obsolete_sst() {
     let dir = TempDir::new().expect("tempdir");
     let db = open_test_db(dir.path());
     let wo = WriteOptions::default();

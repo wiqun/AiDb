@@ -1,6 +1,6 @@
-# 格式与块级存储契约
+# sstable: 格式与块级存储规约
 
-定义 `sstable` 的物理文件布局, 统一 5B Trailer 与按层压缩策略, 前缀压缩 `DataBlock` (含可选块内 Hash Index), 最短分隔键 `IndexBlock`, 64B Cache-line `BlockedBloomFilterPolicy`, `RangeDel` 与 `SstProperties` 元数据编码.
+定义 `sstable` 的物理文件布局, 统一 5B Trailer 与按层压缩策略, 前缀压缩 `DataBlock` (含可选块内 Hash Index), 最短分隔键 `IndexBlock`, 64B Cache-line `BlockedBloomFilterPolicy`, `RangeTombstone` 与 `SstProperties` 元数据编码. 对应测试见 [format-and-block-test.md](./format-and-block-test.md).
 
 ## 1. 文件物理布局与 48B Footer
 
@@ -8,7 +8,7 @@ SST 文件自低偏移向高偏移依次布局为:
 
 ```mermaid
 flowchart LR
-  Data["Data Blocks"] --> Meta["Meta Blocks (Filter / RangeDel / Properties)"]
+  Data["Data Blocks"] --> Meta["Meta Blocks (Filter / RangeTombstone / Properties)"]
   Meta --> MetaIdx["MetaIndex Block"]
   MetaIdx --> Index["Index Block"]
   Index --> Footer["48B Footer (Magic + CRC32C)"]
@@ -16,10 +16,9 @@ flowchart LR
 
 - `BlockHandle { offset: u64, size: u64 }`: 仅记录逻辑块载荷长度 `size`, 不包含块尾 5B Trailer; 物理占用的总字节数为 `size + 5`. 编解码采用 `varint64(offset) + varint64(size)`.
 - `Footer` (固定 48 字节, `FOOTER_ENCODED_LENGTH = 48`):
-  - `[0..20]`: `metaindex_handle` (`BlockHandle` varint 编码);
-  - `[20..40]`: `index_handle` (`BlockHandle` varint 编码), 不足部分补 `0x00`;
-  - `[40..44]`: `masked_crc32c(&buf[0..40])` (4B little-endian);
-  - `[44..52]`? 不, 48B 布局为: `[0..36]` 存放 `metaindex_handle` + `index_handle` 及其 zero-padding (`36B`, 足够容纳两个最大 20B varint 句柄), `[36..40]` 存放 `masked_crc32c(&buf[0..36])` (4B LE), `[40..48]` 存放 8B Magic `b"AIDBSST1"` (`0x3154_5353_4244_4941` LE).
+  - `[0..36]`: 连续编码 `metaindex_handle` 与 `index_handle` (`BlockHandle` varint 编码) 及其 zero-padding (`36B`, 足够容纳两个最大 20B varint 句柄);
+  - `[36..40]`: `masked_crc32c(&buf[0..36])` (4B little-endian);
+  - `[40..48]`: 8B Magic `b"AIDBSST1"` (`0x3154_5353_4244_4941` LE).
   - 读取校验顺序: 确认文件长度 `>= 48`, 校验末尾 8B Magic, 校验 `[36..40]` CRC32C, 再解码两个 `BlockHandle`.
 
 ## 2. 统一 5B Trailer 与块级压缩
@@ -48,11 +47,11 @@ flowchart LR
 
 ## 4. IndexBlock, FilterPolicy 与元数据块
 
-- **IndexBlock**: 每条索引记录以当前 `DataBlock` 的 `last_key` 与下一 `DataBlock` 的 `first_key` 构造 `find_shortest_separator` 作为键, 值为 `BlockHandle` 编码. 最后一块使用 `find_short_successor`. 分隔键保留完整 `InternalKey` 结构 (`user_key` 缩短 + `u64::MAX` 序列标签, 不丢失边界语义).
+- **IndexBlock**: 每条索引记录以当前 `DataBlock` 的 `last_key` 与下一 `DataBlock` 的 `first_key` 构造 `find_shortest_separator` 作为键, 值为 `BlockHandle` 编码. 最后一块使用 `find_short_successor`. 分隔键保留完整 `InternalKey` 结构 (`user_key` 缩短 + `MAX_SEQUENCE` (`(1 << 56) - 1`) 与 `ValueType::Put` 序列标签, 不丢失边界语义).
 - **FilterPolicy 与 BlockedBloomFilterPolicy**:
   - `FilterPolicy` trait 定义 `name(&self) -> &str`, `create_filter(&self, user_keys: &[&[u8]]) -> Vec<u8>`, `key_may_match(&self, user_key: &[u8], filter: &[u8]) -> bool`.
-  - `BlockedBloomFilterPolicy`: 按 64B (512-bit) cache-line 分块, 默认 `bits_per_key = 10` (`num_probes = 6`). 通过一次 double-hashing 选定单个 64B block, 全部探测位均落在同一 cache-line 内. 尾字节记录 `num_probes` (`1..=30`) 与块数信息.
+  - `BlockedBloomFilterPolicy`: 按 64B (512-bit) cache-line 分块, 默认 `bits_per_key = 10` (`num_probes = 6`). 通过一次 double-hashing 选定单个 64B block, 全部探测位均落在同一 cache-line 内. 尾字节记录 `num_probes` (`1..=30`), 块数由 `(filter.len() - 1) / 64` 推导.
 - **MetaIndexBlock & 元数据块**:
   - Filter 块键名: `"filter.<policy_name>"`, 如 `"filter.aidb.BlockedBloom"`.
-  - RangeDel 块键名: `"aidb.range_del"`, 顺序编码若干 `(start_user_key, end_user_key, sequence)` `RangeTombstone`.
+  - `RangeTombstone` 块键名: `"aidb.range_del"`, 顺序编码若干 `(start_user_key, end_user_key, sequence)` `RangeTombstone`.
   - Properties 块键名: `"aidb.properties"`, 编码 `SstProperties` (`cf_id`, `num_entries`, `num_deletions`, `num_merges`, `num_range_deletions`, `raw_key_size`, `raw_value_size`, `data_size`, `index_size`, `filter_size`, `creation_time`, `oldest_key_time`, `smallest_seqno`, `largest_seqno`, `filter_policy_name`, `compression_name`).

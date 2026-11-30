@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-//! 第 2 级破坏性与并发一致性黑盒测试套件入口 (`AiDb` + `RocksDB` 同码验收).
+//! 第 2 级容错与稳定性黑盒测试套件入口 (`AiDb` + `RocksDB` 同码验收).
 
-macro_rules! dual_destructive_test {
+macro_rules! dual_resilience_test {
     ($name:ident) => {
         mod $name {
             use aidb_blackbox_tests::adapter::AiDbAdapter;

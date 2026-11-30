@@ -69,7 +69,7 @@ pub enum CompressionType {
 | `max_manifest_size` | `usize` | `64 MiB` | `MANIFEST` 轮转阈值, 必须 `>= 64 KiB` |
 | `max_background_flushes` | `usize` | `2` | 默认独立 Flush 线程数, 必须 `>= 1` |
 | `max_background_compactions` | `usize` | `4` | 默认独立 Compaction 线程数, 必须 `>= 1` |
-| `delayed_write_rate_bytes_per_sec` | `u64` | `16 MiB` | `WriteStall::Delayed` 令牌桶基准速率, 必须 `> 0` |
+| `delayed_write_rate_bytes_per_sec` | `u64` | `16 MiB` | `WriteStall` `Delay` 阶段令牌桶基准速率, 必须 `> 0` |
 | `fs` | `Option<Arc<dyn FileSystem>>` | `None` | 为 `None` 时默认构造 `PosixFs` |
 | `statistics` | `Option<Arc<Statistics>>` | `None` | 为 `None` 时按实例自动创建 |
 

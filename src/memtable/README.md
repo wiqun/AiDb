@@ -5,7 +5,7 @@
 ## 1. 职责边界
 
 - **做什么**:
-  - 提供基于 `crossbeam_skiplist` 的并发无锁 `MemTable`, 支持点写 (`Put`, `Delete`, `Merge`), 零堆分配 `MemKeyLike` 点查 (`MemLookup`) 与双向迭代 (`MemTableIterator`);
+  - 提供纯 Safe Rust 并发无锁有序 `MemTable`, 支持点写 (`Put`, `Delete`, `Merge`), 零堆分配点查 (`MemLookup`) 与双向迭代 (`MemTableIterator`);
   - 提供零拷贝冻结视图 `ImmutableMemTable`, 共享底层跳表并将内存 `RangeTombstone` 编译为 `FragmentedRangeTombstones`;
   - 精确追踪近似内存字节占用与序列号水位, 每次写入返回增量字节由上层联动 `WriteBufferManager`.
 - **不做什么**:
@@ -22,6 +22,6 @@
 
 ## 4. 关联决策与详细契约导航
 
-- 关联决策: [ADR-0002](../../.agents/adr/0002-multi-instance-and-column-family.md), [ADR-0006](../../.agents/adr/0006-superversion-cache-and-group-commit.md).
+- 关联决策: [ADR-0002](../../.agents/adr/0002-multi-instance-and-column-family.md), [ADR-0006](../../.agents/adr/0006-superversion-cache-and-group-commit.md), [ADR-0009](../../.agents/adr/0009-adaptive-write-thread-and-nonblocking-write-path.md).
 - 并发内存表, 冻结与多版本点查规约: [specs/memtable-and-lookup.md](./specs/memtable-and-lookup.md) | 对应组内测试: [specs/memtable-and-lookup-test.md](./specs/memtable-and-lookup-test.md)
 - 双向内部迭代器规约: [specs/iterator.md](./specs/iterator.md) | 对应组内测试: [specs/iterator-test.md](./specs/iterator-test.md)

@@ -305,6 +305,38 @@ impl AiDbAdapter {
         db.cf_handle(name)
             .ok_or_else(|| ContractError::CfDropped(name.to_string()))
     }
+
+    fn build_default_shared_resources(
+        db_cfg: &EngineConfig,
+        stats: Arc<Statistics>,
+    ) -> ContractResult<DBSharedResources> {
+        let bc_cfg = BlockCacheConfig {
+            capacity: db_cfg.block_cache_capacity,
+            high_pri_pool_ratio: db_cfg.high_pri_pool_ratio,
+            ..BlockCacheConfig::default()
+        };
+        let bc = BlockCache::new(bc_cfg, Some(stats)).map_err(map_err)?;
+        Ok(DBSharedResources {
+            block_cache: Some(bc),
+            table_cache: None,
+            write_buffer_manager: None,
+        })
+    }
+
+    fn build_cf_descriptors(cfs: Vec<CfSpec>) -> Vec<ColumnFamilyDescriptor> {
+        cfs.into_iter()
+            .map(|spec| {
+                let mut cf_opts = map_cf_opts(&spec.config);
+                if let Some(m) = spec.merge_operator {
+                    cf_opts.merge_operator = Some(Arc::new(MergeBridge(m)));
+                }
+                if let Some(f) = spec.compaction_filter {
+                    cf_opts.compaction_filter = Some(Arc::new(FilterBridge(f)));
+                }
+                ColumnFamilyDescriptor::new(spec.name, cf_opts)
+            })
+            .collect()
+    }
 }
 
 impl KvEngine for AiDbAdapter {
@@ -345,36 +377,10 @@ impl KvEngine for AiDbAdapter {
         let uses_external_cache = resources.is_some();
         let res = match resources {
             Some(r) => r.inner,
-            None => {
-                let bc_cfg = BlockCacheConfig {
-                    capacity: db_cfg.block_cache_capacity,
-                    high_pri_pool_ratio: db_cfg.high_pri_pool_ratio,
-                    ..BlockCacheConfig::default()
-                };
-                let bc = BlockCache::new(bc_cfg, Some(Arc::clone(&stats))).map_err(map_err)?;
-                DBSharedResources {
-                    block_cache: Some(bc),
-                    table_cache: None,
-                    write_buffer_manager: None,
-                }
-            }
+            None => Self::build_default_shared_resources(db_cfg, Arc::clone(&stats))?,
         };
         let block_cache = res.block_cache.clone();
-
-        let descriptors = cfs
-            .into_iter()
-            .map(|spec| {
-                let mut cf_opts = map_cf_opts(&spec.config);
-                if let Some(m) = spec.merge_operator {
-                    cf_opts.merge_operator = Some(Arc::new(MergeBridge(m)));
-                }
-                if let Some(f) = spec.compaction_filter {
-                    cf_opts.compaction_filter = Some(Arc::new(FilterBridge(f)));
-                }
-                ColumnFamilyDescriptor::new(spec.name, cf_opts)
-            })
-            .collect();
-
+        let descriptors = Self::build_cf_descriptors(cfs);
         let db = DB::open_cf_with_resources(path, db_opts, descriptors, res).map_err(map_err)?;
         let notes = format!(
             "AiDb: BlockCache={}B (high_pri={:.2}, 64 shards), block_size={}B, compression={:?}, bloom_fp={}",
@@ -626,8 +632,10 @@ impl KvEngine for AiDbAdapter {
             block_cache_data_misses: (!self.uses_external_cache)
                 .then_some(s.block_cache_data_misses),
             compaction_written_bytes: s.compaction_written_bytes,
+            wal_written_bytes: s.wal_written_bytes,
+            flush_written_bytes: s.flush_written_bytes,
             tombstone_compactions: Some(s.tombstone_compactions),
-            write_stall_rejects: s.write_stall_no_slowdown_rejects,
+            write_stall_rejects: Some(s.write_stall_no_slowdown_rejects),
         }
     }
 

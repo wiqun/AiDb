@@ -1,23 +1,25 @@
-# 多信号挑选与子任务切分白盒测试计划
+# compaction: 多信号挑选与子任务切分 测试说明
 
-针对 [picker-and-scheduling.md](./picker-and-scheduling.md) 的多信号评分, 闭包扩张, 动态层目标, 补偿压实, `TrivialMove` 与 `Subcompaction` 切分建立白盒验证.
+本文件对应 [picker-and-scheduling.md](./picker-and-scheduling.md), 说明 L0 双信号与闭包扩张, 动态层目标, 墓碑密度/周期/手动压实, `TrivialMove` 与 `Subcompaction` 切分的白盒测试场景.
 
-## 1. L0 双信号与闭包扩张测试
+## 1. 测试代码位置与运行命令
 
-- `picker_l0_dual_signal_file_count_and_bytes`: 验证 L0 文件数达到 `level0_compaction_trigger` 时触发 `Level0FileCount`; L0 文件数未达标但总字节达到 `max_bytes_for_level_base` 时同样触发 L0 Compaction.
-- `picker_l0_overlap_closure_and_conflict_skip`: 构造多个相互重叠的 L0 文件 (`[a, c]`, `[b, e]`, `[d, f]`) 及独立文件 `[x, z]`, 验证选取 `[a, c]` 时闭包扩张自动纳入 `[b, e]` 与 `[d, f]`; 若其中任意文件已在 `compacting_files` 中则安全跳过该候选.
+- **代码位置**: `src/compaction/picker.rs` 底部 `#[cfg(test)] mod tests`.
+- **按需执行命令**:
 
-## 2. 动态层目标与 L1+ 挑选测试
+```sh
+cargo test compaction::
+```
 
-- `picker_dynamic_level_bytes_skips_empty_levels`: 开启 `level_compaction_dynamic_level_bytes`, 当仅最底层有数据时验证 `base_level` 指向较深非空前导层, L0 直接跳层压实到 `base_level`; 同时构造 `L1` 与 `L4` 均非空场景, 验证 `base_level` 被严格钳制为 `1` 不跨越非空中间层; 关闭时回退静态倍增 `targets`.
-- `picker_estimate_pending_compaction_bytes`: 构造 L0 与 L1 超阈值版本, 验证 `estimate_pending_compaction_bytes` 返回非零且随超限字节单调增长.
+## 2. 测试场景清单
 
-## 3. 墓碑密度, 周期压实与手动压实测试
-
-- `picker_tombstone_ratio_and_periodic_compaction`: 在无大小信号超限时, 验证墓碑比例达到 `tombstone_compaction_ratio` 触发 `CompactionReason::TombstoneDensity`; 文件年龄超过 `periodic_compaction_secs` 触发 `CompactionReason::PeriodicCompaction`; 命中在最底层时 `output_level == input_level`.
-- `picker_manual_compaction_range_selection`: 指定 `input_level`, `output_level` 与 `[start, end)` 范围, 验证准确挑选重叠输入与目标文件.
-
-## 4. TrivialMove 与 Subcompaction 切分测试
-
-- `picker_trivial_move_conditions`: 验证单文件无重叠且无墓碑/回调时 `is_trivial_move == true`; 一旦存在 `has_range_tombstones`, 目标层有重叠, 配置了 `MergeOperator`/`CompactionFilter` 或跨层压缩策略不同, 均降级为 `is_trivial_move == false`.
-- `picker_subcompaction_splits_at_user_key_boundaries`: 构造总字节超过 `subcompaction_min_size` 的多文件任务, 验证生成的 `SubcompactionRange` 覆盖全区间且相邻子区间首尾严格衔接 (`prev.end == next.start`), 同一 `user_key` 不会跨子任务分裂.
+| 场景名称 | 测试输入与前置条件 | 预期结果 |
+| :--- | :--- | :--- |
+| `[W] L0 文件数与总字节双信号触发` | 构造 L0 文件数达标, 或文件数未达标但总字节超过 `max_bytes_for_level_base` 的版本 | 两种情况均准确触发 L0 Compaction |
+| `[W] L0 重叠闭包扩张与在途冲突跳过` | 构造链式重叠 L0 文件 (`[a, c]`, `[b, e]`, `[d, f]`) 及独立文件 `[x, z]`, 并标记部分文件为压实中 | 选中 `[a, c]` 时闭包扩张自动纳入 `[b, e]` 与 `[d, f]`; 若任一文件在途压实则安全跳过该候选 |
+| `[W] 动态层目标跳过空层与非空钳制` | 开启 `level_compaction_dynamic_level_bytes`, 分别构造仅最底层非空与 `L1`+`L4` 均非空场景 | 仅最底层非空时 `L0` 直压 `base_level`; `L1` 非空时 `base_level` 钳制为 `1`; 关闭时回退静态倍增 |
+| `[W] 待压实字节估算` | 构造 L0 与 L1 超出目标阈值的 `Version` | 返回非零估算值且随超限字节数单调递增 |
+| `[W] 墓碑密度与周期补偿压实` | 大小信号未超限, 构造高墓碑比例或超 `periodic_compaction_secs` 文件 (含最底层) | 分别触发 `TombstoneDensity` 与 `PeriodicCompaction`; 命中在最底层时 `output_level == input_level` |
+| `[W] 手动范围压实` | 指定 `input_level`, `output_level` 与 `[start, end)` 键范围 | 准确挑选出所有与目标区间重叠的输入层与输出层文件 |
+| `[W] TrivialMove 准入与降级条件` | 构造无重叠单文件, 分别叠加 `has_range_tombstones`, 目标层重叠, `MergeOperator`/`CompactionFilter` 或跨层压缩不同 | 仅纯洁无重叠单文件返回 `is_trivial_move == true`; 满足任一禁用条件均降级为 `false` |
+| `[W] Subcompaction 键边界切分` | 构造总字节超 `subcompaction_min_size` 的多文件任务 | 子区间首尾严格衔接 (`prev.end == next.start`), 同一 `user_key` 不跨子任务分裂 |

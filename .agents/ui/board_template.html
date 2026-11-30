@@ -383,7 +383,7 @@ window.__DOCASCODE_DATA__ = null;
 
   function renderComponents() {
     const el = document.getElementById("view-components");
-    const types = ["全部", "基础组件", "原子组件", "编排组件"];
+    const types = ["全部", ...new Set((DATA.components || []).map((c) => c.type).filter(Boolean))];
     const list = (DATA.components || []).filter((c) => compFilter === "全部" || c.type === compFilter);
     if (!list.some((c) => c.name === selectedComp) && list.length) selectedComp = list[0].name;
     const cur = list.find((c) => c.name === selectedComp);
@@ -447,7 +447,7 @@ window.__DOCASCODE_DATA__ = null;
         <aside class="sidebar">
           ${list.map((a) => `
             <button class="nav-item ${a.id === selectedAdr ? "active" : ""}" data-adr="${esc(a.id)}">
-              <div class="nav-item-top"><span>${esc(a.id)}</span><span class="badge ok">${esc(a.status.split(" ")[0])}</span></div>
+              <div class="nav-item-top"><span>${esc(a.id)}${a.scope === "tests" ? ` <span class="badge accent">黑盒</span>` : ""}</span><span class="badge ok">${esc(a.status.split(" ")[0])}</span></div>
               <div class="nav-item-sub">${esc(a.title)}</div>
             </button>`).join("") || "<p style=\"color:var(--muted);font-size:13px\">暂无记录</p>"}
         </aside>
@@ -465,7 +465,7 @@ window.__DOCASCODE_DATA__ = null;
 
   function renderTests() {
     const el = document.getElementById("view-tests");
-    const tiers = ["全部", "组内白盒", "跨组件白盒", "常规功能黑盒", "破坏性黑盒", "性能基准"];
+    const tiers = ["全部", "组件白盒", "常规功能黑盒", "容错稳定性黑盒", "性能基准"];
     const list = (DATA.tests || []).filter((t) => testTier === "全部" || t.tier === testTier);
     if (!list.some((t) => t.path === selectedTestPath) && list.length) selectedTestPath = list[0].path;
     const cur = list.find((t) => t.path === selectedTestPath);
@@ -507,7 +507,7 @@ window.__DOCASCODE_DATA__ = null;
   const searchPop = document.getElementById("search-pop");
   const searchItems = [];
   (DATA.components || []).forEach((c) => searchItems.push({ kind: "组件", title: c.name, sub: c.summary || c.path, text: `${c.name} ${c.summary} ${c.readme}`, act: () => { compFilter = "全部"; selectedComp = c.name; compSubTab = "readme"; renderComponents(); switchTab("components"); } }));
-  (DATA.adrs || []).forEach((a) => searchItems.push({ kind: "ADR", title: `${a.id}: ${a.title}`, sub: (a.components || []).join(", "), text: `${a.id} ${a.title} ${a.raw}`, act: () => { adrMode = "list"; adrComp = "全部"; selectedAdr = a.id; renderAdrs(); switchTab("adrs"); } }));
+  (DATA.adrs || []).forEach((a) => searchItems.push({ kind: a.scope === "tests" ? "黑盒 ADR" : "ADR", title: `${a.id}: ${a.title}`, sub: (a.components || []).join(", "), text: `${a.id} ${a.title} ${a.raw}`, act: () => { adrMode = "list"; adrComp = "全部"; selectedAdr = a.id; renderAdrs(); switchTab("adrs"); } }));
   (DATA.tests || []).forEach((t) => searchItems.push({ kind: t.tier, title: t.title, sub: t.path, text: `${t.title} ${t.path} ${t.raw}`, act: () => { testTier = "全部"; selectedTestPath = t.path; renderTests(); switchTab("tests"); } }));
 
   searchInput.addEventListener("input", () => {

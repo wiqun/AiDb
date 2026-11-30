@@ -1,22 +1,22 @@
 # memtable: 并发内存表, 冻结与多版本点查规约
 
-定义纯 Safe Rust 并发无锁跳表 `MemTable`, 零拷贝冻结视图 `ImmutableMemTable` 以及融合 `Merge` 与 `RangeTombstone` 的多版本点查语义 `MemLookup`. 对应测试见 [memtable-and-lookup-test.md](./memtable-and-lookup-test.md).
+定义纯 Safe Rust 并发无锁有序内存表 `MemTable`, 零拷贝冻结视图 `ImmutableMemTable` 以及融合 `Merge` 与 `RangeTombstone` 的多版本点查语义 `MemLookup`. 对应测试见 [memtable-and-lookup-test.md](./memtable-and-lookup-test.md).
 
 ## 1. 核心流程与机制
 
 ```mermaid
 flowchart LR
-    Write["put / delete / merge / delete_range"] -->|"检验 !frozen & seq"| Skip["SkipMap 并发写入"]
+    Write["put / delete / merge / delete_range"] -->|"检验 !frozen & seq"| Store["并发无锁有序索引写入"]
     Write -->|返回增量字节| Caller["上层联动 WriteBufferManager"]
-    Lookup["get(user_key, max_seq)"] -->|"has_range_tombstones 门控"| RT["最大覆盖范围墓碑 seq"]
-    Lookup -->|"dyn MemKeyLike 零堆定位"| Scan["遍历同 user_key <= max_seq 版本"]
+    Lookup["get(user_key, max_seq)"] -->|"范围墓碑快路径门控"| RT["最大覆盖范围墓碑 seq"]
+    Lookup -->|"栈上零堆分配定位"| Scan["遍历同 user_key <= max_seq 版本"]
     Scan --> Result["MemLookup (6 态)"]
-    Freeze["MemTable::freeze"] -->|"共享 Arc SkipMap & 编译 RangeTombstone"| Imm["ImmutableMemTable"]
+    Freeze["MemTable::freeze"] -->|"零拷贝共享底层索引 & 编译 RangeTombstone"| Imm["ImmutableMemTable"]
 ```
 
-- **纯安全零堆分配查找**: `MemKey` 持有完整 `InternalKey` 字节 (`Bytes`), 并通过 `dyn MemKeyLike + 'a` Trait Object 实现 `Borrow`, 使 `get` 与 `seek` 可在栈上构造 `MemKeyLookup<'a>` 完成定位, 既遵守 `#![forbid(unsafe_code)]` 又避免点查路径堆分配.
+- **纯安全零堆分配查找**: 内部按 `InternalKey` 字节序组织并发有序索引, 支持在栈上零堆分配完成点查与 `seek` 定位, 同时严格遵守 `#![forbid(unsafe_code)]`.
 - **单向 DAG 边界**: `memtable` 仅依赖 `common`, 不反向依赖 `cache::WriteBufferManager`; 每次写入返回近似新增字节数 `usize`, 由上层 `db` 同步记账至 `WriteBufferManager`.
-- **零拷贝冻结**: `MemTable::freeze` 原子设置 `frozen = true` (拒绝后续写入并返回 `Error::InvalidState`), 与 `ImmutableMemTable` 共享同一 `Arc<SkipMap>` 零数据拷贝, 并将原始 `RangeTombstone` 编译为不可变 `Arc<FragmentedRangeTombstones>`.
+- **零拷贝冻结**: `MemTable::freeze` 原子标记冻结 (拒绝后续写入并返回 `Error::InvalidState`), 与 `ImmutableMemTable` 共享底层并发索引实现零数据拷贝, 并将原始 `RangeTombstone` 编译为不可变 `Arc<FragmentedRangeTombstones>`.
 
 ## 2. 数据结构与点查语义
 
@@ -46,8 +46,6 @@ flowchart LR
 ```rust
 impl MemTable {
     pub fn new(id: u64, log_number: u64) -> Self;
-    pub fn id(&self) -> u64;
-    pub fn log_number(&self) -> u64;
     pub fn put(&self, key: &[u8], value: &[u8], seq: SequenceNumber) -> Result<usize>;
     pub fn put_bytes(&self, key: &[u8], value: Bytes, seq: SequenceNumber) -> Result<usize>;
     pub fn delete(&self, key: &[u8], seq: SequenceNumber) -> Result<usize>;
@@ -58,24 +56,17 @@ impl MemTable {
     where
         I: IntoIterator<Item = MemBatchOp<'a>>;
     pub fn get(&self, user_key: &[u8], max_seq: SequenceNumber) -> MemLookup;
-    pub fn is_frozen(&self) -> bool;
     pub fn freeze(&self) -> ImmutableMemTable;
     pub fn iter(&self) -> MemTableIterator;
     pub fn stats(&self) -> MemTableStats;
-    pub fn approximate_memory_usage(&self) -> usize;
-    pub fn is_empty(&self) -> bool;
 }
 
 impl ImmutableMemTable {
-    pub fn id(&self) -> u64;
-    pub fn log_number(&self) -> u64;
     pub fn get(&self, user_key: &[u8], max_seq: SequenceNumber) -> MemLookup;
     pub fn iter(&self) -> MemTableIterator;
     pub fn fragmented_range_tombstones(&self) -> Arc<FragmentedRangeTombstones>;
     pub fn raw_range_tombstones(&self) -> Vec<RangeTombstone>;
     pub fn stats(&self) -> MemTableStats;
-    pub fn approximate_memory_usage(&self) -> usize;
-    pub fn is_empty(&self) -> bool;
 }
 ```
 

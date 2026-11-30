@@ -1,6 +1,6 @@
-# SSTable 读取与双向迭代器契约
+# sstable: 读取与双向迭代器规约
 
-定义 `SSTableReader` 的并发安全点查, 元数据块常驻缓存 (`BlockPriority::High` + `PinGuard`), `global_seqno` 透明序列映射以及 `'static` 生命周期的双向 `SSTableIterator`.
+定义 `SSTableReader` 的并发安全点查, 元数据块常驻缓存 (`BlockPriority::High` + `PinGuard`), `global_seqno` 透明序列映射以及 `'static` 生命周期的双向 `SSTableIterator`. 对应测试见 [reader-and-iterator-test.md](./reader-and-iterator-test.md).
 
 ## 1. SSTableReader 打开与缓存策略
 
@@ -14,26 +14,40 @@
   - `statistics: Option<Arc<Statistics>>`: 统计块查找, 布隆过滤命中/假阳性指标.
 - **文件句柄与缓存接入**:
   - 若配置 `table_cache`, 通过 `TableCache::get_or_open` 获取 `Arc<dyn RandomAccessFile>`; 否则直接通过 `fs.open_random_access(path)` 打开.
-  - 打开阶段加载并解析 `Footer`, `MetaIndexBlock`, `IndexBlock`, 可选 `Filter` 块, `RangeDel` 块与 `SstProperties`.
+  - 打开阶段加载并解析 `Footer`, `MetaIndexBlock`, `IndexBlock`, 可选 `Filter` 块, `RangeTombstone` 块与 `SstProperties`.
   - `IndexBlock` 与 `Filter` 块优先通过 `BlockCache::get_pinned` / `insert_pinned(..., BlockPriority::High)` 常驻缓存并持有 `PinGuard`, 避免高频点查反复解码索引和布隆过滤器.
   - `DataBlock` 在 `ReadOptions::fill_cache = true` 时按 `BlockPriority::Data` 读写 `BlockCache`; `fill_cache = false` (如 Compaction 顺序扫) 绕过 `BlockCache` 写入, 防止污染热缓存.
 - **`SstReaderCache` 无锁读缓存**:
-  - 提供 16 分片 `ArcSwap<Vec<(u64, Arc<SSTableReader>)>>` 并发读缓存 (`new(max_open_files)`, `get_or_open`, `get_or_open_with`, `evict(file_number)`).
-  - 读热路径完全无互斥锁竞争并直接复用已解析的 `Footer`, `IndexBlock`, `Filter` 与 `RangeDel`; 仅缓存未命中时按分片锁打开并按有界容量淘汰.
+  - 提供 16 分片, 读路径无锁的并发 `SSTableReader` 缓存 (`new(max_open_files)`, `get_or_open`, `get_or_open_with`, `evict(file_number)`).
+  - 读热路径完全无互斥锁竞争并直接复用已解析的 `Footer`, `IndexBlock`, `Filter` 与 `RangeTombstone`; 仅缓存未命中时按分片锁打开并按有界容量淘汰.
 
-## 2. SstLookup 六态语义与点查路径
+## 2. SstLookup 四态语义与点查路径
 
-`SstLookup` 与 `memtable::MemLookup` 保持同构六态语义:
+`SstLookup` 定义单 `SSTable` 点查的四态返回语义:
 - `Found(Bytes)`: 命中 `ValueType::Put`.
-- `Deleted`: 命中 `ValueType::Delete` 或被 `RangeDel` 覆盖.
+- `Deleted`: 命中 `ValueType::Delete` 或被 `RangeTombstone` 覆盖.
 - `Merge(Bytes)`: 命中最上层 `ValueType::Merge` (点查遇到 `Merge` 停止并返回单个 `Merge`, 若底层还有更旧值则由上层合并读路径通过迭代器/多表拼装处理, 或在 `SSTableReader::get` 精确返回最新条目状态).
 - `NotFound`: Index 未覆盖, Bloom Filter 拒绝, 或所有候选版本 `seq > read_seq` 均不可见.
 
 点查 `get(&self, read_opts: &ReadOptions, user_key: &[u8], read_seq: SequenceNumber) -> Result<SstLookup>` 流程:
+
+```mermaid
+flowchart TD
+  Start["get(user_key, read_seq)"] --> RDel["计算覆盖区间墓碑 range_del_seq"]
+  RDel --> Bloom{"Filter 块存在且拒绝?"}
+  Bloom -->|拒绝| Short["依 range_del_seq 返回 Deleted 或 NotFound"]
+  Bloom -->|放行或无 Filter| Idx["IndexBlock 二分查找 DataBlock"]
+  Idx -->|越界| Short
+  Idx -->|命中句柄| Block["经 BlockCache 按需读取 DataBlock"]
+  Block --> Cmp{"点键 k.seq > range_del_seq?"}
+  Cmp -->|是| Hit["Put->Found / Delete->Deleted / Merge->Merge"]
+  Cmp -->|否或未找到| Short
+```
+
 1. 先用 `FragmentedRangeTombstones::max_covering_seq(user_key, read_seq)` 计算覆盖该 `user_key` 的最大区间墓碑序列号 `range_del_seq`.
 2. 若存在 `Filter` 块, 优先调用 `filter_policy.key_may_match(user_key, filter)` 检查; 若返回 `false`, 增加 `bloom_useful` 统计并结合 `range_del_seq` 直接返回 `Deleted` 或 `NotFound` (跳过 `IndexBlock` 二分与 `DataBlock` 读取).
-3. 在 `IndexBlock` 零分配二分查找第一个 `separator >= (user_key, read_seq, ValueType::Merge)`; 若越界且无有效 `range_del_seq`, 直接返回 `Ok(SstLookup::NotFound)`.
-4. 读取目标 `DataBlock` 并定位到 `target = (user_key, read_seq, ValueType::Merge)`, 通过 `value_bytes()` 零拷贝切分返回值; 若首个匹配点键 `k.user_key == user_key` 且 `k.seq > range_del_seq` (注意 `global_seqno` 映射):
+3. 在 `IndexBlock` 零分配二分查找第一个 `separator >= (user_key, read_seq, ValueType::Put)` (`ValueType::Put = K_TYPE_SEEK = 0`); 若越界且无有效 `range_del_seq`, 直接返回 `Ok(SstLookup::NotFound)`.
+4. 读取目标 `DataBlock` 并定位到 `target = (user_key, read_seq, ValueType::Put)`, 通过 `value_bytes()` 零拷贝切分返回值; 若首个匹配点键 `k.user_key == user_key` 且 `k.seq > range_del_seq` (注意 `global_seqno` 映射):
    - `Put` -> `Found(val)`; `Delete` -> `Deleted`; `Merge` -> `Merge(val)`.
    - 若点键不存在或 `k.seq < range_del_seq`, 若 `range_del_seq.is_some()` 返回 `Deleted`, 否则 `NotFound` (若经过了 Bloom 放行则计入 `bloom_false_positive`).
 
@@ -42,7 +56,7 @@
 - `SSTableIterator` 实现 `crate::common::InternalIterator`, 拥有 `Arc<SSTableReader>` 与当前 `DataBlock` 迭代器, 无借用生命周期 (`'static`).
 - 支持 `seek_to_first`, `seek_to_last`, `seek(target)`, `seek_for_prev(target)`, `next`, `prev`, `valid`, `key`, `value`, `status`.
 - 关键语义:
-  - 跨块前进 (`next`) 与后退 (`prev`) 时自动切换 `IndexBlock` 游标并加载相邻 `DataBlock`; 连续前向顺序跨块未命中 `BlockCache` 达 `2` 次时自动触发自适应顺序预读 (`SeqReadahead`: `8 KiB -> 256 KiB`), 非顺序定位 (`seek`/`prev`/`seek_to_last`/`seek_for_prev`) 重置计数, 预读 I/O 失败立即回退精确单块读;
+  - 跨块前进 (`next`) 与后退 (`prev`) 时自动切换 `IndexBlock` 游标并加载相邻 `DataBlock`; 连续前向顺序跨块未命中 `BlockCache` 达 `2` 次时自动触发 `8 KiB -> 256 KiB` 自适应顺序预读, 非顺序定位 (`seek`/`prev`/`seek_to_last`/`seek_for_prev`) 重置计数, 预读 I/O 失败立即回退精确单块读;
   - 当 `global_seqno = Some(seq)` 时, `key()` 对原始 `seq == 0` 的条目透明替换其末尾 8B tag 中的序列号为 `seq` 并保持 `ValueType` 不变;
   - 遵循 `ReadOptions::verify_checksums` 与 `ReadOptions::fill_cache`;
   - 任何 I/O 或 CRC 校验错误都会使迭代器进入无效状态 (`valid() == false`), 并通过 `status() -> Result<()>` 向上层暴露完整错误.

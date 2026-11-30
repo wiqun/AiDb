@@ -23,6 +23,6 @@
 
 ## 4. 关联决策与详细契约导航
 
-- 关联决策: [ADR-0002](../../.agents/adr/0002-multi-instance-and-column-family.md), [ADR-0003](../../.agents/adr/0003-wal-batch-framing-and-recovery.md).
+- 关联决策: [ADR-0002](../../.agents/adr/0002-multi-instance-and-column-family.md), [ADR-0003](../../.agents/adr/0003-wal-batch-framing-and-recovery.md), [ADR-0009](../../.agents/adr/0009-adaptive-write-thread-and-nonblocking-write-path.md).
 - 批级逻辑载荷与编码格式规约: [specs/format-and-batch.md](./specs/format-and-batch.md) | 对应组内测试: [specs/format-and-batch-test.md](./specs/format-and-batch-test.md)
 - 日志管理, 轮转回收与流式崩溃恢复规约: [specs/manager-and-recovery.md](./specs/manager-and-recovery.md) | 对应组内测试: [specs/manager-and-recovery-test.md](./specs/manager-and-recovery-test.md)

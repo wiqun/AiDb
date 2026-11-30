@@ -543,8 +543,9 @@ fn db_multi_instance_shared_resources_and_isolation() {
     let _ = (AtomicBool::new(false), Ordering::Relaxed);
 }
 
+/// `[Regression]`: 后台 Flush 进行中并发关闭 `DB` 必须正常退出无死锁.
 #[test]
-fn regression_bug_01_drop_during_background_flush_no_deadlock() {
+fn drop_during_background_flush_no_deadlock() {
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         for round in 0..5 {
@@ -569,8 +570,9 @@ fn regression_bug_01_drop_during_background_flush_no_deadlock() {
         .expect("drop during background flush must not deadlock");
 }
 
+/// `[Regression]`: `CompactionFilter` 物理移除的键在重开 WAL 重放后绝不复活.
 #[test]
-fn regression_bug_02_compaction_filter_persists_after_reopen_single_and_multi_cf() {
+fn compaction_filter_persists_after_reopen_single_and_multi_cf() {
     // 1. 单 CF: flush + compact_range 过滤后重开不复活
     let dir1 = TempDir::new().expect("dir1");
     let mut cf_filter = ColumnFamilyOptions::for_testing();
@@ -644,8 +646,9 @@ fn regression_bug_02_compaction_filter_persists_after_reopen_single_and_multi_cf
     }
 }
 
+/// `[Regression]`: 并发 Flush 与 Compaction 期间版本号与键序保持一致.
 #[test]
-fn regression_bug_03_concurrent_flush_and_compact_preserves_order() {
+fn concurrent_flush_and_compact_preserves_order() {
     let dir = TempDir::new().expect("tempdir");
     let mut db_opts = DbOptions::for_testing();
     db_opts.max_background_flushes = 2;
@@ -731,8 +734,9 @@ fn regression_bug_03_concurrent_flush_and_compact_preserves_order() {
     verify(&reopened);
 }
 
+/// `[Regression]`: 崩溃重启后新分配 WAL 文件号推进至旧崩溃 WAL 之后.
 #[test]
-fn regression_open_db_advances_wal_number_past_crash_wal() {
+fn open_db_advances_wal_number_past_crash_wal() {
     let dir = TempDir::new().expect("tempdir");
     let wo_sync = WriteOptions {
         sync: true,
