@@ -436,6 +436,18 @@ impl DB {
 
     // ---- 运维与刷盘压实 ----
 
+    /// 显式将尚未刷盘的归档与活跃 `WAL` 及目录元数据同步落盘 (`use_wal = false` 时为空操作).
+    pub fn sync_wal(&self) -> Result<()> {
+        if let Some(err) = self.inner.get_bg_error() {
+            return Err(err);
+        }
+        let mut wal_guard = self.inner.wal.lock();
+        if let Some(wal) = wal_guard.as_mut() {
+            wal.sync()?;
+        }
+        Ok(())
+    }
+
     pub fn flush(&self) -> Result<()> {
         self.flush_cf(&self.default_cf_handle())
     }

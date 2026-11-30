@@ -17,7 +17,7 @@ flowchart LR
 - **零拷贝版本演进**: `Version::apply_edits` 克隆外层 `Arc<FileMetaData>` 指针, 未受影响的 `SSTable` 元数据与键值范围切片零内存拷贝.
 - **层排序不变量**:
   - `L0` 层按 `file_number` **降序**排列 (最新文件排最前, 匹配读路径顺序扫描);
-  - `L1+` 层按 `smallest_user_key` 字节序**升序**排列 (同层不重叠, 匹配读路径二分定位).
+  - `L1+` 层按 `smallest_user_key` 字节序**升序**排列 (同起点以 `largest_user_key` 升序决胜, 兼容半开 `RangeTombstone` 上界重合, 匹配读路径二分定位).
 
 ## 2. 数据结构与编码格式
 

@@ -191,19 +191,27 @@ impl InternalIterator for LevelConcatIterator {
             return;
         }
         let target_user = extract_user_key(target);
-        let idx = self
+        let mut idx = self
             .files
             .partition_point(|f| f.largest_user_key() < target_user);
-        if idx >= self.files.len() {
-            self.invalidate();
-            return;
+        while idx < self.files.len() {
+            if !self.open_file_at(idx) {
+                return;
+            }
+            if let Some(it) = &mut self.current_iter {
+                it.seek(target);
+                if it.valid() {
+                    return;
+                }
+                if let Err(e) = it.status() {
+                    self.err = Some(e);
+                    self.invalidate();
+                    return;
+                }
+            }
+            idx += 1;
         }
-        if self.open_file_at(idx)
-            && let Some(it) = &mut self.current_iter
-        {
-            it.seek(target);
-        }
-        self.skip_forward();
+        self.invalidate();
     }
 
     fn seek_for_prev(&mut self, target: &[u8]) {
@@ -701,5 +709,56 @@ mod tests {
         concat.prev();
         assert!(concat.valid());
         assert_eq!(concat.value(), b"va");
+    }
+
+    #[test]
+    fn level_concat_seek_and_seek_for_prev_across_shared_boundary_key() {
+        let dir = TempDir::new().expect("tempdir");
+        let posix = Arc::new(PosixFs);
+        let p1 = sst_path(dir.path(), 10);
+        let mut b1 = SSTableBuilder::new(
+            posix.create_writable(&p1).expect("w1"),
+            SSTableBuilderOptions::default(),
+        )
+        .expect("b1");
+        b1.add(&encode_internal_key(b"k007", 50, ValueType::Put), b"v7")
+            .expect("add1");
+        b1.add_range_tombstone(crate::common::RangeTombstone {
+            start: bytes::Bytes::from_static(b"k002"),
+            end: bytes::Bytes::from_static(b"k008"),
+            sequence: 50,
+        })
+        .expect("rt1");
+        let f1 = crate::compaction::output_writer::build_file_meta(10, b1.finish().expect("fin1"))
+            .expect("meta1");
+        let f2 = write_test_sst(
+            posix.as_ref(),
+            dir.path(),
+            11,
+            &[
+                (b"k008", 100, b"v8_new"),
+                (b"k008", 60, b"v8_mid"),
+                (b"k008", 40, b"v8_old"),
+            ],
+        );
+        let mut concat = LevelConcatIterator::new(
+            vec![f1, f2],
+            dir.path().to_path_buf(),
+            posix,
+            SSTableOpenOptions::default(),
+            ReadOptions::default(),
+        );
+        for (seq, expect) in [(60, &b"v8_mid"[..]), (70, &b"v8_mid"[..])] {
+            concat.seek(&encode_internal_key(b"k008", seq, ValueType::Put));
+            assert!(concat.valid() && concat.value() == expect);
+        }
+        for (seq, expect) in [
+            (70, &b"v8_new"[..]),
+            (60, &b"v8_mid"[..]),
+            (120, &b"v7"[..]),
+        ] {
+            concat.seek_for_prev(&encode_internal_key(b"k008", seq, ValueType::Put));
+            assert!(concat.valid() && concat.value() == expect);
+        }
     }
 }

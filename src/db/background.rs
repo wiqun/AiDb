@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 
 use parking_lot::{Condvar, Mutex};
 
-use crate::common::{CompactionPointReader, InternalIterator, Result, extract_user_key};
+use crate::common::{CompactionPointReader, InternalIterator, Result};
 use crate::compaction::{
     CompactionExecutionContext, CompactionJob, CompactionPicker, CompactionTask,
 };
@@ -478,7 +478,7 @@ pub(crate) fn execute_compaction_one(
 
     if let Some(listener) = &cf.options.compaction_removal_listener {
         for key in &output.removed_latest_puts {
-            listener.on_latest_put_removed(cf_id, extract_user_key_or_raw(key));
+            listener.on_latest_put_removed(cf_id, key);
         }
     }
     Ok(CompactionStep::Done { in_place })
@@ -493,17 +493,8 @@ fn run_compaction_job(
 ) -> Result<crate::compaction::CompactionOutput> {
     let snapshots = db.snapshots.active_sequences();
     let db_c = Arc::clone(db);
-    let point_reader: Arc<dyn CompactionPointReader> = Arc::new(DbCompactionPointReader {
-        cf: Arc::clone(cf),
-        committed_seq: Arc::clone(&db.committed_seq),
-        db_dir: db.db_dir.clone(),
-        fs: Arc::clone(&db.fs),
-        block_cache: db.block_cache.clone(),
-        block_cache_namespace: db.block_cache_namespace,
-        table_cache: db.table_cache.clone(),
-        table_cache_namespace: db.table_cache_namespace,
-        reader_cache: Arc::clone(&db.reader_cache),
-    });
+    let point_reader: Arc<dyn CompactionPointReader> =
+        Arc::new(DbCompactionPointReader::new(Arc::clone(db), Arc::clone(cf)));
 
     let env = db.sst_env();
     let base_open_options = env.open_options(
@@ -622,10 +613,6 @@ pub(crate) fn gc_obsolete_files(db: &Arc<DbInner>) {
             });
         }
     }
-}
-
-fn extract_user_key_or_raw(k: &[u8]) -> &[u8] {
-    if k.len() >= 8 { extract_user_key(k) } else { k }
 }
 
 pub(crate) fn unix_now_secs() -> u64 {
