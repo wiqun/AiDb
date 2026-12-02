@@ -5,3 +5,5 @@ __pycache__/
 .agents/tests/.venv/
 .agents/tests/.pytest_cache/
 /issues/
+
+.claude/settings.local.json
