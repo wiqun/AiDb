@@ -241,59 +241,59 @@ impl MemTable {
         self.insert_point_bytes(key, operand, seq, ValueType::Merge)
     }
 
-    /// 批量写入同表连续序列号操作, 整批仅做一次边界校验与原子统计聚合.
-    pub fn apply_batch<'a, I>(
+    /// 校验写入序列号窗口合法且 MemTable 未冻结.
+    pub fn ensure_writable_range(
         &self,
         first_seq: SequenceNumber,
-        op_count: usize,
-        ops: I,
-    ) -> Result<usize>
-    where
-        I: IntoIterator<Item = MemBatchOp<'a>>,
-    {
-        if op_count == 0 {
-            return Ok(0);
-        }
-        let last_seq = first_seq
-            .checked_add((op_count - 1) as u64)
-            .ok_or_else(|| Error::InvalidState("MemTable sequence overflow".into()))?;
+        last_seq: SequenceNumber,
+    ) -> Result<()> {
         self.ensure_writable(first_seq)?;
-        check_sequence(last_seq)?;
+        check_sequence(last_seq)
+    }
 
-        let mut point_count = 0u64;
-        let mut rt_count = 0u64;
-        let mut total_delta = 0usize;
-
-        for (seq, op) in (first_seq..).zip(ops) {
-            match op {
-                MemBatchOp::Put(k, v) => {
-                    total_delta += self.insert_point_raw(k, v, seq, ValueType::Put);
-                    point_count += 1;
+    /// 无统计更新地向内存表插入单条操作, 返回 `(point_count, rt_count, delta_bytes)`.
+    pub fn insert_unchecked_op(
+        &self,
+        seq: SequenceNumber,
+        op: MemBatchOp<'_>,
+    ) -> (u64, u64, usize) {
+        match op {
+            MemBatchOp::Put(k, v) => (1, 0, self.insert_point_raw(k, v, seq, ValueType::Put)),
+            MemBatchOp::Delete(k) => (
+                1,
+                0,
+                self.insert_point_raw(k, Bytes::new(), seq, ValueType::Delete),
+            ),
+            MemBatchOp::Merge(k, op_val) => (
+                1,
+                0,
+                self.insert_point_raw(k, op_val, seq, ValueType::Merge),
+            ),
+            MemBatchOp::DeleteRange(start, end) => {
+                if start >= end {
+                    return (0, 0, 0);
                 }
-                MemBatchOp::Delete(k) => {
-                    total_delta += self.insert_point_raw(k, Bytes::new(), seq, ValueType::Delete);
-                    point_count += 1;
-                }
-                MemBatchOp::Merge(k, op_val) => {
-                    total_delta += self.insert_point_raw(k, op_val, seq, ValueType::Merge);
-                    point_count += 1;
-                }
-                MemBatchOp::DeleteRange(start, end) => {
-                    if start < end {
-                        let delta = start.len() + end.len() + SKIPLIST_NODE_OVERHEAD;
-                        let rt = RangeTombstone {
-                            start: Bytes::copy_from_slice(start),
-                            end: Bytes::copy_from_slice(end),
-                            sequence: seq,
-                        };
-                        self.core.range_tombstones.write().push(rt);
-                        rt_count += 1;
-                        total_delta += delta;
-                    }
-                }
+                let delta = start.len() + end.len() + SKIPLIST_NODE_OVERHEAD;
+                let rt = RangeTombstone {
+                    start: Bytes::copy_from_slice(start),
+                    end: Bytes::copy_from_slice(end),
+                    sequence: seq,
+                };
+                self.core.range_tombstones.write().push(rt);
+                (0, 1, delta)
             }
         }
+    }
 
+    /// 整批提交聚合统计与序列号范围 (单批仅更新一次原子计数).
+    pub fn commit_batch_stats(
+        &self,
+        point_count: u64,
+        rt_count: u64,
+        total_delta: usize,
+        first_seq: SequenceNumber,
+        last_seq: SequenceNumber,
+    ) {
         if point_count > 0 {
             self.core
                 .entry_count
@@ -313,6 +313,38 @@ impl MemTable {
                 .fetch_add(total_delta, Ordering::Relaxed);
         }
         self.core.note_sequence_range(first_seq, last_seq);
+    }
+
+    /// 批量写入同表连续序列号操作, 整批仅做一次边界校验与原子统计聚合.
+    pub fn apply_batch<'a, I>(
+        &self,
+        first_seq: SequenceNumber,
+        op_count: usize,
+        ops: I,
+    ) -> Result<usize>
+    where
+        I: IntoIterator<Item = MemBatchOp<'a>>,
+    {
+        if op_count == 0 {
+            return Ok(0);
+        }
+        let last_seq = first_seq
+            .checked_add((op_count - 1) as u64)
+            .ok_or_else(|| Error::InvalidState("MemTable sequence overflow".into()))?;
+        self.ensure_writable_range(first_seq, last_seq)?;
+
+        let mut point_count = 0u64;
+        let mut rt_count = 0u64;
+        let mut total_delta = 0usize;
+
+        for (seq, op) in (first_seq..).zip(ops) {
+            let (p, r, d) = self.insert_unchecked_op(seq, op);
+            point_count += p;
+            rt_count += r;
+            total_delta += d;
+        }
+
+        self.commit_batch_stats(point_count, rt_count, total_delta, first_seq, last_seq);
         Ok(total_delta)
     }
 
@@ -355,6 +387,12 @@ impl MemTable {
             None
         };
         self.core.lookup(user_key, max_seq, rt_max_seq)
+    }
+
+    /// 返回活跃内存表是否包含范围墓碑 (无锁快路径).
+    #[inline]
+    pub fn has_range_tombstones(&self) -> bool {
+        self.core.has_range_tombstones.load(Ordering::Acquire)
     }
 
     /// 编译并获取当前活跃内存表的原始 `RangeTombstone` 快照.
@@ -455,6 +493,11 @@ impl ImmutableMemTable {
 
     pub fn fragmented_range_tombstones(&self) -> Arc<FragmentedRangeTombstones> {
         Arc::clone(&self.fragmented_rts)
+    }
+
+    #[inline]
+    pub fn has_range_tombstones(&self) -> bool {
+        self.core.has_range_tombstones.load(Ordering::Acquire)
     }
 
     pub fn raw_range_tombstones(&self) -> Vec<RangeTombstone> {

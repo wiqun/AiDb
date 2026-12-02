@@ -1,8 +1,8 @@
 //! 纯 Safe Rust `WriteThread` Group Commit 写入管线 (原子状态机, 自适应自旋/让出与并行派发).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -34,7 +34,7 @@ pub struct WriteSlot<T, P = ()> {
     pub disable_wal: bool,
     exclusive: bool,
     state: AtomicU8,
-    parallel_arg: OnceLock<P>,
+    parallel_arg: Mutex<Option<P>>,
     err: Mutex<Option<Error>>,
     wait_mu: Mutex<()>,
     wait_cv: Condvar,
@@ -48,7 +48,7 @@ impl<T, P> WriteSlot<T, P> {
             disable_wal,
             exclusive,
             state: AtomicU8::new(STATE_QUEUED),
-            parallel_arg: OnceLock::new(),
+            parallel_arg: Mutex::new(None),
             err: Mutex::new(None),
             wait_mu: Mutex::new(()),
             wait_cv: Condvar::new(),
@@ -62,12 +62,12 @@ impl<T, P> WriteSlot<T, P> {
 
     #[inline]
     pub fn set_parallel_arg(&self, arg: P) {
-        let _ = self.parallel_arg.set(arg);
+        *self.parallel_arg.lock() = Some(arg);
     }
 
     #[inline]
-    pub fn parallel_arg(&self) -> Option<&P> {
-        self.parallel_arg.get()
+    pub fn take_parallel_arg(&self) -> Option<P> {
+        self.parallel_arg.lock().take()
     }
 }
 
@@ -239,8 +239,8 @@ impl<T, P> WriteThread<T, P> {
                 STATE_DONE_OK => return Ok(()),
                 STATE_DONE_ERR => return take_slot_result(&slot, st),
                 STATE_PARALLEL_WORK => {
-                    return if let Some(arg) = slot.parallel_arg() {
-                        parallel_fn(&slot, arg)
+                    return if let Some(arg) = slot.take_parallel_arg() {
+                        parallel_fn(&slot, &arg)
                     } else {
                         Err(Error::InvalidState("missing parallel task arg".into()))
                     };
@@ -664,5 +664,29 @@ mod tests {
             h.join().expect("join").expect("parallel ok");
         }
         assert_eq!(sum.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn parallel_arg_cycle_breaks_on_take() {
+        struct CycleGroup {
+            _slots: Vec<Arc<WriteSlot<u32, Arc<CycleGroup>>>>,
+        }
+        let s1 = WriteSlot::new(Some(1), false, false, false);
+        let s2 = WriteSlot::new(Some(2), false, false, false);
+        let group = Arc::new(CycleGroup {
+            _slots: vec![Arc::clone(&s1), Arc::clone(&s2)],
+        });
+        let weak = Arc::downgrade(&group);
+        s1.set_parallel_arg(Arc::clone(&group));
+        s2.set_parallel_arg(Arc::clone(&group));
+        drop(group);
+
+        assert!(weak.upgrade().is_some());
+        drop(s1.take_parallel_arg());
+        drop(s2.take_parallel_arg());
+        assert!(
+            weak.upgrade().is_none(),
+            "Arc cycle leaked after take_parallel_arg"
+        );
     }
 }
