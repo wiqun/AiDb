@@ -55,5 +55,5 @@ impl BlockCache {
 }
 ```
 
-- **`Statistics` 联动**: 命中/未命中按 `priority` 分别累加 `block_cache_high_pri_hits/misses` 或 `block_cache_data_hits/misses`, 驱逐累加 `block_cache_evictions`.
+- **`Statistics` 联动**: 命中/未命中按 `priority` 分别累加 `block_cache_high_pri_hits/misses` 或 `block_cache_data_hits/misses`, 驱逐累加 `block_cache_evictions`. 调用方将外部 `BlockCache` 注入 `DB` 时, 须将同一个 `Arc<Statistics>` 同时传入 `BlockCache` 与 `DbOptions.statistics`, 否则 `DB::statistics()` 中全部 `block_cache_*` 指标保持为 `0`.
 - **覆盖更新语义**: 对已存在 `key` 重新 `insert` 时保留其原有 `pin_count` 并更新长度与链表位置.

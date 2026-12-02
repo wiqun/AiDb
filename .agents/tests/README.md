@@ -15,7 +15,7 @@
 ## 2. 前置环境检查与预热总则
 
 1. **前置环境检查**:
-   - 需本机具备 `libclang` (Linux 安装 `libclang-dev`, macOS 可使用 CommandLineTools) 以编译 `rocksdb` crate (`--no-default-features` 可跳过 `RocksDB` 仅测 `AiDb`);
+   - 需本机具备 `libclang` (Linux 安装 `libclang-dev`; macOS 使用 CommandLineTools 时须传入 `LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib DYLD_FALLBACK_LIBRARY_PATH=/Library/Developer/CommandLineTools/usr/lib`, 或传 `--no-default-features` 跳过 `RocksDB` 仅测 `AiDb`);
    - 容错与稳定性测试必须运行在 `tempfile::TempDir` 隔离临时目录内, 严禁指向生产目录.
 2. **数据预热与清理**:
    - 各用例与基准均内置隔离临时目录初始化与预热逻辑, 用例结束自动清理, 无跨用例状态残留.

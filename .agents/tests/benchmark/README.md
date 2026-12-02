@@ -1,6 +1,6 @@
 # 性能基准测试
 
-本目录存放面向业界通用标准 (`generic`, `[PG]`) 与业务专项 (`business`, `[PB]`) 的 `AiDb` vs `RocksDB` 同机同参数性能基准套件 (`harness = false` + `hdrhistogram`). 过程报告统一存放于 gitignored 的 `issues/reports/<Env>-<MMDD>-<NN>.md`, 各机里程碑基线常驻于 `issues/perf/baseline/BASELINE-<Env>.md` (仅经明确确认手动更新, 不入库).
+本目录存放面向业界通用标准 (`generic`, `[PG]`) 与业务专项 (`business`, `[PB]`) 的 `AiDb` vs `RocksDB` 同机同参数性能基准套件 (`harness = false` + `hdrhistogram`). 过程报告统一存放于本地忽略目录 `<local-reports>/<Env>-<MMDD>-<NN>.md`, 各机里程碑基线按需沉淀于同级 `BASELINE-<Env>.md` 或本地基线目录 (仅经明确确认手动更新).
 
 ## 1. 前置环境检查与公平对齐口径
 
@@ -17,7 +17,7 @@ cargo bench --manifest-path .agents/tests/Cargo.toml --bench suite -- --profile 
 cargo bench --manifest-path .agents/tests/Cargo.toml --bench suite -- --profile quick --suite all
 cargo bench --manifest-path .agents/tests/Cargo.toml --bench suite -- --profile dev --scenario read_cold --compression both
 cargo bench --manifest-path .agents/tests/Cargo.toml --bench suite -- --profile dev --scenario write_seq --engine aidb
-uv run python .agents/tests/benchmark/render_charts.py issues/reports/<Env>-<MMDD>-<NN>.md
+uv run python .agents/tests/benchmark/render_charts.py <local-reports>/<Env>-<MMDD>-<NN>.md
 ```
 
 ## 3. 通用标准基准清单 (`--suite generic`, 11 项)

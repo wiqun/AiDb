@@ -8,6 +8,8 @@
 4. 历史决策格式: 校验 .agents/adr/ (及可选 .agents/tests/adr/) 下无 INDEX.md, 文件名符合序号格式且包含必填章节.
 5. 标题与图表规范: 校验 Markdown 标题无括号英文翻译后缀, 且单张 Mermaid 图不超过容量上限.
 6. 外部技能越界路径: 拦截 docs/adr, docs/agents, GLOSSARY-MAP.md, CODING_STANDARDS.md 等违背目录约定的产物.
+7. 契约纯洁度: 拦截 specs/<contract>.md 中的内部容器/同步原语泄露, 可选校验 Mermaid 图存在性.
+8. 测试文档卫生: 拦截 *-test.md 中的 rtk 包装前缀, 硬编码测试函数路径, 数字编号及缺失语义前缀.
 
 用法:
   uv run python .agents/scripts/check_docs.py          # 运行全部文档门禁检查
@@ -30,12 +32,37 @@ SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 HEADING_EN_PAREN_RE = re.compile(r"^#{1,6}\s+.*[\u4e00-\u9fff].*\([A-Za-z][A-Za-z0-9\s_/-]*\)\s*$")
 # 全角中文标点 (保留 「」 和 《》)
 CN_PUNCT_RE = re.compile(r"[，。；：？！、（）【】“”‘’]")
+LOCAL_ABS_PATH_RE = re.compile(r"(?:file://|(?<![A-Za-z0-9._-])/(?:Users|home|root)/|\b[A-Za-z]:\\)")
+TEST_FN_PATH_RE = re.compile(r"(?:所在测试函数|\b[a-z_][a-z0-9_]*::tests(?:_[a-z0-9_]+)?::[a-z0-9_]+)")
+TEST_NUM_ID_RE = re.compile(r"^`?[A-Z]{2,5}-[A-Z0-9-]+`?$")
+TEST_SEMANTIC_PREFIX_RE = re.compile(r"^`?\[(?:W|B|FC|FB|RF|RS|PG|PB)\]\s+")
+INTERNAL_CONTAINER_RE = re.compile(
+    r"\b(?:Mutex|RwLock|VecDeque|Condvar|ArcSwap|RefCell|DashMap|FxHashMap|HashMap|BTreeMap)\b"
+)
 DEFAULT_FORBIDDEN_PATHS: dict[str, str] = {
     "docs/adr": "ADR 统一归属 .agents/adr/ (黑盒归属 .agents/tests/adr/)",
     "docs/agents": "Agent 门禁与工具配置统一归属 .agents/",
     "GLOSSARY-MAP.md": "术语统一维护于仓根 GLOSSARY.md (黑盒增量见 .agents/tests/GLOSSARY.md)",
     "CODING_STANDARDS.md": "开发与评审规范统一收敛于 AGENTS.md 或确定性门禁脚本",
 }
+
+
+def _is_ignored(rel_path: Path, ignore_dirs: set[str]) -> bool:
+    """判断相对路径是否命中 ignore_dirs (支持单段目录名与多级相对路径前缀)."""
+    if not ignore_dirs:
+        return False
+    parts = set(rel_path.parts)
+    rel_posix = rel_path.as_posix()
+    for raw in ignore_dirs:
+        entry = raw.strip().strip("/")
+        if not entry:
+            continue
+        if "/" in entry:
+            if rel_posix == entry or rel_posix.startswith(f"{entry}/"):
+                return True
+        elif entry in parts:
+            return True
+    return False
 
 
 def strip_fenced_code_blocks(text: str) -> list[tuple[int, str]]:
@@ -100,7 +127,7 @@ def check_links_and_style(root: Path, manifest: dict) -> list[str]:
         p
         for p in root.rglob("*.md")
         if not (skip_dirs & set(p.relative_to(root).parts))
-        and not (ignore_dirs & set(p.relative_to(root).parts))
+        and not _is_ignored(p.relative_to(root), ignore_dirs)
     )
 
     for md_file in md_files:
@@ -134,8 +161,15 @@ def check_links_and_style(root: Path, manifest: dict) -> list[str]:
                 ):
                     mermaid_content_lines += 1
 
-        # 2. 检查非代码块正文中的标题规范与相对链接
+        # 2. 检查非代码块正文中的标题规范, 本地绝对路径与相对链接
+        forbid_local_abs = manifest.get("style", {}).get("forbid_local_abs_paths", True)
         for line_no, line in strip_fenced_code_blocks(text):
+            if forbid_local_abs:
+                abs_match = LOCAL_ABS_PATH_RE.search(line)
+                if abs_match:
+                    errors.append(
+                        f"禁止本机绝对路径: {rel_file}:{line_no} -> {abs_match.group(0)} (请改用相对路径或中性占位符)"
+                    )
             cleaned_line = re.sub(r"`[^`]*`", "", line)
             if HEADING_EN_PAREN_RE.match(cleaned_line.strip()):
                 errors.append(f"标题包含多余括号英文: {rel_file}:{line_no} -> `{line.strip()}` (请移除括号内的英文翻译)")
@@ -144,7 +178,7 @@ def check_links_and_style(root: Path, manifest: dict) -> list[str]:
                 raw_url = match.group(1).strip()
                 if not raw_url or raw_url.startswith("#"):
                     continue
-                if raw_url.startswith("file://") or raw_url.startswith("/Users/") or raw_url.startswith("/home/"):
+                if raw_url.startswith("file://") or raw_url.startswith(("/Users/", "/home/", "/root/")):
                     errors.append(f"禁止绝对路径: {rel_file}:{line_no} -> {raw_url} (请改用相对路径)")
                     continue
                 if raw_url.startswith("//") or raw_url.startswith("/") or SCHEME_RE.match(raw_url):
@@ -265,8 +299,40 @@ def check_adrs(root: Path, manifest: dict) -> list[str]:
     return errors
 
 
+def _check_test_doc_hygiene(rel: str, text: str) -> list[str]:
+    """校验测试文档无 rtk 包装前缀, 硬编码函数路径, 数字编号及缺失语义前缀."""
+    errors: list[str] = []
+    in_shell_fence = False
+    in_table_body = False
+    for idx, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_shell_fence = not in_shell_fence and stripped[3:].strip() in ("sh", "bash", "shell")
+            in_table_body = False
+            continue
+        if in_shell_fence:
+            if re.match(r"^\s*rtk\s+", line):
+                errors.append(f"测试命令禁止包含局部工具包装前缀 (rtk): {rel}:{idx}")
+            continue
+        if TEST_FN_PATH_RE.search(line):
+            errors.append(f"测试文档禁止硬编码测试函数路径: {rel}:{idx}")
+        if not stripped.startswith("|"):
+            in_table_body = False
+            continue
+        if re.match(r"^\|[\s:]*-{3,}", stripped):
+            in_table_body = True
+            continue
+        if in_table_body:
+            col0 = stripped.strip("|").split("|", 1)[0].strip()
+            if TEST_NUM_ID_RE.match(col0):
+                errors.append(f"测试场景禁止硬编码数字编号: {rel}:{idx} (请改用 [W] 中文语义名)")
+            elif not TEST_SEMANTIC_PREFIX_RE.match(col0):
+                errors.append(f"测试场景缺少语义前缀 ([W]/[B] 等): {rel}:{idx}")
+    return errors
+
+
 def check_test_doc_structure(root: Path, manifest: dict) -> list[str]:
-    """校验 src/*/specs/*-test.md 必须包含运行命令代码块与场景清单表格."""
+    """校验 src/*/specs/*-test.md 必须包含运行命令代码块, 场景清单表格及防退化卫生."""
     cfg = manifest.get("component_specs", {})
     if not cfg.get("check_test_doc_structure", True):
         return []
@@ -285,6 +351,37 @@ def check_test_doc_structure(root: Path, manifest: dict) -> list[str]:
                 errors.append(f"测试文档缺少运行命令代码块 (```sh): {rel}")
             if not table_re.search(text):
                 errors.append(f"测试文档缺少场景清单表格: {rel}")
+            errors.extend(_check_test_doc_hygiene(rel, text))
+    return errors
+
+
+def check_spec_contracts(root: Path, manifest: dict) -> list[str]:
+    """校验 src/*/specs/<contract>.md 不泄露内部容器选型并按配置校验 Mermaid 图."""
+    cfg = manifest.get("component_specs", {})
+    forbid_containers = cfg.get("forbid_internal_containers", True)
+    require_mermaid = cfg.get("require_mermaid", False)
+    if not forbid_containers and not require_mermaid:
+        return []
+    spec_glob = cfg.get("glob", "src/*/specs")
+    errors: list[str] = []
+    for spec_dir_str in sorted(glob.glob(str(root / spec_glob))):
+        spec_dir = Path(spec_dir_str)
+        if not spec_dir.is_dir():
+            continue
+        for spec_doc in sorted(spec_dir.glob("*.md")):
+            if spec_doc.name == "README.md" or spec_doc.name.endswith("-test.md"):
+                continue
+            text = spec_doc.read_text(encoding="utf-8")
+            rel = spec_doc.relative_to(root).as_posix()
+            if require_mermaid and not re.search(r"^```mermaid\b", text, re.MULTILINE):
+                errors.append(f"契约文档缺少 Mermaid 内部机制图: {rel}")
+            if forbid_containers:
+                for line_no, line in strip_fenced_code_blocks(text):
+                    match = INTERNAL_CONTAINER_RE.search(line)
+                    if match:
+                        errors.append(
+                            f"契约文档禁止泄露内部容器或同步原语 ({match.group(0)}): {rel}:{line_no} (请改用行为契约表述)"
+                        )
     return errors
 
 
@@ -335,7 +432,7 @@ def check_glossary_synonyms(root: Path, manifest: dict) -> list[str]:
         p for p in root.rglob("*.md")
         if p != glossary_path
         and not (skip_dirs & set(p.relative_to(root).parts))
-        and not (ignore_dirs & set(p.relative_to(root).parts))
+        and not _is_ignored(p.relative_to(root), ignore_dirs)
         and not p.relative_to(root).as_posix().startswith(adr_prefixes)
     )
     errors = _scan_forbidden_in_files(root, md_files, root_pairs) if root_pairs else []
@@ -384,7 +481,7 @@ def check_cn_punctuation(root: Path, manifest: dict) -> list[str]:
     md_files = sorted(
         p for p in root.rglob("*.md")
         if not (skip_dirs & set(p.relative_to(root).parts))
-        and not (ignore_dirs & set(p.relative_to(root).parts))
+        and not _is_ignored(p.relative_to(root), ignore_dirs)
         and not p.relative_to(root).as_posix().startswith(adr_prefixes)
     )
     errors: list[str] = []
@@ -421,6 +518,7 @@ def run_all_checks(root: Path, manifest: dict) -> tuple[list[str], list[str]]:
         *budget_errors,
         *check_links_and_style(root, manifest),
         *check_component_pairs(root, manifest),
+        *check_spec_contracts(root, manifest),
         *check_test_doc_structure(root, manifest),
         *check_adrs(root, manifest),
         *check_glossary_synonyms(root, manifest),
