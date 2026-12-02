@@ -34,5 +34,5 @@ flowchart TD
   2. 队首成为 Leader, 排空队列中同组等待的 Follower (可选 `group_commit_batch_us` 微秒窗口合并更多批);
   3. 预校验批内所有目标 `ColumnFamily` 存在且未删除, 为整组操作分配连续单调 `SequenceNumber`;
   4. 若 `use_wal = true` 且组内存在非 `disable_wal` 请求, 流式调用 `WALManager::append_batch_iter` (零中间 `Vec<BatchOpRef>`) 写入, 并按组内最高 `sync` 要求执行一次 `sync_data`;
-  5. 无锁加载目标 CF 的活跃 `MemTable` 并调用 `MemTable::apply_batch` (默认 CF 组满足 `slots >= 2` 且总操作 `>= 16` 时多槽位并行写入无锁跳表, 末位完成者接管或交接领导权), 合并计入 `WriteBufferManager::reserve_mem`;
+  5. 无锁加载目标 CF 的活跃 `MemTable` 并调用 `MemTable::apply_batch` (多 CF 并发写组满足 `slots >= 2` 且总操作 `>= 16` 时多槽位并行写入无锁跳表, 写组启动前按目标 CF 集合预判额外列族并按所有权单次移交并行参数避免循环引用泄漏, 末位完成者接管或交接领导权), 合并计入 `WriteBufferManager::reserve_mem`;
   6. `Release` 推进 `committed_sequence`, 触发达 `write_buffer_size` 或全局水位 `should_flush()` 的 CF 冻结切换新 `MemTable` (`sync=false` 前台冻结轮转 `WAL` 剥离 `sync_all()`) 并发布新 `SuperVersion`, 最后完成并唤醒全部 Follower.

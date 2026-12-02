@@ -14,7 +14,7 @@ flowchart LR
 ```
 
 - **不可变 `SuperVersion`**: 聚合版本序号, 所属列族标识, 活跃 `MemTable`, 不可变 `MemTable` 列表 (从新到旧), 当前 `Arc<Version>`, 待压实估算字节以及 `ColumnFamilyOptions`.
-- **零大锁统一可见性**: 默认列族直通访问以绕过列族表互斥锁; 全部读入口仅需一次无锁原子加载获取 `SuperVersion` 守卫并在活跃 `MemTable` 为空时跳过活跃表查找, 统一以已提交序列号 (或 `Snapshot` 序列号) 为可见上界, 彻底消除跨锁视图撕裂与读未提交数据风险.
+- **零大锁统一可见性**: 默认列族直通访问且非默认 `ColumnFamily` 通过无锁快照列族表定位; 全部读入口仅需一次无锁原子加载获取 `SuperVersion` 守卫并在活跃 `MemTable` 为空时跳过活跃表查找, 统一以已提交序列号 (或 `Snapshot` 序列号) 为可见上界, 彻底消除跨锁视图撕裂与读未提交数据风险.
 - **延迟文件清理与读缓存驱逐**: 每 CF 维护在途存活 `SuperVersion` 弱引用追踪 (`SuperVersion` 安装前登记弱引用, 读路径保持零热锁). 文件回收遵守文件删除保护窗口, 升级存活弱引用汇总引用文件并裁剪失效引用; 仅当文件脱离 `VersionSet::live_file_numbers()`, 不在压实集合且无在途 `SuperVersion` 引用时, 在锁外执行物理删除并驱逐 `SstReaderCache` 与 `TableCache`.
 - **`DBIterator` 生命周期**: `DBIterator` 持有 `SuperVersion` 与 `SstReaderCache` 透传给 `LevelConcatIterator`; `Drop` 时先释放内部归并迭代器与 `SuperVersion`, 若非关闭态且存在待清理过时 SST, 立即触发延迟补扫回收.
 
@@ -28,5 +28,5 @@ flowchart LR
 ## 3. Snapshot 与双向 DBIterator
 
 - 引擎维护活跃 `Snapshot` 序列号引用计数表, `Snapshot::drop` 自动释放引用, 并向 Compaction 提供严格升序的活跃快照序列号列表用于分段隔离.
-- `DBIterator` 聚合非空活跃 `MemTable`, 不可变 `MemTable` 链, `L0` `SSTableIterator` 与 `L1+` `LevelConcatIterator` 组成 `MergingIterator` (空活跃 `MemTable` 自动跳过, 遍历复用内部键值缓冲并零分配解析序列号与类型), 同时将活跃/不可变内存表与各含墓碑 SST 的 `RangeTombstone` 编译为统一 `FragmentedRangeTombstones`.
+- `DBIterator` 聚合非空活跃 `MemTable`, 不可变 `MemTable` 链, `L0` `SSTableIterator` 与 `L1+` `LevelConcatIterator` 组成 `MergingIterator` (空活跃 `MemTable` 自动跳过, 构造阶段按 `iterate_lower_bound` 与 `iterate_upper_bound` 对 `L0` 与 `L1+` `SSTable` 执行键区间裁剪并跳过不相交文件, 遍历复用内部键值缓冲并零分配解析序列号与类型), 同时将活跃/不可变内存表与各含墓碑 SST 的 `RangeTombstone` 编译为统一 `FragmentedRangeTombstones`.
 - 迭代严格过滤 `seq > read_seq`, 被 `RangeTombstone` (`rseq > point_seq`) 或 `Delete` 掩盖的键, 对 `Merge` 键折叠后再呈现, 并强制遵守 `iterate_lower_bound` 与 `iterate_upper_bound`.

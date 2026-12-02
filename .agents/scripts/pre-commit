@@ -27,4 +27,8 @@ if [ -f "Cargo.toml" ] && echo "$staged" | grep -qE '(\.rs$|Cargo\.(toml|lock)$)
     cargo clippy --all-targets --all-features -- -D warnings
 fi
 
+if [ -f ".agents/tests/Cargo.toml" ] && echo "$staged" | grep -qE '^\.agents/tests/.*(\.rs$|Cargo\.(toml|lock)$)'; then
+    cargo clippy --manifest-path .agents/tests/Cargo.toml --all-targets -- -D warnings
+fi
+
 echo "=== pre-commit: all checks passed ==="
