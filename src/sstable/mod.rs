@@ -15,7 +15,7 @@ pub mod reader_cache;
 pub use builder::{
     ExternalSstInfo, SSTableBuilder, SSTableBuilderOptions, SstBuildOutput, SstFileWriter,
 };
-pub use filter::{BlockedBloomFilterPolicy, FilterPolicy};
+pub use filter::{BlockedBloom2FilterPolicy, BlockedBloomFilterPolicy, FilterPolicy};
 pub use format::{BlockHandle, Footer};
 pub use iterator::SSTableIterator;
 pub use properties::SstProperties;

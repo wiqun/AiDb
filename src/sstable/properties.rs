@@ -10,6 +10,7 @@ use crate::common::{
 pub const PROPERTIES_BLOCK_NAME: &str = "aidb.properties";
 pub const RANGE_DEL_BLOCK_NAME: &str = "aidb.range_del";
 pub const FILTER_BLOCK_PREFIX: &str = "filter.";
+pub const PREFIX_FILTER_BLOCK_PREFIX: &str = "prefix_filter.";
 
 /// SSTable 元数据属性摘要 (包含列族标识, 条目统计与压缩/过滤策略名).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

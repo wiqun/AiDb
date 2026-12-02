@@ -21,7 +21,7 @@ pub use cache::{
 pub use common::{
     ColumnFamilyOptions, CompactionFilter, CompactionPointReader, CompactionRemovalListener,
     CompressionType, DbOptions, Error, FileSystem, FilterDecision, MergeOperator, MergeOutput,
-    PosixFs, ReadOptions, Result, Statistics, StatsSnapshot, WriteOptions,
+    PosixFs, ReadOptions, Result, SliceTransform, Statistics, StatsSnapshot, WriteOptions,
 };
 pub use compaction::{
     CompactionExecutionContext, CompactionJob, CompactionOutput, CompactionPicker,
@@ -38,9 +38,9 @@ pub use manifest::{
 };
 pub use memtable::{ImmutableMemTable, MemLookup, MemTable, MemTableIterator, MemTableStats};
 pub use sstable::{
-    BlockHandle, BlockedBloomFilterPolicy, ExternalSstInfo, FilterPolicy, Footer, SSTableBuilder,
-    SSTableBuilderOptions, SSTableIterator, SSTableOpenOptions, SSTableReader, SstBuildOutput,
-    SstFileWriter, SstLookup, SstProperties,
+    BlockHandle, BlockedBloom2FilterPolicy, BlockedBloomFilterPolicy, ExternalSstInfo,
+    FilterPolicy, Footer, SSTableBuilder, SSTableBuilderOptions, SSTableIterator,
+    SSTableOpenOptions, SSTableReader, SstBuildOutput, SstFileWriter, SstLookup, SstProperties,
 };
 pub use wal::{
     AppendOutcome, BatchOp, BatchOpRef, BatchOpTag, BatchRecord, RecoveredBatch, RecoveryReport,

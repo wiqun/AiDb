@@ -15,7 +15,7 @@ use crate::db::inner::DbInner;
 use crate::db::super_version::{ColumnFamilyData, DbCompactionPointReader};
 use crate::manifest::{FileMetaData, Version, VersionEdit};
 use crate::sstable::{
-    BlockedBloomFilterPolicy, FilterPolicy, SSTableBuilder, SSTableBuilderOptions, sst_path,
+    BlockedBloom2FilterPolicy, FilterPolicy, SSTableBuilder, SSTableBuilderOptions, sst_path,
 };
 
 pub(crate) struct QueueInner {
@@ -352,7 +352,7 @@ fn write_imm_sst(
         .unwrap_or(cf.options.compression);
     let filter_policy: Option<Arc<dyn FilterPolicy>> = if cf.options.bloom_false_positive_rate > 0.0
     {
-        Some(Arc::new(BlockedBloomFilterPolicy::default()))
+        Some(Arc::new(BlockedBloom2FilterPolicy::default()))
     } else {
         None
     };
@@ -367,6 +367,7 @@ fn write_imm_sst(
             enable_block_hash_index: cf.options.enable_block_hash_index,
             compression,
             filter_policy,
+            prefix_extractor: cf.options.prefix_extractor.clone(),
             creation_time: now,
             oldest_key_time: now,
         },

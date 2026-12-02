@@ -84,6 +84,45 @@ impl WriteBatch {
         self.delete_range_cf_id(cf.id(), start, end);
     }
 
+    /// 零拷贝追加 `Put`, 直接接管 `Bytes` 所有权.
+    pub fn put_cf_bytes(&mut self, cf: &ColumnFamilyHandle, key: Bytes, value: Bytes) {
+        self.approx_bytes += key.len() + value.len() + 16;
+        self.ops.push(BatchOp::Put {
+            cf_id: cf.id(),
+            key,
+            value,
+        });
+    }
+
+    /// 零拷贝追加 `Delete`, 直接接管 `Bytes` 所有权.
+    pub fn delete_cf_bytes(&mut self, cf: &ColumnFamilyHandle, key: Bytes) {
+        self.approx_bytes += key.len() + 12;
+        self.ops.push(BatchOp::Delete {
+            cf_id: cf.id(),
+            key,
+        });
+    }
+
+    /// 零拷贝追加 `Merge`, 直接接管 `Bytes` 所有权.
+    pub fn merge_cf_bytes(&mut self, cf: &ColumnFamilyHandle, key: Bytes, operand: Bytes) {
+        self.approx_bytes += key.len() + operand.len() + 16;
+        self.ops.push(BatchOp::Merge {
+            cf_id: cf.id(),
+            key,
+            operand,
+        });
+    }
+
+    /// 零拷贝追加 `DeleteRange`, 直接接管 `Bytes` 所有权.
+    pub fn delete_range_cf_bytes(&mut self, cf: &ColumnFamilyHandle, start: Bytes, end: Bytes) {
+        self.approx_bytes += start.len() + end.len() + 16;
+        self.ops.push(BatchOp::DeleteRange {
+            cf_id: cf.id(),
+            start,
+            end,
+        });
+    }
+
     pub fn len(&self) -> usize {
         self.ops.len()
     }

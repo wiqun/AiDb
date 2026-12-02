@@ -20,7 +20,7 @@ use crate::db::inner::DbInner;
 use crate::manifest::{FileMetaData, Version};
 use crate::memtable::{ImmutableMemTable, MemLookup, MemTable};
 use crate::sstable::{
-    BlockedBloomFilterPolicy, FilterPolicy, SSTableOpenOptions, SSTableReader, SstLookup,
+    BlockedBloom2FilterPolicy, FilterPolicy, SSTableOpenOptions, SSTableReader, SstLookup,
     SstReaderCache, sst_path,
 };
 
@@ -179,7 +179,7 @@ impl<'a> SstReadEnv<'a> {
     ) -> SSTableOpenOptions {
         let filter_policy: Option<Arc<dyn FilterPolicy>> =
             if cf_options.bloom_false_positive_rate > 0.0 {
-                Some(Arc::new(BlockedBloomFilterPolicy::default()))
+                Some(Arc::new(BlockedBloom2FilterPolicy::default()))
             } else {
                 None
             };

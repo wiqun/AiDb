@@ -44,6 +44,45 @@ fn sst_overlaps_bounds(
     true
 }
 
+/// 仅当 `[lo, hi)` 严格落在同一提取前缀区间 `[prefix, prefix_next)` 内时返回 `Some(prefix)`.
+fn single_scan_prefix<'a>(
+    sv: &SuperVersion,
+    lo: Option<&'a [u8]>,
+    hi: Option<&[u8]>,
+) -> Option<&'a [u8]> {
+    let extractor = sv.cf_options.prefix_extractor.as_ref()?;
+    let l = lo?;
+    let h = hi?;
+    if !extractor.in_domain(l) {
+        return None;
+    }
+    let prefix = extractor.transform(l);
+    if prefix.is_empty() {
+        return None;
+    }
+    if let Some(pos) = prefix.iter().rposition(|&b| b < 0xff) {
+        let len = pos + 1;
+        if h.len() > len {
+            return None;
+        }
+        let mut upper = [0u8; 256];
+        if len <= upper.len() {
+            upper[..len].copy_from_slice(&prefix[..len]);
+            upper[pos] += 1;
+            if h > &upper[..len] {
+                return None;
+            }
+        } else {
+            let mut v = prefix[..len].to_vec();
+            v[pos] += 1;
+            if h > v.as_slice() {
+                return None;
+            }
+        }
+    }
+    Some(prefix)
+}
+
 fn append_sst_range_tombstones(
     meta: &crate::manifest::FileMetaData,
     reader: &SSTableReader,
@@ -80,12 +119,14 @@ fn open_sst_reader(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_l0_iterators(
     sv: &SuperVersion,
     env: &SstReadEnv<'_>,
     read_opts: &ReadOptions,
     lo: Option<&[u8]>,
     hi: Option<&[u8]>,
+    scan_prefix: Option<&[u8]>,
     children: &mut Vec<Box<dyn InternalIterator>>,
     all_rts: &mut Vec<RangeTombstone>,
 ) -> Result<()> {
@@ -96,6 +137,11 @@ fn add_l0_iterators(
         let reader = open_sst_reader(meta, sv, env)?;
         if meta.has_range_tombstones {
             append_sst_range_tombstones(meta, &reader, all_rts);
+        }
+        if let Some(prefix) = scan_prefix
+            && !reader.prefix_may_match(prefix)
+        {
+            continue;
         }
         children.push(Box::new(reader.iter(read_opts.clone())));
     }
@@ -110,6 +156,7 @@ fn add_level_iterators(
     read_opts: &ReadOptions,
     lo: Option<&[u8]>,
     hi: Option<&[u8]>,
+    scan_prefix: Option<&[u8]>,
     children: &mut Vec<Box<dyn InternalIterator>>,
     all_rts: &mut Vec<RangeTombstone>,
 ) -> Result<()> {
@@ -132,6 +179,11 @@ fn add_level_iterators(
         let reader = open_sst_reader(meta, sv, env)?;
         if meta.has_range_tombstones {
             append_sst_range_tombstones(meta, &reader, all_rts);
+        }
+        if let Some(prefix) = scan_prefix
+            && !reader.prefix_may_match(prefix)
+        {
+            return Ok(());
         }
         children.push(Box::new(reader.iter(read_opts.clone())));
         return Ok(());
@@ -168,6 +220,7 @@ impl DBIterator {
         let mut all_rts: Vec<RangeTombstone> = Vec::new();
         let lo = read_opts.iterate_lower_bound.as_deref();
         let hi = read_opts.iterate_upper_bound.as_deref();
+        let scan_prefix = single_scan_prefix(&sv, lo, hi);
 
         if !sv.active_mem.is_empty() {
             if sv.active_mem.has_range_tombstones() {
@@ -182,7 +235,16 @@ impl DBIterator {
             children.push(Box::new(imm.iter()));
         }
 
-        add_l0_iterators(&sv, env, &read_opts, lo, hi, &mut children, &mut all_rts)?;
+        add_l0_iterators(
+            &sv,
+            env,
+            &read_opts,
+            lo,
+            hi,
+            scan_prefix,
+            &mut children,
+            &mut all_rts,
+        )?;
         for lvl in 1..sv.version.max_levels() {
             add_level_iterators(
                 &sv,
@@ -191,6 +253,7 @@ impl DBIterator {
                 &read_opts,
                 lo,
                 hi,
+                scan_prefix,
                 &mut children,
                 &mut all_rts,
             )?;

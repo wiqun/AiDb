@@ -8,6 +8,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::error::{Error, Result};
 use crate::common::extensions::{CompactionFilter, CompactionRemovalListener, MergeOperator};
+
+/// 前缀提取器契约, 用于在 `SSTable` 内构建 `PrefixBloom` 加速同前缀范围扫描.
+pub trait SliceTransform: Send + Sync {
+    /// 提取器稳定名称标识.
+    fn name(&self) -> &str;
+
+    /// 从完整 `UserKey` 中切出前缀切片 (须保证切片字典序与前缀区间一致).
+    fn transform<'a>(&self, key: &'a [u8]) -> &'a [u8];
+
+    /// 判断 `key` 是否包含可提取的有效前缀.
+    fn in_domain(&self, key: &[u8]) -> bool;
+}
 use crate::common::fs::FileSystem;
 use crate::common::statistics::Statistics;
 
@@ -184,6 +196,8 @@ pub struct ColumnFamilyOptions {
     pub compaction_filter: Option<Arc<dyn CompactionFilter>>,
     #[serde(skip)]
     pub compaction_removal_listener: Option<Arc<dyn CompactionRemovalListener>>,
+    #[serde(skip)]
+    pub prefix_extractor: Option<Arc<dyn SliceTransform>>,
 }
 
 impl fmt::Debug for ColumnFamilyOptions {
@@ -229,6 +243,7 @@ impl Default for ColumnFamilyOptions {
             merge_operator: None,
             compaction_filter: None,
             compaction_removal_listener: None,
+            prefix_extractor: None,
         }
     }
 }
