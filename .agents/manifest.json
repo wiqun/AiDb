@@ -39,7 +39,8 @@
     "glob": "src/*/specs",
     "require_test_pair": true,
     "require_test_link": true,
-    "check_test_doc_structure": true
+    "check_test_doc_structure": true,
+    "require_mermaid": true
   },
   "glossary": {
     "file": "GLOSSARY.md",

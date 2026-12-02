@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! AiDb: 纯同步, 零运行时耦合的 Rust 嵌入式 LSM-Tree 存储引擎.
 
 pub mod cache;
