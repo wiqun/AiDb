@@ -497,3 +497,143 @@ fn range_tombstone_split_across_rotated_l1_ssts_preserves_boundary_reads() {
     }
     assert_rotated_l1_tombstone_invariants(&db, &snap, &deleted);
 }
+
+#[test]
+fn db_iter_pruning_and_cf_table_and_parallel_multicf() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cf_opts = test_cf_opts();
+    cf_opts.level0_compaction_trigger = 16;
+    cf_opts.level0_slowdown_writes_trigger = 20;
+    cf_opts.level0_stop_writes_trigger = 36;
+    let db = std::sync::Arc::new(
+        DB::open_cf(
+            dir.path(),
+            test_db_opts(),
+            vec![
+                ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf_opts.clone()),
+                ColumnFamilyDescriptor::new("sub", cf_opts.clone()),
+            ],
+        )
+        .expect("open"),
+    );
+    let sub = db.cf_handle("sub").expect("sub");
+    let wo = WriteOptions::default();
+
+    // 1. Disjoint L0 SSTs + L1 SST + DeleteRange pruning
+    db.put(&wo, b"a_01", b"v1").expect("put");
+    db.put(&wo, b"a_02", b"v2").expect("put");
+    db.flush().expect("f1");
+    db.compact_range(None, None).expect("l1");
+
+    db.put(&wo, b"m_01", b"mv1").expect("put");
+    db.delete_range(&wo, b"m_01", b"m_02").expect("delr");
+    db.flush().expect("f2");
+    db.put(&wo, b"z_01", b"zv1").expect("put");
+    db.flush().expect("f3");
+
+    let ro_mid = ReadOptions {
+        iterate_lower_bound: Some(bytes::Bytes::from_static(b"m_00")),
+        iterate_upper_bound: Some(bytes::Bytes::from_static(b"z_00")),
+        ..ReadOptions::default()
+    };
+    let mut it = db.iter(ro_mid).expect("iter");
+    it.seek_to_first();
+    assert!(!it.valid());
+    let ro_tail = ReadOptions {
+        iterate_lower_bound: Some(bytes::Bytes::from_static(b"y_00")),
+        iterate_upper_bound: Some(bytes::Bytes::from_static(b"z_99")),
+        ..ReadOptions::default()
+    };
+    let mut it_tail = db.iter(ro_tail).expect("iter tail");
+    it_tail.seek_to_last();
+    assert!(it_tail.valid());
+    assert_eq!(it_tail.key(), b"z_01");
+    assert_eq!(it_tail.value(), b"zv1");
+
+    // 2. Concurrent multi-CF writes + long key (>256B) point seek
+    let mut handles = Vec::new();
+    for tid in 0..8u32 {
+        let db_c = std::sync::Arc::clone(&db);
+        let sub_c = sub.clone();
+        handles.push(std::thread::spawn(move || {
+            let w = WriteOptions::default();
+            for j in 0..20u32 {
+                let mut wb = crate::WriteBatch::new();
+                let mut long_k = vec![b'k'; 280];
+                long_k[..4].copy_from_slice(&tid.to_be_bytes());
+                long_k[4..8].copy_from_slice(&j.to_be_bytes());
+                wb.put(&long_k, b"def_v");
+                wb.put_cf(&sub_c, &long_k, b"sub_v");
+                db_c.write(&w, wb).expect("wb");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("join");
+    }
+    db.flush().expect("flush def");
+    db.flush_cf(&sub).expect("flush sub");
+
+    let ro = ReadOptions::default();
+    let mut check_k = vec![b'k'; 280];
+    check_k[..4].copy_from_slice(&5u32.to_be_bytes());
+    check_k[4..8].copy_from_slice(&17u32.to_be_bytes());
+    assert_eq!(
+        db.get(&ro, &check_k).expect("get def").as_deref(),
+        Some(b"def_v".as_slice())
+    );
+    assert_eq!(
+        db.get_cf(&ro, &sub, &check_k).expect("get sub").as_deref(),
+        Some(b"sub_v".as_slice())
+    );
+
+    // 3. cf_table create_cf / drop_cf sync
+    let tmp_cf = db.create_column_family("tmp", cf_opts).expect("create");
+    db.put_cf(&wo, &tmp_cf, b"tk", b"tv").expect("put tmp");
+    assert_eq!(
+        db.get_cf(&ro, &tmp_cf, b"tk").expect("get tmp").as_deref(),
+        Some(b"tv".as_slice())
+    );
+    db.drop_column_family(&tmp_cf).expect("drop");
+    assert!(matches!(
+        db.get_cf(&ro, &tmp_cf, b"tk"),
+        Err(crate::Error::ColumnFamilyDropped(_))
+    ));
+}
+
+#[test]
+fn multicf_default_cf_writes_exceeding_total_wal_limit_no_stall() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut db_opts = test_db_opts();
+    db_opts.max_wal_size = 4096;
+    db_opts.max_total_wal_size = 8192;
+    let cf_opts = test_cf_opts();
+    let db = DB::open_cf(
+        dir.path(),
+        db_opts,
+        vec![
+            ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf_opts.clone()),
+            ColumnFamilyDescriptor::new("sub", cf_opts.clone()),
+            ColumnFamilyDescriptor::new("raft", cf_opts),
+        ],
+    )
+    .expect("open");
+    let sub = db.cf_handle("sub").expect("sub");
+    let wo = WriteOptions::default();
+    db.put_cf(&wo, &sub, b"cold_k", b"cold_v").expect("put sub");
+
+    let val = [b'x'; 512];
+    for i in 0..80u32 {
+        db.put(&wo, format!("dk_{i:04}").as_bytes(), &val)
+            .expect("put default");
+    }
+    let ro = ReadOptions::default();
+    assert_eq!(
+        db.get_cf(&ro, &sub, b"cold_k").expect("get sub").as_deref(),
+        Some(b"cold_v".as_slice())
+    );
+    assert_eq!(
+        db.get(&ro, b"dk_0079").expect("get def").as_deref(),
+        Some(val.as_slice())
+    );
+}

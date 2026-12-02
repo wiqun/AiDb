@@ -30,6 +30,132 @@ pub struct DBIterator {
     err: Option<Error>,
 }
 
+fn sst_overlaps_bounds(
+    meta: &crate::manifest::FileMetaData,
+    lo: Option<&[u8]>,
+    hi: Option<&[u8]>,
+) -> bool {
+    if lo.is_some_and(|l| meta.largest_user_key() < l) {
+        return false;
+    }
+    if hi.is_some_and(|h| meta.smallest_user_key() >= h) {
+        return false;
+    }
+    true
+}
+
+fn append_sst_range_tombstones(
+    meta: &crate::manifest::FileMetaData,
+    reader: &SSTableReader,
+    out: &mut Vec<RangeTombstone>,
+) {
+    for frag in reader.range_tombstones().fragments() {
+        for &seq in &frag.seqs {
+            let effective = if seq == 0 && meta.global_seqno != 0 {
+                meta.global_seqno
+            } else {
+                seq
+            };
+            out.push(RangeTombstone {
+                start: frag.start.clone(),
+                end: frag.end.clone(),
+                sequence: effective,
+            });
+        }
+    }
+}
+
+fn open_sst_reader(
+    meta: &crate::manifest::FileMetaData,
+    sv: &SuperVersion,
+    env: &SstReadEnv<'_>,
+) -> Result<Arc<SSTableReader>> {
+    env.reader_cache.get_or_open(meta.file_number, || {
+        let path = sst_path(env.db_dir, meta.file_number);
+        SSTableReader::open(
+            env.fs.as_ref(),
+            &path,
+            env.open_options(meta, &sv.cf_options),
+        )
+    })
+}
+
+fn add_l0_iterators(
+    sv: &SuperVersion,
+    env: &SstReadEnv<'_>,
+    read_opts: &ReadOptions,
+    lo: Option<&[u8]>,
+    hi: Option<&[u8]>,
+    children: &mut Vec<Box<dyn InternalIterator>>,
+    all_rts: &mut Vec<RangeTombstone>,
+) -> Result<()> {
+    for meta in sv.version.level(0) {
+        if !sst_overlaps_bounds(meta, lo, hi) {
+            continue;
+        }
+        let reader = open_sst_reader(meta, sv, env)?;
+        if meta.has_range_tombstones {
+            append_sst_range_tombstones(meta, &reader, all_rts);
+        }
+        children.push(Box::new(reader.iter(read_opts.clone())));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_level_iterators(
+    sv: &SuperVersion,
+    lvl: usize,
+    env: &SstReadEnv<'_>,
+    read_opts: &ReadOptions,
+    lo: Option<&[u8]>,
+    hi: Option<&[u8]>,
+    children: &mut Vec<Box<dyn InternalIterator>>,
+    all_rts: &mut Vec<RangeTombstone>,
+) -> Result<()> {
+    let level_files = sv.version.level(lvl);
+    if level_files.is_empty() {
+        return Ok(());
+    }
+    let start = lo.map_or(0, |l| {
+        level_files.partition_point(|f| f.largest_user_key() < l)
+    });
+    let end = hi.map_or(level_files.len(), |h| {
+        level_files.partition_point(|f| f.smallest_user_key() < h)
+    });
+    if start >= end {
+        return Ok(());
+    }
+    let slice = &level_files[start..end];
+    if slice.len() == 1 {
+        let meta = &slice[0];
+        let reader = open_sst_reader(meta, sv, env)?;
+        if meta.has_range_tombstones {
+            append_sst_range_tombstones(meta, &reader, all_rts);
+        }
+        children.push(Box::new(reader.iter(read_opts.clone())));
+        return Ok(());
+    }
+    for meta in slice {
+        if meta.has_range_tombstones {
+            let reader = open_sst_reader(meta, sv, env)?;
+            append_sst_range_tombstones(meta, &reader, all_rts);
+        }
+    }
+    let base_opts = env.open_options(&slice[0], &sv.cf_options);
+    children.push(Box::new(
+        LevelConcatIterator::new(
+            slice.to_vec(),
+            env.db_dir.to_path_buf(),
+            Arc::clone(env.fs),
+            base_opts,
+            read_opts.clone(),
+        )
+        .with_reader_cache(Arc::clone(env.reader_cache)),
+    ));
+    Ok(())
+}
+
 impl DBIterator {
     pub(crate) fn open(
         db: Arc<DbInner>,
@@ -40,90 +166,41 @@ impl DBIterator {
     ) -> Result<Self> {
         let mut children: Vec<Box<dyn InternalIterator>> = Vec::new();
         let mut all_rts: Vec<RangeTombstone> = Vec::new();
+        let lo = read_opts.iterate_lower_bound.as_deref();
+        let hi = read_opts.iterate_upper_bound.as_deref();
 
         if !sv.active_mem.is_empty() {
-            all_rts.extend(sv.active_mem.raw_range_tombstones());
+            if sv.active_mem.has_range_tombstones() {
+                all_rts.extend(sv.active_mem.raw_range_tombstones());
+            }
             children.push(Box::new(sv.active_mem.iter()));
         }
-
         for imm in &sv.imm_mems {
-            all_rts.extend(imm.raw_range_tombstones());
+            if imm.has_range_tombstones() {
+                all_rts.extend(imm.raw_range_tombstones());
+            }
             children.push(Box::new(imm.iter()));
         }
 
-        for meta in sv.version.level(0) {
-            let reader = env.reader_cache.get_or_open(meta.file_number, || {
-                let path = sst_path(env.db_dir, meta.file_number);
-                SSTableReader::open(
-                    env.fs.as_ref(),
-                    &path,
-                    env.open_options(meta, &sv.cf_options),
-                )
-            })?;
-            if meta.has_range_tombstones {
-                for frag in reader.range_tombstones().fragments() {
-                    for &seq in &frag.seqs {
-                        let effective = if seq == 0 && meta.global_seqno != 0 {
-                            meta.global_seqno
-                        } else {
-                            seq
-                        };
-                        all_rts.push(RangeTombstone {
-                            start: frag.start.clone(),
-                            end: frag.end.clone(),
-                            sequence: effective,
-                        });
-                    }
-                }
-            }
-            children.push(Box::new(reader.iter(read_opts.clone())));
-        }
-
+        add_l0_iterators(&sv, env, &read_opts, lo, hi, &mut children, &mut all_rts)?;
         for lvl in 1..sv.version.max_levels() {
-            let files = sv.version.level(lvl).to_vec();
-            if files.is_empty() {
-                continue;
-            }
-            for meta in &files {
-                if meta.has_range_tombstones {
-                    let reader = env.reader_cache.get_or_open(meta.file_number, || {
-                        let path = sst_path(env.db_dir, meta.file_number);
-                        SSTableReader::open(
-                            env.fs.as_ref(),
-                            &path,
-                            env.open_options(meta, &sv.cf_options),
-                        )
-                    })?;
-                    for frag in reader.range_tombstones().fragments() {
-                        for &seq in &frag.seqs {
-                            let effective = if seq == 0 && meta.global_seqno != 0 {
-                                meta.global_seqno
-                            } else {
-                                seq
-                            };
-                            all_rts.push(RangeTombstone {
-                                start: frag.start.clone(),
-                                end: frag.end.clone(),
-                                sequence: effective,
-                            });
-                        }
-                    }
-                }
-            }
-            let base_opts = env.open_options(&files[0], &sv.cf_options);
-            children.push(Box::new(
-                LevelConcatIterator::new(
-                    files,
-                    env.db_dir.to_path_buf(),
-                    Arc::clone(env.fs),
-                    base_opts,
-                    read_opts.clone(),
-                )
-                .with_reader_cache(Arc::clone(env.reader_cache)),
-            ));
+            add_level_iterators(
+                &sv,
+                lvl,
+                env,
+                &read_opts,
+                lo,
+                hi,
+                &mut children,
+                &mut all_rts,
+            )?;
         }
 
-        let range_tombstones = FragmentedRangeTombstones::from_tombstones(all_rts);
+        let range_tombstones = if all_rts.is_empty() {
+            FragmentedRangeTombstones::default()
+        } else {
+            FragmentedRangeTombstones::from_tombstones(all_rts)
+        };
         Ok(Self {
             db,
             sv: Some(sv),

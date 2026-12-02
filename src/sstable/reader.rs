@@ -338,23 +338,30 @@ impl SSTableReader {
             return Ok(range_del_fallback(range_del_seq));
         }
 
-        let mut iter = data_block.iter(true, self.global_seqno);
+        let mut lookup: Option<SstLookup> = None;
         encode_internal_key_buffered(user_key, read_seq, ValueType::Put, |target| {
-            iter.seek(target);
-        });
-        iter.status()?;
+            lookup = data_block.seek_internal_point(target, self.global_seqno, |k, v| {
+                if extract_user_key(k) != user_key {
+                    return Ok(range_del_fallback(range_del_seq));
+                }
+                let point_seq = extract_sequence(k)?;
+                if range_del_seq.is_some_and(|rseq| point_seq < rseq) {
+                    return Ok(SstLookup::Deleted);
+                }
+                match extract_value_type(k)? {
+                    ValueType::Put => Ok(SstLookup::Found(v)),
+                    ValueType::Delete | ValueType::RangeDelete => Ok(SstLookup::Deleted),
+                    ValueType::Merge => Ok(SstLookup::Merge(v)),
+                }
+            })?;
+            Ok::<_, Error>(())
+        })?;
 
-        if iter.valid() && extract_user_key(iter.key()) == user_key {
-            let point_seq = extract_sequence(iter.key())?;
-            if range_del_seq.is_some_and(|rseq| point_seq < rseq) {
-                return Ok(SstLookup::Deleted);
+        if let Some(res) = lookup {
+            if matches!(res, SstLookup::NotFound) {
+                self.record_bloom_fp();
             }
-            return match extract_value_type(iter.key())? {
-                ValueType::Put => Ok(SstLookup::Found(iter.value_bytes())),
-                ValueType::Delete => Ok(SstLookup::Deleted),
-                ValueType::Merge => Ok(SstLookup::Merge(iter.value_bytes())),
-                ValueType::RangeDelete => Ok(SstLookup::Deleted),
-            };
+            return Ok(res);
         }
 
         self.record_bloom_fp();
@@ -379,16 +386,15 @@ impl SSTableReader {
         user_key: &[u8],
         read_seq: SequenceNumber,
     ) -> Result<Option<BlockHandle>> {
-        let mut index_iter = self.index_block.iter(true, None);
+        let mut handle = None;
         encode_internal_key_buffered(user_key, read_seq, ValueType::Put, |target| {
-            index_iter.seek(target);
-        });
-        index_iter.status()?;
-        if !index_iter.valid() {
-            return Ok(None);
-        }
-        let (handle, _) = BlockHandle::decode_from(index_iter.value())?;
-        Ok(Some(handle))
+            handle = self.index_block.seek_internal_point(target, None, |_, v| {
+                let (h, _) = BlockHandle::decode_from(&v)?;
+                Ok(h)
+            })?;
+            Ok::<_, Error>(())
+        })?;
+        Ok(handle)
     }
 
     fn record_bloom_fp(&self) {

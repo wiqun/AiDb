@@ -129,7 +129,11 @@ impl DB {
             active_wal,
             false,
         ));
-        self.inner.cfs.write().insert(cf_id, data);
+        {
+            let mut cfs = self.inner.cfs.write();
+            cfs.insert(cf_id, data);
+            self.inner.sync_cf_table(&cfs);
+        }
         self.inner.cf_names.write().insert(name.to_string(), cf_id);
         self.inner.has_extra_cfs.store(true, Ordering::Release);
         Ok(ColumnFamilyHandle::new(cf_id, name.to_string()))
@@ -147,6 +151,10 @@ impl DB {
             .filter(|c| !c.is_dropped())
             .ok_or_else(|| Error::ColumnFamilyDropped(cf.id()))?;
         cf_data.dropped.store(true, Ordering::Release);
+        {
+            let cfs = self.inner.cfs.read();
+            self.inner.sync_cf_table(&cfs);
+        }
         self.inner.cf_names.write().remove(cf.name());
 
         self.inner.version_set.lock().log_and_apply(VersionEdit {

@@ -10,6 +10,7 @@ pub mod options;
 pub mod snapshot;
 pub mod super_version;
 pub mod write_batch;
+mod write_group;
 pub mod write_stall;
 pub mod write_thread;
 

@@ -143,6 +143,7 @@ pub(crate) fn open_db(
     let has_extra_cfs = AtomicBool::new(cfs_map.len() > 1);
     let next_file_number = vs.next_file_number_handle();
     let reader_cache = Arc::new(SstReaderCache::new(opts.max_open_files));
+    let cf_table = arc_swap::ArcSwap::from_pointee(crate::db::inner::build_cf_table(&cfs_map));
 
     let inner = Arc::new(DbInner {
         db_dir: dir,
@@ -161,6 +162,7 @@ pub(crate) fn open_db(
         default_cf,
         has_extra_cfs,
         cfs: RwLock::new(cfs_map),
+        cf_table,
         cf_names: RwLock::new(cf_names),
         committed_seq: Arc::new(AtomicU64::new(max_seq)),
         next_seq: AtomicU64::new(max_seq + 1),
