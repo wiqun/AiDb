@@ -637,3 +637,82 @@ fn multicf_default_cf_writes_exceeding_total_wal_limit_no_stall() {
         Some(val.as_slice())
     );
 }
+
+#[test]
+fn prefix_bloom_skips_unrelated_l0_sst_and_preserves_range_tombstones() {
+    use crate::WriteBatch;
+    use bytes::Bytes;
+
+    struct ColonPrefix;
+    impl crate::SliceTransform for ColonPrefix {
+        fn name(&self) -> &str {
+            "colon"
+        }
+        fn transform<'a>(&self, key: &'a [u8]) -> &'a [u8] {
+            match key.iter().position(|&b| b == b':') {
+                Some(idx) => &key[..=idx],
+                None => key,
+            }
+        }
+        fn in_domain(&self, key: &[u8]) -> bool {
+            key.contains(&b':')
+        }
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let mut cf_opts = test_cf_opts();
+    cf_opts.prefix_extractor = Some(Arc::new(ColonPrefix));
+    cf_opts.level0_compaction_trigger = 8;
+    cf_opts.level0_slowdown_writes_trigger = 16;
+    cf_opts.level0_stop_writes_trigger = 32;
+    let db = DB::open_cf(
+        dir.path(),
+        test_db_opts(),
+        vec![ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf_opts)],
+    )
+    .expect("open");
+    let cf = db.default_cf_handle();
+    let wo = WriteOptions::default();
+
+    // L0 SST #1: 仅含 p1: 与 p3:
+    let mut wb1 = WriteBatch::new();
+    wb1.put_cf_bytes(&cf, Bytes::from_static(b"p1:a"), Bytes::from_static(b"1"));
+    wb1.put_cf_bytes(&cf, Bytes::from_static(b"p1:b"), Bytes::from_static(b"2"));
+    wb1.put_cf_bytes(&cf, Bytes::from_static(b"p3:z"), Bytes::from_static(b"3"));
+    db.write(&wo, wb1).expect("w1");
+    db.flush().expect("flush1");
+
+    // L0 SST #2: 仅含 p2:a 与跨区间范围墓碑 [p1:b, p1:c)
+    let mut wb2 = WriteBatch::new();
+    wb2.put_cf_bytes(&cf, Bytes::from_static(b"p2:a"), Bytes::from_static(b"20"));
+    wb2.delete_range_cf_bytes(
+        &cf,
+        Bytes::from_static(b"p1:b"),
+        Bytes::from_static(b"p1:c"),
+    );
+    db.write(&wo, wb2).expect("w2");
+    db.flush().expect("flush2");
+
+    // 扫描 p1: 区间 [p1:, p1;) 必须命中 p1:a 且被 L0 SST #2 的 RangeTombstone 正确屏蔽 p1:b
+    let ro = ReadOptions {
+        iterate_lower_bound: Some(Bytes::from_static(b"p1:")),
+        iterate_upper_bound: Some(Bytes::from_static(b"p1;")),
+        ..ReadOptions::default()
+    };
+    let mut it = db.iter(ro).expect("iter");
+    it.seek(b"p1:");
+    let mut got = Vec::new();
+    while it.valid() && it.key() < b"p1;".as_slice() {
+        got.push((it.key().to_vec(), it.value().to_vec()));
+        it.next();
+    }
+    assert_eq!(got, vec![(b"p1:a".to_vec(), b"1".to_vec())]);
+
+    // multi_get_pinned_cf 验证零拷贝多键点查
+    let pinned = db
+        .multi_get_pinned_cf(&ReadOptions::default(), &cf, &[b"p1:a", b"p1:b", b"p2:a"])
+        .expect("mget");
+    assert_eq!(pinned[0].as_deref(), Some(b"1".as_slice()));
+    assert!(pinned[1].is_none());
+    assert_eq!(pinned[2].as_deref(), Some(b"20".as_slice()));
+}

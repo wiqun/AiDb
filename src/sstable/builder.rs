@@ -8,15 +8,15 @@ use bytes::Bytes;
 
 use crate::common::{
     CompressionType, Error, FileSystem, MAX_SEQUENCE, RangeTombstone, Result, SequenceNumber,
-    ValueType, WritableFile, compare_internal_key, encode_internal_key, extract_sequence,
-    extract_user_key, extract_value_type,
+    SliceTransform, ValueType, WritableFile, compare_internal_key, encode_internal_key,
+    extract_sequence, extract_user_key, extract_value_type,
 };
 use crate::sstable::block::{BlockBuilder, find_short_successor, find_shortest_separator_into};
-use crate::sstable::filter::{BlockedBloomFilterPolicy, FilterPolicy};
+use crate::sstable::filter::{BlockedBloom2FilterPolicy, FilterPolicy};
 use crate::sstable::format::{BlockHandle, Footer, append_encoded_block};
 use crate::sstable::properties::{
-    FILTER_BLOCK_PREFIX, PROPERTIES_BLOCK_NAME, RANGE_DEL_BLOCK_NAME, SstProperties,
-    encode_range_dels,
+    FILTER_BLOCK_PREFIX, PREFIX_FILTER_BLOCK_PREFIX, PROPERTIES_BLOCK_NAME, RANGE_DEL_BLOCK_NAME,
+    SstProperties, encode_range_dels,
 };
 
 const WRITE_BUF_FLUSH_THRESHOLD: usize = 256 * 1024;
@@ -37,6 +37,7 @@ pub struct SSTableBuilderOptions {
     pub enable_block_hash_index: bool,
     pub compression: CompressionType,
     pub filter_policy: Option<Arc<dyn FilterPolicy>>,
+    pub prefix_extractor: Option<Arc<dyn SliceTransform>>,
     pub creation_time: u64,
     pub oldest_key_time: u64,
 }
@@ -49,7 +50,8 @@ impl Default for SSTableBuilderOptions {
             block_restart_interval: 16,
             enable_block_hash_index: true,
             compression: CompressionType::Lz4,
-            filter_policy: Some(Arc::new(BlockedBloomFilterPolicy::default())),
+            filter_policy: Some(Arc::new(BlockedBloom2FilterPolicy::default())),
+            prefix_extractor: None,
             creation_time: 0,
             oldest_key_time: 0,
         }
@@ -80,6 +82,8 @@ pub struct SSTableBuilder {
     last_key: Vec<u8>,
     filter_key_buf: Vec<u8>,
     filter_key_ends: Vec<usize>,
+    prefix_key_buf: Vec<u8>,
+    prefix_key_ends: Vec<usize>,
     range_tombstones: Vec<RangeTombstone>,
     smallest_key: Option<Vec<u8>>,
     largest_key: Option<Vec<u8>>,
@@ -127,6 +131,8 @@ impl SSTableBuilder {
             last_key: Vec::with_capacity(64),
             filter_key_buf: Vec::new(),
             filter_key_ends: Vec::new(),
+            prefix_key_buf: Vec::new(),
+            prefix_key_ends: Vec::new(),
             range_tombstones: Vec::new(),
             smallest_key: None,
             largest_key: None,
@@ -194,20 +200,16 @@ impl SSTableBuilder {
 
         if self.options.filter_policy.is_some() {
             let user_key = extract_user_key(internal_key);
-            let last_uk = if self.filter_key_ends.is_empty() {
-                &[][..]
-            } else {
-                let n = self.filter_key_ends.len();
-                let start = if n >= 2 {
-                    self.filter_key_ends[n - 2]
-                } else {
-                    0
-                };
-                &self.filter_key_buf[start..self.filter_key_ends[n - 1]]
-            };
-            if self.filter_key_ends.is_empty() || last_uk != user_key {
-                self.filter_key_buf.extend_from_slice(user_key);
-                self.filter_key_ends.push(self.filter_key_buf.len());
+            append_dedup_key(
+                &mut self.filter_key_buf,
+                &mut self.filter_key_ends,
+                user_key,
+            );
+            if let Some(extractor) = &self.options.prefix_extractor
+                && extractor.in_domain(user_key)
+            {
+                let prefix = extractor.transform(user_key);
+                append_dedup_key(&mut self.prefix_key_buf, &mut self.prefix_key_ends, prefix);
             }
         }
 
@@ -357,16 +359,22 @@ impl SSTableBuilder {
         if let Some(policy) = self.options.filter_policy.clone()
             && !self.filter_key_ends.is_empty()
         {
-            let mut refs: Vec<&[u8]> = Vec::with_capacity(self.filter_key_ends.len());
-            let mut start = 0usize;
-            for &end in &self.filter_key_ends {
-                refs.push(&self.filter_key_buf[start..end]);
-                start = end;
-            }
-            let filter_bytes = policy.create_filter(&refs);
+            let filter_bytes =
+                build_filter_from_buf(&*policy, &self.filter_key_buf, &self.filter_key_ends);
             let handle = self.write_encoded_block(&filter_bytes, CompressionType::None)?;
             self.properties.filter_size = handle.size;
             meta_entries.push((format!("{FILTER_BLOCK_PREFIX}{}", policy.name()), handle));
+
+            if !self.prefix_key_ends.is_empty() {
+                let pf_bytes =
+                    build_filter_from_buf(&*policy, &self.prefix_key_buf, &self.prefix_key_ends);
+                let pf_handle = self.write_encoded_block(&pf_bytes, CompressionType::None)?;
+                self.properties.filter_size += pf_handle.size;
+                meta_entries.push((
+                    format!("{PREFIX_FILTER_BLOCK_PREFIX}{}", policy.name()),
+                    pf_handle,
+                ));
+            }
         }
 
         if !self.range_tombstones.is_empty() {
@@ -433,6 +441,30 @@ impl SSTableBuilder {
             ValueType::Put | ValueType::RangeDelete => {}
         }
     }
+}
+
+fn append_dedup_key(buf: &mut Vec<u8>, ends: &mut Vec<usize>, key: &[u8]) {
+    let last = if ends.is_empty() {
+        &[][..]
+    } else {
+        let n = ends.len();
+        let start = if n >= 2 { ends[n - 2] } else { 0 };
+        &buf[start..ends[n - 1]]
+    };
+    if ends.is_empty() || last != key {
+        buf.extend_from_slice(key);
+        ends.push(buf.len());
+    }
+}
+
+fn build_filter_from_buf(policy: &dyn FilterPolicy, buf: &[u8], ends: &[usize]) -> Vec<u8> {
+    let mut refs: Vec<&[u8]> = Vec::with_capacity(ends.len());
+    let mut start = 0usize;
+    for &end in ends {
+        refs.push(&buf[start..end]);
+        start = end;
+    }
+    policy.create_filter(&refs)
 }
 
 /// 外部批量导入生成的 SST 文件元信息 (`seq = 0`).

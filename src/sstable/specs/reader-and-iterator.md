@@ -15,8 +15,8 @@
 - **文件句柄与缓存接入**:
   - 若配置 `table_cache`, 通过 `TableCache::get_or_open` 获取 `Arc<dyn RandomAccessFile>`; 否则直接通过 `fs.open_random_access(path)` 打开.
   - 打开阶段加载并解析 `Footer`, `MetaIndexBlock`, `IndexBlock`, 可选 `Filter` 块, `RangeTombstone` 块与 `SstProperties`.
-  - `IndexBlock` 与 `Filter` 块优先通过 `BlockCache::get_pinned` / `insert_pinned(..., BlockPriority::High)` 常驻缓存并持有 `PinGuard`, 避免高频点查反复解码索引和布隆过滤器.
-  - `DataBlock` 在 `ReadOptions::fill_cache = true` 时按 `BlockPriority::Data` 读写 `BlockCache`; `fill_cache = false` (如 Compaction 顺序扫) 绕过 `BlockCache` 写入, 防止污染热缓存.
+  - `IndexBlock` 与 `Filter` (`filter.*` / `prefix_filter.*`) 块优先通过 `BlockCache::get_pinned` / `insert_pinned(..., BlockPriority::High)` 常驻缓存并持有 `PinGuard`, 避免高频点查反复解码索引和布隆过滤器; `SSTableReader` 根据 `SstProperties.filter_policy_name` 自动兼容解码 `aidb.BlockedBloom` 与 `aidb.BlockedBloom2`.
+  - `DataBlock` 在 `ReadOptions::fill_cache = true` 时按 `BlockPriority::Data` 通过 `get_parsed` / `insert_parsed` 缓存已解析的 `Arc<Block>` 视图; `fill_cache = false` (如 Compaction 顺序扫) 绕过 `BlockCache` 写入, 防止污染热缓存.
 - **`SstReaderCache` 无锁读缓存**:
   - 提供 16 分片, 读路径无锁的并发 `SSTableReader` 缓存 (`new(max_open_files)`, `get_or_open`, `get_or_open_with`, `evict(file_number)`).
   - 读热路径完全无互斥锁竞争并直接复用已解析的 `Footer`, `IndexBlock`, `Filter` 与 `RangeTombstone`; 仅缓存未命中时按分片锁打开并按有界容量淘汰.

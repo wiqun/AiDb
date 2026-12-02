@@ -109,6 +109,119 @@ fn bloom_double_hash(data: &[u8]) -> (u64, u64) {
     (h1, h2 | 1)
 }
 
+/// 8B 字级双哈希 + `fastrange` 64B Cache-line 分块布隆过滤器 (`"aidb.BlockedBloom2"`).
+#[derive(Debug, Clone)]
+pub struct BlockedBloom2FilterPolicy {
+    bits_per_key: usize,
+    num_probes: usize,
+}
+
+impl Default for BlockedBloom2FilterPolicy {
+    fn default() -> Self {
+        Self::new(10)
+    }
+}
+
+impl BlockedBloom2FilterPolicy {
+    /// 按每个键目标比特数构造策略 (推荐 `10`, 对应约 `1%` 假阳性率).
+    pub fn new(bits_per_key: usize) -> Self {
+        let bits = bits_per_key.max(2);
+        let probes = (((bits as f64) * 0.69).round() as usize).clamp(1, 30);
+        Self {
+            bits_per_key: bits,
+            num_probes: probes,
+        }
+    }
+}
+
+#[inline]
+fn bloom2_double_hash(data: &[u8]) -> (u64, u64) {
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    let mut h1 = (data.len() as u64).wrapping_mul(K1) ^ 0x94d0_49bb_1331_11eb;
+    let mut h2 = (data.len() as u64).wrapping_mul(K2) ^ 0x517c_c1b7_2722_0a95;
+    let (chunks, rem) = data.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_le_bytes(c);
+        h1 = (h1 ^ w).wrapping_mul(K1).rotate_left(27);
+        h2 = h2.wrapping_add(w).wrapping_mul(K2).rotate_left(31);
+    }
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= u64::from(b) << (i * 8);
+        }
+        h1 = (h1 ^ tail).wrapping_mul(K1);
+        h2 = h2.wrapping_add(tail).wrapping_mul(K2);
+    }
+    h1 ^= h1 >> 33;
+    h1 = h1.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h1 ^= h1 >> 33;
+    h2 ^= h2 >> 30;
+    h2 = h2.wrapping_mul(K2);
+    h2 ^= h2 >> 27;
+    (h1, h2 | 1)
+}
+
+#[inline]
+fn fastrange(hash: u64, n: usize) -> usize {
+    ((u128::from(hash) * (n as u128)) >> 64) as usize
+}
+
+impl FilterPolicy for BlockedBloom2FilterPolicy {
+    fn name(&self) -> &str {
+        "aidb.BlockedBloom2"
+    }
+
+    fn create_filter(&self, user_keys: &[&[u8]]) -> Vec<u8> {
+        let total_bits = (user_keys.len() * self.bits_per_key).max(512);
+        let num_blocks = total_bits.div_ceil(512);
+        let total_bytes = num_blocks * 64;
+        let mut buf = vec![0u8; total_bytes + 1];
+        buf[total_bytes] = self.num_probes as u8;
+
+        for &key in user_keys {
+            let (h1, h2) = bloom2_double_hash(key);
+            let block_idx = fastrange(h1, num_blocks);
+            let block_offset = block_idx * 64;
+            let mut h = h2;
+            for _ in 0..self.num_probes {
+                let bit_pos = (h as usize) & 511;
+                buf[block_offset + (bit_pos >> 3)] |= 1u8 << (bit_pos & 7);
+                h = h.wrapping_add(h1).rotate_left(13);
+            }
+        }
+        buf
+    }
+
+    fn key_may_match(&self, user_key: &[u8], filter: &[u8]) -> bool {
+        if filter.len() < 65 {
+            return true;
+        }
+        let body_len = filter.len() - 1;
+        if !body_len.is_multiple_of(64) {
+            return true;
+        }
+        let num_probes = filter[body_len] as usize;
+        if num_probes == 0 || num_probes > 30 {
+            return true;
+        }
+        let num_blocks = body_len / 64;
+        let (h1, h2) = bloom2_double_hash(user_key);
+        let block_idx = fastrange(h1, num_blocks);
+        let block_offset = block_idx * 64;
+        let mut h = h2;
+        for _ in 0..num_probes {
+            let bit_pos = (h as usize) & 511;
+            if (filter[block_offset + (bit_pos >> 3)] & (1u8 << (bit_pos & 7))) == 0 {
+                return false;
+            }
+            h = h.wrapping_add(h1).rotate_left(13);
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,5 +249,30 @@ mod tests {
         }
         let fpr = (fp as f64) / (probes as f64);
         assert!(fpr < 0.02, "unexpected high FPR: {fpr:.4}");
+    }
+
+    #[test]
+    fn blocked_bloom2_zero_false_negative_and_fpr() {
+        let policy = BlockedBloom2FilterPolicy::new(10);
+        let keys: Vec<Vec<u8>> = (0..10_000u32)
+            .map(|i| format!("key2-{i:08}").into_bytes())
+            .collect();
+        let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        let filter = policy.create_filter(&key_refs);
+
+        for k in &keys {
+            assert!(policy.key_may_match(k, &filter));
+        }
+
+        let mut fp = 0usize;
+        let probes = 10_000u32;
+        for i in 10_000..(10_000 + probes) {
+            let miss = format!("miss2-{i:08}").into_bytes();
+            if policy.key_may_match(&miss, &filter) {
+                fp += 1;
+            }
+        }
+        let fpr = (fp as f64) / (probes as f64);
+        assert!(fpr < 0.02, "unexpected high Bloom2 FPR: {fpr:.4}");
     }
 }

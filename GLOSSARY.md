@@ -48,6 +48,8 @@
 | `Subcompaction` | 并行子压实 | 将大型 `Compaction` 按键边界切分为多个互不重叠的子区间并行执行 | `SplitCompaction`, `ShardJob` |
 | `WriteStall` | 写停顿背压 | 当内存表积压, `L0` 文件过多或待压实字节超限时, 对前台写入施加的限速或阻塞流控状态 | `Backpressure`, `Throttle` |
 | `Checkpoint` | 目录级快照 | 独立可打开的一致性本地数据目录镜像, 与源 `DB` 互不干扰 | `BackupDir`, `CloneDir` |
+| `PrefixExtractor` | 前缀提取器 | 从 `UserKey` 中切分逻辑前缀的提取契约, 用于支撑同前缀范围扫描的过滤剪枝 | `PrefixSlicer`, `KeyPrefixer` |
+| `PrefixBloom` | 前缀布隆过滤器 | 按 `PrefixExtractor` 提取的去重前缀构建的 `SSTable` 过滤块, 用于跳过无关文件迭代 | `PrefixFilter`, `ScanBloom` |
 
 ## 核心状态与生命周期
 

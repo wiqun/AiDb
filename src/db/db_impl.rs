@@ -366,15 +366,19 @@ impl DB {
         cf: &ColumnFamilyHandle,
         key: &[u8],
     ) -> Result<Option<PinnableSlice>> {
-        let start = Instant::now();
+        let count =
+            self.inner.statistics.op_counts[DbOp::Get as usize].fetch_add(1, Ordering::Relaxed);
+        let sample = (count & 63) == 0;
+        let start = sample.then(Instant::now);
         let seq = self.inner.committed_seq.load(Ordering::Acquire);
         let res = self
             .inner
             .get_cf_at(cf.id(), opts, key, seq)?
             .map(PinnableSlice);
-        self.inner.statistics.op_counts[DbOp::Get as usize].fetch_add(1, Ordering::Relaxed);
-        self.inner.statistics.op_durations[DbOp::Get as usize]
-            .record(start.elapsed().as_micros() as u64);
+        if let Some(t0) = start {
+            self.inner.statistics.op_durations[DbOp::Get as usize]
+                .record(t0.elapsed().as_micros() as u64);
+        }
         Ok(res)
     }
 
@@ -388,6 +392,20 @@ impl DB {
         cf: &ColumnFamilyHandle,
         keys: &[&[u8]],
     ) -> Result<Vec<Option<Vec<u8>>>> {
+        let pinned = self.multi_get_pinned_cf(opts, cf, keys)?;
+        Ok(pinned
+            .into_iter()
+            .map(|opt| opt.map(|p| p.to_vec()))
+            .collect())
+    }
+
+    /// 无锁一致多键点查, 返回零拷贝 `PinnableSlice` (单次 `SuperVersion` + 单次 `committed_seq`).
+    pub fn multi_get_pinned_cf(
+        &self,
+        opts: &ReadOptions,
+        cf: &ColumnFamilyHandle,
+        keys: &[&[u8]],
+    ) -> Result<Vec<Option<PinnableSlice>>> {
         let sv_owned;
         let sv = if cf.id() == DEFAULT_CF_ID {
             self.inner.default_cf.super_version.load()
@@ -404,7 +422,7 @@ impl DB {
         let env = self.inner.sst_env();
         let mut out = Vec::with_capacity(keys.len());
         for &k in keys {
-            let v = lookup_in_super_version(&sv, &env, opts, k, seq)?.map(|b| b.to_vec());
+            let v = lookup_in_super_version(&sv, &env, opts, k, seq)?.map(PinnableSlice);
             out.push(v);
         }
         self.inner.statistics.op_counts[DbOp::MultiGet as usize].fetch_add(1, Ordering::Relaxed);

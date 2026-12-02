@@ -13,7 +13,7 @@ use crate::common::{
 };
 use crate::manifest::{FileMetaData, Version, VersionEdit};
 use crate::sstable::{
-    BlockedBloomFilterPolicy, FilterPolicy, SSTableBuilderOptions, SSTableOpenOptions,
+    BlockedBloom2FilterPolicy, FilterPolicy, SSTableBuilderOptions, SSTableOpenOptions,
     SSTableReader, sst_path,
 };
 
@@ -419,7 +419,7 @@ impl CompactionJob {
             .copied()
             .unwrap_or(cf.compression);
         let filter_policy: Option<Arc<dyn FilterPolicy>> = if cf.bloom_false_positive_rate > 0.0 {
-            Some(Arc::new(BlockedBloomFilterPolicy::default()))
+            Some(Arc::new(BlockedBloom2FilterPolicy::default()))
         } else {
             None
         };
@@ -430,6 +430,7 @@ impl CompactionJob {
             enable_block_hash_index: cf.enable_block_hash_index,
             compression,
             filter_policy,
+            prefix_extractor: cf.prefix_extractor.clone(),
             creation_time: self.ctx.now_secs,
             oldest_key_time: self.ctx.now_secs,
         }

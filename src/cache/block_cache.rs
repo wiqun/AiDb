@@ -1,5 +1,6 @@
 //! 分片并发, 分级防扫描污染的 `BlockCache` (High-Pri + Midpoint Cold/Hot Data 三段 LRU).
 
+use std::any::Any;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::sync::Arc;
@@ -105,9 +106,13 @@ impl CacheStats {
 
 struct CacheEntry {
     value: Bytes,
+    parsed: Option<Arc<dyn Any + Send + Sync>>,
     size: usize,
     pin_count: usize,
 }
+
+#[repr(align(64))]
+struct AlignedShard(Mutex<ShardInner>);
 
 struct ShardInner {
     arena: LruArena<CacheKey, CacheEntry>,
@@ -156,6 +161,24 @@ impl ShardInner {
         Some(val)
     }
 
+    fn get_parsed_entry(
+        &mut self,
+        key: &CacheKey,
+    ) -> Option<(Bytes, Option<Arc<dyn Any + Send + Sync>>)> {
+        let idx = self.arena.get_index(key)?;
+        let list_id = self.arena.list_id_of(idx)?;
+        let res = {
+            let entry = self.arena.get(idx)?;
+            (entry.value.clone(), entry.parsed.clone())
+        };
+        match list_id {
+            LIST_HIGH => self.arena.move_to_front(&mut self.lists, idx, LIST_HIGH),
+            LIST_HOT => self.arena.move_to_front(&mut self.lists, idx, LIST_HOT),
+            _ => self.promote_cold_to_hot(idx),
+        }
+        Some(res)
+    }
+
     fn promote_cold_to_hot(&mut self, idx: usize) {
         let size = self.arena.get(idx).map(|e| e.size).unwrap_or(0);
         self.arena.move_to_front(&mut self.lists, idx, LIST_HOT);
@@ -175,6 +198,7 @@ impl ShardInner {
         &mut self,
         key: CacheKey,
         value: Bytes,
+        parsed: Option<Arc<dyn Any + Send + Sync>>,
         priority: BlockPriority,
         pin: bool,
         max_allowed: usize,
@@ -184,7 +208,7 @@ impl ShardInner {
             return 0;
         }
         if let Some(idx) = self.arena.get_index(&key) {
-            self.update_existing(idx, value, size, priority, pin);
+            self.update_existing(idx, value, parsed, size, priority, pin);
         } else {
             let list_id = match priority {
                 BlockPriority::High => {
@@ -200,6 +224,7 @@ impl ShardInner {
                 key,
                 CacheEntry {
                     value,
+                    parsed,
                     size,
                     pin_count: usize::from(pin),
                 },
@@ -212,6 +237,7 @@ impl ShardInner {
         &mut self,
         idx: usize,
         value: Bytes,
+        parsed: Option<Arc<dyn Any + Send + Sync>>,
         new_size: usize,
         priority: BlockPriority,
         pin: bool,
@@ -229,6 +255,7 @@ impl ShardInner {
 
         if let Some(entry) = self.arena.get_mut(idx) {
             entry.value = value;
+            entry.parsed = parsed;
             entry.size = new_size;
             if pin {
                 entry.pin_count += 1;
@@ -352,7 +379,7 @@ impl Drop for PinGuard {
 
 /// 分片并发, 防扫描污染块缓存.
 pub struct BlockCache {
-    shards: Vec<Mutex<ShardInner>>,
+    shards: Vec<AlignedShard>,
     shard_mask: usize,
     capacity: usize,
     max_high_pri_block: usize,
@@ -386,11 +413,11 @@ impl BlockCache {
             .max(shard_cap);
         let shards = (0..config.num_shards)
             .map(|_| {
-                Mutex::new(ShardInner::new(
+                AlignedShard(Mutex::new(ShardInner::new(
                     shard_cap,
                     config.high_pri_pool_ratio,
                     config.hot_data_ratio,
-                ))
+                )))
             })
             .collect();
 
@@ -417,6 +444,45 @@ impl BlockCache {
         self.get_internal(key, priority, false)
     }
 
+    /// 查找并复用已解析的 `Arc<T>` 视图 (若仅缓存了原始字节则返回 `Err(Bytes)` 以免重读磁盘).
+    pub fn get_parsed<T: Send + Sync + 'static>(
+        &self,
+        key: &CacheKey,
+        priority: BlockPriority,
+    ) -> std::result::Result<Arc<T>, Option<Bytes>> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        if self.capacity == 0 {
+            self.record_miss(priority);
+            return Err(None);
+        }
+        let hit = self.shards[self.shard_index(key)]
+            .0
+            .lock()
+            .get_parsed_entry(key);
+        let Some((raw, parsed_opt)) = hit else {
+            self.record_miss(priority);
+            return Err(None);
+        };
+        self.record_hit(priority);
+        if let Some(any_arc) = parsed_opt
+            && let Ok(typed) = any_arc.downcast::<T>()
+        {
+            return Ok(typed);
+        }
+        Err(Some(raw))
+    }
+
+    /// 缓存原始字节及其已解析的 `Arc<T>` 视图.
+    pub fn insert_parsed<T: Send + Sync + 'static>(
+        &self,
+        key: CacheKey,
+        value: Bytes,
+        parsed: Arc<T>,
+        priority: BlockPriority,
+    ) {
+        self.insert_with_parsed(key, value, Some(parsed), priority);
+    }
+
     pub fn get_pinned(
         self: &Arc<Self>,
         key: &CacheKey,
@@ -432,12 +498,22 @@ impl BlockCache {
     }
 
     pub fn insert(&self, key: CacheKey, value: Bytes, priority: BlockPriority) {
+        self.insert_with_parsed(key, value, None, priority);
+    }
+
+    fn insert_with_parsed(
+        &self,
+        key: CacheKey,
+        value: Bytes,
+        parsed: Option<Arc<dyn Any + Send + Sync>>,
+        priority: BlockPriority,
+    ) {
         if self.capacity == 0 {
             return;
         }
         let shard = &self.shards[self.shard_index(&key)];
         let evicted = {
-            let mut guard = shard.lock();
+            let mut guard = shard.0.lock();
             let max_allowed = if priority == BlockPriority::High {
                 self.max_high_pri_block
             } else {
@@ -446,7 +522,7 @@ impl BlockCache {
             if value.len() > max_allowed {
                 return;
             }
-            guard.insert(key, value, priority, false, max_allowed)
+            guard.insert(key, value, parsed, priority, false, max_allowed)
         };
         self.insertions.fetch_add(1, Ordering::Relaxed);
         self.record_evictions(evicted);
@@ -468,7 +544,7 @@ impl BlockCache {
         }
         let shard = &self.shards[self.shard_index(&key)];
         let (in_cache, evicted) = {
-            let mut guard = shard.lock();
+            let mut guard = shard.0.lock();
             let max_allowed = if priority == BlockPriority::High {
                 self.max_high_pri_block
             } else {
@@ -477,7 +553,7 @@ impl BlockCache {
             if value.len() > max_allowed {
                 (false, 0)
             } else {
-                let ev = guard.insert(key, value.clone(), priority, true, max_allowed);
+                let ev = guard.insert(key, value.clone(), None, priority, true, max_allowed);
                 (true, ev)
             }
         };
@@ -495,7 +571,7 @@ impl BlockCache {
 
     pub fn erase(&self, key: &CacheKey) -> bool {
         let shard = &self.shards[self.shard_index(key)];
-        let mut guard = shard.lock();
+        let mut guard = shard.0.lock();
         guard.erase(key)
     }
 
@@ -504,11 +580,11 @@ impl BlockCache {
     }
 
     pub fn usage_bytes(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().total_bytes).sum()
+        self.shards.iter().map(|s| s.0.lock().total_bytes).sum()
     }
 
     pub fn high_pri_usage_bytes(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().high_pri_bytes).sum()
+        self.shards.iter().map(|s| s.0.lock().high_pri_bytes).sum()
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -527,7 +603,7 @@ impl BlockCache {
             self.record_miss(priority);
             return None;
         }
-        let res = self.shards[self.shard_index(key)].lock().get(key, pin);
+        let res = self.shards[self.shard_index(key)].0.lock().get(key, pin);
         if res.is_some() {
             self.record_hit(priority);
         } else {
@@ -537,7 +613,7 @@ impl BlockCache {
     }
 
     fn unpin(&self, key: &CacheKey) {
-        let evicted = self.shards[self.shard_index(key)].lock().unpin(key);
+        let evicted = self.shards[self.shard_index(key)].0.lock().unpin(key);
         self.record_evictions(evicted);
     }
 

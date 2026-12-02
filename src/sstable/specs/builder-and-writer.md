@@ -10,7 +10,8 @@
   - `block_restart_interval: usize` (默认 16): Restart 间隔.
   - `enable_block_hash_index: bool` (默认 `true`): 是否为 `restarts <= 253` 的块生成块内 Hash Index.
   - `compression: CompressionType` (默认 `CompressionType::Lz4`): 数据块压缩算法.
-  - `filter_policy: Option<Arc<dyn FilterPolicy>>` (默认 `Some(Arc::new(BlockedBloomFilterPolicy::default()))`): 过滤器策略.
+  - `filter_policy: Option<Arc<dyn FilterPolicy>>` (默认 `Some(Arc::new(BlockedBloom2FilterPolicy::default()))`): 过滤器策略.
+  - `prefix_extractor: Option<Arc<dyn SliceTransform>>` (默认 `None`): 可选 `PrefixExtractor`, 开启后同时写入 `prefix_filter.<name>` 元数据块.
   - `creation_time: u64`, `oldest_key_time: u64`: 秒级时间戳.
 - `SstBuildOutput`:
   - `file_size: u64`: 落盘总字节数.

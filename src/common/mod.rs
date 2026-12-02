@@ -31,7 +31,9 @@ pub use log_frame::{
     LOG_BLOCK_SIZE, LOG_HEADER_SIZE, LogFrameReader, LogFrameWriter, LogSink, LogSource,
     ReadFrameOutcome, RecordType,
 };
-pub use options::{ColumnFamilyOptions, CompressionType, DbOptions, ReadOptions, WriteOptions};
+pub use options::{
+    ColumnFamilyOptions, CompressionType, DbOptions, ReadOptions, SliceTransform, WriteOptions,
+};
 pub use range_tombstone::{
     FragmentedRangeTombstones, RangeTombstone, TombstoneFragment, range_covers, range_overlaps,
 };

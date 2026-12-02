@@ -14,14 +14,14 @@ use crate::common::{
     extract_user_key, extract_value_type,
 };
 use crate::sstable::block::Block;
-use crate::sstable::filter::{BlockedBloomFilterPolicy, FilterPolicy};
+use crate::sstable::filter::{BlockedBloom2FilterPolicy, BlockedBloomFilterPolicy, FilterPolicy};
 use crate::sstable::format::{
     BlockHandle, FOOTER_ENCODED_LENGTH, Footer, decode_raw_block, read_block,
 };
 use crate::sstable::iterator::SSTableIterator;
 use crate::sstable::properties::{
-    FILTER_BLOCK_PREFIX, PROPERTIES_BLOCK_NAME, RANGE_DEL_BLOCK_NAME, SstProperties,
-    decode_range_dels,
+    FILTER_BLOCK_PREFIX, PREFIX_FILTER_BLOCK_PREFIX, PROPERTIES_BLOCK_NAME, RANGE_DEL_BLOCK_NAME,
+    SstProperties, decode_range_dels,
 };
 
 /// 点查返回值, 与 `memtable::MemLookup` 保持同构语义.
@@ -55,7 +55,7 @@ impl Default for SSTableOpenOptions {
             block_cache_namespace: 0,
             table_cache: None,
             table_cache_namespace: 0,
-            filter_policy: Some(Arc::new(BlockedBloomFilterPolicy::default())),
+            filter_policy: Some(Arc::new(BlockedBloom2FilterPolicy::default())),
             verify_checksums: true,
             global_seqno: None,
             statistics: None,
@@ -116,6 +116,8 @@ pub struct SSTableReader {
     _index_pin: Option<PinGuard>,
     filter_data: Option<Bytes>,
     _filter_pin: Option<PinGuard>,
+    prefix_filter_data: Option<Bytes>,
+    _prefix_filter_pin: Option<PinGuard>,
     filter_policy: Option<Arc<dyn FilterPolicy>>,
     range_tombstones: FragmentedRangeTombstones,
     properties: SstProperties,
@@ -155,8 +157,15 @@ impl SSTableReader {
         )?;
         let metaindex_block = Block::from_bytes(metaindex_bytes)?;
 
-        let (properties, range_tombstones, filter_data, filter_pin) =
-            load_meta_blocks(file.as_ref(), &metaindex_block, &opts)?;
+        let (
+            properties,
+            range_tombstones,
+            filter_data,
+            filter_pin,
+            prefix_filter_data,
+            prefix_filter_pin,
+            effective_policy,
+        ) = load_meta_blocks(file.as_ref(), &metaindex_block, &opts)?;
 
         Ok(Arc::new(Self {
             file,
@@ -168,7 +177,9 @@ impl SSTableReader {
             _index_pin: index_pin,
             filter_data,
             _filter_pin: filter_pin,
-            filter_policy: opts.filter_policy,
+            prefix_filter_data,
+            _prefix_filter_pin: prefix_filter_pin,
+            filter_policy: effective_policy,
             range_tombstones,
             properties,
             global_seqno: opts.global_seqno,
@@ -196,30 +207,42 @@ impl SSTableReader {
         self.global_seqno
     }
 
-    /// 读取并解析指定的 `DataBlock` (遵循 `ReadOptions::fill_cache` 与 `verify_checksums`).
+    /// 检查给定前缀是否可能存在于本 `SSTable` 中 (`false` 表示必不存在).
+    pub fn prefix_may_match(&self, prefix: &[u8]) -> bool {
+        if let (Some(policy), Some(filter)) = (&self.filter_policy, &self.prefix_filter_data) {
+            policy.key_may_match(prefix, filter)
+        } else {
+            true
+        }
+    }
+
+    /// 读取并解析指定的 `DataBlock` (优先复用 `BlockCache` 已解析 `Arc<Block>` 视图).
     pub(crate) fn read_data_block(
         &self,
         handle: BlockHandle,
         read_opts: &ReadOptions,
-    ) -> Result<Block> {
+    ) -> Result<Arc<Block>> {
         let key = CacheKey {
             namespace_id: self.block_cache_namespace,
             file_number: self.file_number,
             block_offset: handle.offset,
         };
-        if let Some(cache) = &self.block_cache
-            && let Some(cached) = cache.get(&key, BlockPriority::Data)
-        {
-            return Block::from_bytes(cached);
+        if let Some(cache) = &self.block_cache {
+            match cache.get_parsed::<Block>(&key, BlockPriority::Data) {
+                Ok(block) => return Ok(block),
+                Err(Some(raw)) => return Ok(Arc::new(Block::from_bytes(raw)?)),
+                Err(None) => {}
+            }
         }
 
         let raw = read_block(self.file.as_ref(), handle, read_opts.verify_checksums)?;
+        let block = Arc::new(Block::from_bytes(raw.clone())?);
         if read_opts.fill_cache
             && let Some(cache) = &self.block_cache
         {
-            cache.insert(key, raw.clone(), BlockPriority::Data);
+            cache.insert_parsed(key, raw, Arc::clone(&block), BlockPriority::Data);
         }
-        Block::from_bytes(raw)
+        Ok(block)
     }
 
     /// 带自适应顺序预读的 `DataBlock` 读取 (零影响点查热路径, 遇错回退精确单块读).
@@ -228,7 +251,7 @@ impl SSTableReader {
         handle: BlockHandle,
         read_opts: &ReadOptions,
         ra: &mut SeqReadahead,
-    ) -> Result<Block> {
+    ) -> Result<Arc<Block>> {
         let total_len = usize::try_from(handle.total_disk_size())
             .map_err(|_| Error::Corruption("block size exceeds usize".into()))?;
         let next_off = handle.offset.saturating_add(handle.total_disk_size());
@@ -238,22 +261,30 @@ impl SSTableReader {
             file_number: self.file_number,
             block_offset: handle.offset,
         };
-        if let Some(cache) = &self.block_cache
-            && let Some(cached) = cache.get(&key, BlockPriority::Data)
-        {
-            ra.expected_next_offset = next_off;
-            return Block::from_bytes(cached);
+        if let Some(cache) = &self.block_cache {
+            match cache.get_parsed::<Block>(&key, BlockPriority::Data) {
+                Ok(block) => {
+                    ra.expected_next_offset = next_off;
+                    return Ok(block);
+                }
+                Err(Some(raw)) => {
+                    ra.expected_next_offset = next_off;
+                    return Ok(Arc::new(Block::from_bytes(raw)?));
+                }
+                Err(None) => {}
+            }
         }
 
         if let Some(slice) = ra.try_slice(handle.offset, total_len) {
             let raw = decode_raw_block(slice, handle.offset, read_opts.verify_checksums)?;
+            let block = Arc::new(Block::from_bytes(raw.clone())?);
             if read_opts.fill_cache
                 && let Some(cache) = &self.block_cache
             {
-                cache.insert(key, raw.clone(), BlockPriority::Data);
+                cache.insert_parsed(key, raw, Arc::clone(&block), BlockPriority::Data);
             }
             ra.expected_next_offset = next_off;
-            return Block::from_bytes(raw);
+            return Ok(block);
         }
 
         if handle.offset == ra.expected_next_offset {
@@ -281,13 +312,14 @@ impl SSTableReader {
                     if let Some(slice) = ra.try_slice(handle.offset, total_len) {
                         let raw =
                             decode_raw_block(slice, handle.offset, read_opts.verify_checksums)?;
+                        let block = Arc::new(Block::from_bytes(raw.clone())?);
                         if read_opts.fill_cache
                             && let Some(cache) = &self.block_cache
                         {
-                            cache.insert(key, raw.clone(), BlockPriority::Data);
+                            cache.insert_parsed(key, raw, Arc::clone(&block), BlockPriority::Data);
                         }
                         ra.expected_next_offset = next_off;
-                        return Block::from_bytes(raw);
+                        return Ok(block);
                     }
                 } else {
                     ra.buf_len = 0;
@@ -296,13 +328,14 @@ impl SSTableReader {
         }
 
         let raw = read_block(self.file.as_ref(), handle, read_opts.verify_checksums)?;
+        let block = Arc::new(Block::from_bytes(raw.clone())?);
         if read_opts.fill_cache
             && let Some(cache) = &self.block_cache
         {
-            cache.insert(key, raw.clone(), BlockPriority::Data);
+            cache.insert_parsed(key, raw, Arc::clone(&block), BlockPriority::Data);
         }
         ra.expected_next_offset = next_off;
-        Block::from_bytes(raw)
+        Ok(block)
     }
 
     /// 创建 `'static` 生命周期的双向 `SSTableIterator`.
@@ -468,6 +501,9 @@ fn load_meta_blocks(
     FragmentedRangeTombstones,
     Option<Bytes>,
     Option<PinGuard>,
+    Option<Bytes>,
+    Option<PinGuard>,
+    Option<Arc<dyn FilterPolicy>>,
 )> {
     let mut properties = SstProperties::default();
     if let Some(handle) = lookup_meta_handle(metaindex, PROPERTIES_BLOCK_NAME.as_bytes())? {
@@ -482,9 +518,20 @@ fn load_meta_blocks(
         range_tombstones = FragmentedRangeTombstones::from_tombstones(raw_rt);
     }
 
+    let effective_policy: Option<Arc<dyn FilterPolicy>> =
+        match (&opts.filter_policy, properties.filter_policy_name.as_str()) {
+            (None, _) => None,
+            (Some(p), name) if name.is_empty() || name == p.name() => Some(Arc::clone(p)),
+            (Some(_), "aidb.BlockedBloom") => Some(Arc::new(BlockedBloomFilterPolicy::default())),
+            (Some(_), "aidb.BlockedBloom2") => Some(Arc::new(BlockedBloom2FilterPolicy::default())),
+            (Some(p), _) => Some(Arc::clone(p)),
+        };
+
     let mut filter_data = None;
     let mut filter_pin = None;
-    if let Some(policy) = &opts.filter_policy {
+    let mut prefix_filter_data = None;
+    let mut prefix_filter_pin = None;
+    if let Some(policy) = &effective_policy {
         let filter_key = format!("{FILTER_BLOCK_PREFIX}{}", policy.name());
         if let Some(handle) = lookup_meta_handle(metaindex, filter_key.as_bytes())? {
             let (bytes, pin) = load_high_pri_block(
@@ -498,9 +545,30 @@ fn load_meta_blocks(
             filter_data = Some(bytes);
             filter_pin = pin;
         }
+        let pf_key = format!("{PREFIX_FILTER_BLOCK_PREFIX}{}", policy.name());
+        if let Some(handle) = lookup_meta_handle(metaindex, pf_key.as_bytes())? {
+            let (bytes, pin) = load_high_pri_block(
+                file,
+                handle,
+                opts.verify_checksums,
+                opts.block_cache.as_ref(),
+                opts.block_cache_namespace,
+                opts.file_number,
+            )?;
+            prefix_filter_data = Some(bytes);
+            prefix_filter_pin = pin;
+        }
     }
 
-    Ok((properties, range_tombstones, filter_data, filter_pin))
+    Ok((
+        properties,
+        range_tombstones,
+        filter_data,
+        filter_pin,
+        prefix_filter_data,
+        prefix_filter_pin,
+        effective_policy,
+    ))
 }
 
 fn lookup_meta_handle(metaindex: &Block, name: &[u8]) -> Result<Option<BlockHandle>> {
@@ -722,5 +790,66 @@ mod tests {
             .get(&ReadOptions::default(), b"a", 1)
             .expect_err("must fail corruption");
         assert!(matches!(err, Error::Corruption(_)));
+    }
+
+    #[test]
+    fn sstable_reads_legacy_blocked_bloom_and_prefix_bloom() {
+        struct TwoBytePrefix;
+        impl crate::common::SliceTransform for TwoBytePrefix {
+            fn name(&self) -> &str {
+                "two_byte"
+            }
+            fn transform<'a>(&self, key: &'a [u8]) -> &'a [u8] {
+                &key[..2.min(key.len())]
+            }
+            fn in_domain(&self, key: &[u8]) -> bool {
+                key.len() >= 2
+            }
+        }
+
+        let dir = TempDir::new().expect("tempdir");
+        let fs = PosixFs;
+
+        // 1. 老版本 SSTable (BlockedBloom v1) 须可被默认 SSTableOpenOptions 正确读取
+        let legacy_path = dir.path().join("legacy.sst");
+        let w1 = fs.create_writable(&legacy_path).expect("w1");
+        let mut b1 = SSTableBuilder::new(
+            w1,
+            SSTableBuilderOptions {
+                filter_policy: Some(Arc::new(BlockedBloomFilterPolicy::default())),
+                ..SSTableBuilderOptions::default()
+            },
+        )
+        .expect("b1");
+        b1.add(&encode_internal_key(b"aa:1", 1, ValueType::Put), b"v1")
+            .expect("add1");
+        b1.finish().expect("finish1");
+        let r1 = SSTableReader::open(&fs, &legacy_path, SSTableOpenOptions::default()).expect("r1");
+        assert_eq!(
+            r1.get(&ReadOptions::default(), b"aa:1", 1).expect("get1"),
+            SstLookup::Found(Bytes::from_static(b"v1"))
+        );
+        assert_eq!(
+            r1.get(&ReadOptions::default(), b"bb:1", 1).expect("miss1"),
+            SstLookup::NotFound
+        );
+
+        // 2. 新版 SSTable 带 PrefixExtractor
+        let pf_path = dir.path().join("prefix.sst");
+        let w2 = fs.create_writable(&pf_path).expect("w2");
+        let mut b2 = SSTableBuilder::new(
+            w2,
+            SSTableBuilderOptions {
+                prefix_extractor: Some(Arc::new(TwoBytePrefix)),
+                ..SSTableBuilderOptions::default()
+            },
+        )
+        .expect("b2");
+        b2.add(&encode_internal_key(b"p1:a", 1, ValueType::Put), b"va")
+            .expect("add2");
+        b2.finish().expect("finish2");
+        let r2 = SSTableReader::open(&fs, &pf_path, SSTableOpenOptions::default()).expect("r2");
+        assert!(r2.prefix_may_match(b"p1"));
+        assert!(!r2.prefix_may_match(b"p9"));
     }
 }
