@@ -171,11 +171,7 @@ pub struct SstReadEnv<'a> {
 }
 
 impl<'a> SstReadEnv<'a> {
-    pub fn open_options(
-        &self,
-        meta: &FileMetaData,
-        cf_options: &ColumnFamilyOptions,
-    ) -> SSTableOpenOptions {
+    pub fn base_open_options(&self, cf_options: &ColumnFamilyOptions) -> SSTableOpenOptions {
         let filter_policy: Option<Arc<dyn FilterPolicy>> =
             if cf_options.bloom_false_positive_rate > 0.0 {
                 Some(Arc::new(BlockedBloom2FilterPolicy::default()))
@@ -183,16 +179,27 @@ impl<'a> SstReadEnv<'a> {
                 None
             };
         SSTableOpenOptions {
-            file_number: meta.file_number,
+            file_number: 0,
             block_cache: self.block_cache.cloned(),
             block_cache_namespace: self.block_cache_namespace,
             table_cache: self.table_cache.cloned(),
             table_cache_namespace: self.table_cache_namespace,
             filter_policy,
             verify_checksums: true,
-            global_seqno: (meta.global_seqno != 0).then_some(meta.global_seqno),
+            global_seqno: None,
             statistics: self.statistics.cloned(),
         }
+    }
+
+    pub fn open_options(
+        &self,
+        meta: &FileMetaData,
+        cf_options: &ColumnFamilyOptions,
+    ) -> SSTableOpenOptions {
+        let mut opts = self.base_open_options(cf_options);
+        opts.file_number = meta.file_number;
+        opts.global_seqno = (meta.global_seqno != 0).then_some(meta.global_seqno);
+        opts
     }
 }
 

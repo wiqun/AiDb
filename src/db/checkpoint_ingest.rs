@@ -173,7 +173,6 @@ pub(crate) fn ingest_external_files(
             last_sequence: Some(seq),
             ..Default::default()
         };
-        let mut adds = Vec::with_capacity(prepared.len());
         let cur_version = Arc::clone(&cf_data.load_super_version().version);
 
         for (_, _, meta) in &prepared {
@@ -192,16 +191,15 @@ pub(crate) fn ingest_external_files(
                 ));
             }
             let target_level = pick_ingest_level(&cur_version, &m);
-            let arc_m = Arc::new(m);
-            edit.added_files
-                .push((cf.id(), target_level, Arc::clone(&arc_m)));
-            adds.push((target_level, arc_m));
+            edit.added_files.push((cf.id(), target_level, Arc::new(m)));
         }
 
-        inner.version_set.lock().log_and_apply(edit)?;
         {
+            let mut vs = inner.version_set.lock();
+            vs.log_and_apply(edit)?;
+            let canonical_ver = vs.current_version(cf.id())?;
             let mut st = cf_data.state.lock();
-            st.version = Arc::new(st.version.apply_edits(&adds, &[])?);
+            st.version = canonical_ver;
             cf_data.install_super_version_locked(&mut st);
         }
         advance_committed_seq(inner, seq);

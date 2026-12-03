@@ -12,10 +12,7 @@ use crate::common::{
     Statistics, ValueType, decode_internal_key, extract_user_key,
 };
 use crate::manifest::{FileMetaData, Version, VersionEdit};
-use crate::sstable::{
-    BlockedBloom2FilterPolicy, FilterPolicy, SSTableBuilderOptions, SSTableOpenOptions,
-    SSTableReader, sst_path,
-};
+use crate::sstable::{SSTableBuilderOptions, SSTableOpenOptions, SSTableReader, sst_path};
 
 use crate::compaction::merging_iter::{LevelConcatIterator, MergingIterator, seek_user_key_start};
 use crate::compaction::output_writer::{OutputWriterState, clip_kept_tombstones};
@@ -405,28 +402,12 @@ impl CompactionJob {
     }
 
     fn builder_options(&self) -> SSTableBuilderOptions {
-        let cf = &self.ctx.cf_options;
-        let compression = cf
-            .compression_per_level
-            .get(self.task.output_level)
-            .copied()
-            .unwrap_or(cf.compression);
-        let filter_policy: Option<Arc<dyn FilterPolicy>> = if cf.bloom_false_positive_rate > 0.0 {
-            Some(Arc::new(BlockedBloom2FilterPolicy::default()))
-        } else {
-            None
-        };
-        SSTableBuilderOptions {
-            cf_id: self.task.cf_id,
-            block_size: cf.block_size,
-            block_restart_interval: cf.block_restart_interval,
-            enable_block_hash_index: cf.enable_block_hash_index,
-            compression,
-            filter_policy,
-            prefix_extractor: cf.prefix_extractor.clone(),
-            creation_time: self.ctx.now_secs,
-            oldest_key_time: self.ctx.now_secs,
-        }
+        SSTableBuilderOptions::from_cf_options(
+            self.task.cf_id,
+            self.task.output_level,
+            &self.ctx.cf_options,
+            self.ctx.now_secs,
+        )
     }
 
     fn record_statistics(&self, bytes_read: u64, bytes_written: u64) {
