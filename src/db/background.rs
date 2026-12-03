@@ -14,9 +14,7 @@ use crate::compaction::{
 use crate::db::inner::DbInner;
 use crate::db::super_version::{ColumnFamilyData, DbCompactionPointReader};
 use crate::manifest::{FileMetaData, Version, VersionEdit};
-use crate::sstable::{
-    BlockedBloom2FilterPolicy, FilterPolicy, SSTableBuilder, SSTableBuilderOptions, sst_path,
-};
+use crate::sstable::{SSTableBuilder, SSTableBuilderOptions, sst_path};
 
 pub(crate) struct QueueInner {
     queue: VecDeque<u32>,
@@ -272,7 +270,6 @@ fn flush_imm_to_sst(
     }
 
     let mut written_file_num: Option<u64> = None;
-    let mut new_meta: Option<Arc<FileMetaData>> = None;
 
     if !imm.is_empty() {
         let fnum = db.alloc_file_number();
@@ -284,8 +281,7 @@ fn flush_imm_to_sst(
                     .flush_written_bytes
                     .fetch_add(meta.file_size, Ordering::Relaxed);
                 written_file_num = Some(fnum);
-                edit.added_files.push((cf.id, 0, Arc::clone(&meta)));
-                new_meta = Some(meta);
+                edit.added_files.push((cf.id, 0, meta));
             }
             Err(e) => {
                 let _ = db.fs.remove_file(&path);
@@ -309,7 +305,7 @@ fn flush_imm_to_sst(
         }
     }
 
-    let min_log = {
+    let (min_log, has_more_imm) = {
         let mut vs = db.version_set.lock();
         if let Err(e) = vs.log_and_apply(edit) {
             if let Some(fnum) = written_file_num {
@@ -317,21 +313,16 @@ fn flush_imm_to_sst(
             }
             return Err(e);
         }
-        vs.min_log_number()
-    };
-
-    let has_more_imm = {
+        let canonical_ver = vs.current_version(cf.id)?;
         let mut st = cf.state.lock();
         st.flushing_mem_id = None;
         st.last_flushed_mem_id = st.last_flushed_mem_id.max(imm.id());
         st.imm_mems.retain(|m| m.id() != imm.id());
-        if let Some(meta) = new_meta {
-            st.version = Arc::new(st.version.apply_edits(&[(0, meta)], &[])?);
-        }
+        st.version = canonical_ver;
         cf.install_super_version_locked(&mut st);
         let more = !st.imm_mems.is_empty();
         cf.flush_cv.notify_all();
-        more
+        (vs.min_log_number(), more)
     };
 
     if db.file_deletions_disabled.load(Ordering::Acquire) == 0 {
@@ -359,33 +350,10 @@ fn write_imm_sst(
     path: &std::path::Path,
 ) -> Result<Arc<FileMetaData>> {
     let wf = db.fs.create_writable(path)?;
-    let compression = cf
-        .options
-        .compression_per_level
-        .first()
-        .copied()
-        .unwrap_or(cf.options.compression);
-    let filter_policy: Option<Arc<dyn FilterPolicy>> = if cf.options.bloom_false_positive_rate > 0.0
-    {
-        Some(Arc::new(BlockedBloom2FilterPolicy::default()))
-    } else {
-        None
-    };
-
     let now = unix_now_secs();
     let mut builder = SSTableBuilder::new(
         wf,
-        SSTableBuilderOptions {
-            cf_id: cf.id,
-            block_size: cf.options.block_size,
-            block_restart_interval: cf.options.block_restart_interval,
-            enable_block_hash_index: cf.options.enable_block_hash_index,
-            compression,
-            filter_policy,
-            prefix_extractor: cf.options.prefix_extractor.clone(),
-            creation_time: now,
-            oldest_key_time: now,
-        },
+        SSTableBuilderOptions::from_cf_options(cf.id, 0, &cf.options, now),
     )?;
 
     let mut iter = imm.iter();
@@ -513,22 +481,7 @@ fn run_compaction_job(
         Arc::new(DbCompactionPointReader::new(Arc::clone(db), Arc::clone(cf)));
 
     let env = db.sst_env();
-    let base_open_options = env.open_options(
-        &FileMetaData {
-            file_number: 0,
-            file_size: 0,
-            smallest_key: Default::default(),
-            largest_key: Default::default(),
-            num_entries: 0,
-            num_deletions: 0,
-            num_range_deletions: 0,
-            num_merge_operands: 0,
-            creation_time_secs: 0,
-            global_seqno: 0,
-            has_range_tombstones: false,
-        },
-        &cf.options,
-    );
+    let base_open_options = env.base_open_options(&cf.options);
 
     let ctx = CompactionExecutionContext {
         db_dir: db.db_dir.clone(),
@@ -544,6 +497,17 @@ fn run_compaction_job(
 
     let output = CompactionJob::new(task, version, ctx).run()?;
 
+    let deleted_for_gc: Vec<u64> = if !output.is_trivial_move {
+        output
+            .edit
+            .deleted_files
+            .iter()
+            .map(|&(_, _, num)| num)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     {
         let mut vs = db.version_set.lock();
         if let Err(e) = vs.log_and_apply(output.edit.clone()) {
@@ -554,27 +518,9 @@ fn run_compaction_job(
             }
             return Err(e);
         }
-    }
-
-    let mut deleted_for_gc = Vec::new();
-    {
+        let canonical_ver = vs.current_version(cf.id)?;
         let mut st = cf.state.lock();
-        let adds: Vec<(usize, Arc<FileMetaData>)> = output
-            .edit
-            .added_files
-            .iter()
-            .map(|&(_, lvl, ref meta)| (lvl, Arc::clone(meta)))
-            .collect();
-        let dels: Vec<(usize, u64)> = output
-            .edit
-            .deleted_files
-            .iter()
-            .map(|&(_, lvl, num)| (lvl, num))
-            .collect();
-        if !output.is_trivial_move {
-            deleted_for_gc.extend(dels.iter().map(|&(_, n)| n));
-        }
-        st.version = Arc::new(st.version.apply_edits(&adds, &dels)?);
+        st.version = canonical_ver;
         cf.install_super_version_locked(&mut st);
     }
 

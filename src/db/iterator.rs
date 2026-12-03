@@ -185,7 +185,7 @@ fn add_level_iterators(
             append_sst_range_tombstones(&reader, all_rts);
         }
     }
-    let base_opts = env.open_options(&slice[0], &sv.cf_options);
+    let base_opts = env.base_open_options(&sv.cf_options);
     children.push(Box::new(
         LevelConcatIterator::new(
             slice.to_vec(),

@@ -58,6 +58,38 @@ impl Default for SSTableBuilderOptions {
     }
 }
 
+impl SSTableBuilderOptions {
+    /// 从 `ColumnFamilyOptions` 与目标层号构造 `SSTableBuilderOptions`.
+    pub fn from_cf_options(
+        cf_id: u32,
+        level: usize,
+        cf: &crate::common::ColumnFamilyOptions,
+        now_secs: u64,
+    ) -> Self {
+        let compression = cf
+            .compression_per_level
+            .get(level)
+            .copied()
+            .unwrap_or(cf.compression);
+        let filter_policy: Option<Arc<dyn FilterPolicy>> = if cf.bloom_false_positive_rate > 0.0 {
+            Some(Arc::new(BlockedBloom2FilterPolicy::default()))
+        } else {
+            None
+        };
+        Self {
+            cf_id,
+            block_size: cf.block_size,
+            block_restart_interval: cf.block_restart_interval,
+            enable_block_hash_index: cf.enable_block_hash_index,
+            compression,
+            filter_policy,
+            prefix_extractor: cf.prefix_extractor.clone(),
+            creation_time: now_secs,
+            oldest_key_time: now_secs,
+        }
+    }
+}
+
 /// `SSTableBuilder::finish` 输出的物理与逻辑摘要.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SstBuildOutput {

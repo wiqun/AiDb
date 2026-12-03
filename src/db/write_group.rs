@@ -24,13 +24,13 @@ struct CfStatsAcc {
 }
 
 impl CfStatsAcc {
-    fn new(seq: SequenceNumber) -> Self {
+    fn new() -> Self {
         Self {
             points: 0,
             rts: 0,
             delta: 0,
-            min_seq: seq,
-            max_seq: seq,
+            min_seq: u64::MAX,
+            max_seq: 0,
         }
     }
 
@@ -77,13 +77,13 @@ impl DbInner {
             } else if let Some(cf) = cfs_guard.get(&cid) {
                 let mem = Arc::clone(&cf.super_version.load().active_mem);
                 cf_mems.push((cid, Arc::clone(cf), mem));
-                accs.push(CfStatsAcc::new(cur_seq));
+                accs.push(CfStatsAcc::new());
                 cf_mems.len() - 1
             } else {
                 continue;
             };
             while accs.len() <= pos {
-                accs.push(CfStatsAcc::new(cur_seq));
+                accs.push(CfStatsAcc::new());
             }
             cf_mems[pos].2.ensure_writable_range(cur_seq, cur_seq)?;
             let (p, r, d) = cf_mems[pos].2.insert_unchecked_op(cur_seq, as_mem_op(op));
@@ -348,7 +348,7 @@ fn apply_slot_multi_cf(
     start_seq: SequenceNumber,
     ops: &[BatchOp],
 ) -> Result<usize> {
-    let mut accs = vec![CfStatsAcc::new(u64::MAX); cf_mems.len()];
+    let mut accs = vec![CfStatsAcc::new(); cf_mems.len()];
     for (idx, op) in ops.iter().enumerate() {
         let cur_seq = start_seq + idx as u64;
         let cid = op_cf_id(op);
