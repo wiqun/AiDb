@@ -294,6 +294,21 @@ fn flush_imm_to_sst(
         }
     }
 
+    if let Some(active_wal) = db.wal.lock().as_ref().map(|w| w.active_file_number())
+        && active_wal > 0
+    {
+        let cfs_guard = db.cfs.read();
+        for other_cf in cfs_guard.values() {
+            if other_cf.id == cf.id || other_cf.is_dropped() {
+                continue;
+            }
+            let st = other_cf.state.lock();
+            if st.active_mem.is_empty() && st.imm_mems.is_empty() && st.flushing_mem_id.is_none() {
+                edit.cf_log_numbers.push((other_cf.id, active_wal));
+            }
+        }
+    }
+
     let min_log = {
         let mut vs = db.version_set.lock();
         if let Err(e) = vs.log_and_apply(edit) {
