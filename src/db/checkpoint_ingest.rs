@@ -317,3 +317,189 @@ fn copy_file(fs: &dyn FileSystem, src: &Path, dst: &Path) -> Result<()> {
 }
 
 use crate::common::InternalIterator;
+use crate::db::background::gc_obsolete_files;
+
+/// 卸载 `cf` 的 `L1+` 中严格完全落入 `[begin_key, end_key)` 且无 `RangeTombstone` 的未压实 `SSTable`.
+pub(crate) fn delete_files_in_range(
+    db: &DB,
+    cf: &ColumnFamilyHandle,
+    begin_key: &[u8],
+    end_key: &[u8],
+) -> Result<usize> {
+    let inner = db.inner();
+    if let Some(bg_err) = inner.get_bg_error() {
+        return Err(bg_err);
+    }
+    let cf_data = inner
+        .get_cf_data(cf.id())
+        .filter(|c| !c.is_dropped())
+        .ok_or_else(|| Error::ColumnFamilyDropped(cf.id()))?;
+    if begin_key >= end_key {
+        return Ok(0);
+    }
+
+    let (deleted_files, deleted_nums) = {
+        let mut vs = inner.version_set.lock();
+        let busy = inner.compacting_files.lock();
+        let cur_ver = vs.current_version(cf.id())?;
+        let mut edits = Vec::new();
+        let mut nums = Vec::new();
+        for lvl in 1..cur_ver.max_levels() {
+            for f in cur_ver.level(lvl) {
+                if !busy.contains(&f.file_number)
+                    && !f.has_range_tombstones
+                    && f.smallest_user_key() >= begin_key
+                    && f.largest_user_key() < end_key
+                {
+                    edits.push((cf.id(), lvl, f.file_number));
+                    nums.push(f.file_number);
+                }
+            }
+        }
+        if !edits.is_empty() {
+            vs.log_and_apply(VersionEdit {
+                deleted_files: edits,
+                ..Default::default()
+            })?;
+            let canonical_ver = vs.current_version(cf.id())?;
+            let mut st = cf_data.state.lock();
+            st.version = canonical_ver;
+            cf_data.install_super_version_locked(&mut st);
+        }
+        (nums.len(), nums)
+    };
+
+    if !deleted_nums.is_empty() {
+        inner.mark_obsolete_ssts(deleted_nums);
+    }
+    gc_obsolete_files(inner);
+    Ok(deleted_files)
+}
+
+#[cfg(test)]
+mod range_unload_tests {
+    use tempfile::TempDir;
+
+    use crate::{
+        ColumnFamilyOptions, DB, DbOptions, Error, IngestExternalFileOptions, ReadOptions,
+        SSTableBuilderOptions, SstFileWriter, WriteOptions,
+    };
+
+    fn count_sst_files(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("sst"))
+            .count()
+    }
+
+    fn write_sst(path: &std::path::Path, entries: &[(&[u8], &[u8])]) {
+        let fs = crate::PosixFs::new();
+        let mut w = SstFileWriter::open(&fs, path, SSTableBuilderOptions::default()).unwrap();
+        for (k, v) in entries {
+            w.put(k, v).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    #[test]
+    fn delete_files_in_range_cf_unloads_strictly_contained_l1_and_guards_boundaries() {
+        let dir = TempDir::new().unwrap();
+        let sst_dir = TempDir::new().unwrap();
+        let db = DB::open(dir.path(), DbOptions::default()).unwrap();
+        let cf = db.default_cf_handle();
+
+        // 构造互不重叠的 L1+ 外部 SST:
+        // f1: [k01, k02] (跨 begin=k02 边界, 不得卸载)
+        // f2: [k03, k05] (严格落入 [k02, k08), 应卸载)
+        // f3: [k06, k08] (largest_user_key == end=k08, 半开区间不得卸载)
+        let p1 = sst_dir.path().join("f1.sst");
+        let p2 = sst_dir.path().join("f2.sst");
+        let p3 = sst_dir.path().join("f3.sst");
+        write_sst(&p1, &[(b"k01", b"v1"), (b"k02", b"v2")]);
+        write_sst(&p2, &[(b"k03", b"v3"), (b"k05", b"v5")]);
+        write_sst(&p3, &[(b"k06", b"v6"), (b"k08", b"v8")]);
+        db.ingest_external_file(&cf, &[p1, p2, p3], IngestExternalFileOptions::default())
+            .unwrap();
+
+        // 再构造 L0 文件覆盖 [k04, k04] (L0 不得卸载)
+        db.put(&WriteOptions::default(), b"k04", b"v4_l0").unwrap();
+        db.flush().unwrap();
+
+        assert_eq!(count_sst_files(dir.path()), 4);
+        assert_eq!(db.delete_files_in_range_cf(&cf, b"k08", b"k02").unwrap(), 0);
+
+        // 持有活跃 DBIterator 时卸载 f2
+        let mut iter = db.iter(ReadOptions::default()).unwrap();
+        iter.seek_to_first();
+        assert!(iter.valid());
+
+        let removed = db.delete_files_in_range_cf(&cf, b"k02", b"k08").unwrap();
+        assert_eq!(removed, 1);
+
+        // 活跃迭代器仍可完整遍历而不崩溃
+        let mut seen = Vec::new();
+        while iter.valid() {
+            seen.push(iter.key().to_vec());
+            iter.next();
+        }
+        iter.status().unwrap();
+        assert!(seen.contains(&b"k03".to_vec()));
+        drop(iter);
+
+        // Drop 迭代器后触发一次空范围卸载/GC 即可清理旧文件
+        let _ = db.delete_files_in_range_cf(&cf, b"k02", b"k08").unwrap();
+        assert_eq!(count_sst_files(dir.path()), 3);
+
+        // L1 仅 f2 被移除, f1/f3 与 L0 完好
+        assert_eq!(
+            db.get(&ReadOptions::default(), b"k02").unwrap(),
+            Some(b"v2".to_vec())
+        );
+        assert_eq!(db.get(&ReadOptions::default(), b"k03").unwrap(), None);
+        assert_eq!(
+            db.get(&ReadOptions::default(), b"k04").unwrap(),
+            Some(b"v4_l0".to_vec())
+        );
+        assert_eq!(
+            db.get(&ReadOptions::default(), b"k08").unwrap(),
+            Some(b"v8".to_vec())
+        );
+
+        // 已删除 CF 报错
+        let cf2 = db
+            .create_column_family("temp", ColumnFamilyOptions::default())
+            .unwrap();
+        db.drop_column_family(&cf2).unwrap();
+        assert!(matches!(
+            db.delete_files_in_range_cf(&cf2, b"a", b"z"),
+            Err(Error::ColumnFamilyDropped(_))
+        ));
+    }
+
+    #[test]
+    fn delete_files_in_range_cf_preserves_sst_with_range_tombstone() {
+        let dir = TempDir::new().unwrap();
+        let db = DB::open(dir.path(), DbOptions::default()).unwrap();
+        let cf = db.default_cf_handle();
+
+        db.put(&WriteOptions::default(), b"a1", b"v1").unwrap();
+        db.put(&WriteOptions::default(), b"k2", b"v2").unwrap();
+        db.flush().unwrap();
+        let _snap = db.snapshot();
+
+        db.put(&WriteOptions::default(), b"z9", b"v9").unwrap();
+        db.delete_range(&WriteOptions::default(), b"k1", b"k9")
+            .unwrap();
+        db.flush().unwrap();
+        db.compact_range(None, None).unwrap();
+
+        let removed = db.delete_files_in_range_cf(&cf, b"a0", b"zz").unwrap();
+        assert_eq!(removed, 0);
+        assert_eq!(db.get(&ReadOptions::default(), b"k2").unwrap(), None);
+        assert_eq!(
+            db.get(&ReadOptions::default(), b"a1").unwrap(),
+            Some(b"v1".to_vec())
+        );
+    }
+}

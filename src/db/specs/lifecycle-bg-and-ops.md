@@ -31,3 +31,4 @@ flowchart LR
 - **ColumnFamily 生命周期**: `create_column_family` 分配 `cf_id` 并持久化 `VersionEdit`; `drop_column_family` (禁止删除 `"default"`) 持久化删除标记, 拒绝新读写并安装空 `Version` `SuperVersion`, 物理 SST 清理延迟至在途 `SuperVersion` 释放后执行.
 - **`Checkpoint::create`**: 刷盘当前 `WAL` 并持有文件删除保护窗口防止硬链接期间旧 SST 被删, 硬链接全部存活 SST, 复制当前 `MANIFEST` 与活跃 `WAL`, 写入 `CURRENT` 并 `sync_dir`, 生成完全独立可打开的数据库副本.
 - **`ingest_external_file`**: 校验外部 SST 合法性; 若键范围与活跃/冻结 `MemTable` 重叠且 `allow_blocking_flush = true` 先触发同步 Flush (否则报错); 硬链接 (跨文件系统时回退复制+重命名) 为新 `<file_number:06>.sst`, 经写入管线独占屏障串行分配 `global_seqno`, 选择无重叠最深层 (或 L0) 提交 `VersionEdit` 并原子安装 `SuperVersion`.
+- **`delete_files_in_range_cf`**: 按半开区间 `[begin_key, end_key)` 扫描 `L1+` 层级, 按 `version_set -> compacting_files -> cf.state` 锁序原子卸载未在压实, 不含 `RangeTombstone` 且完全落入区间的 `SSTable`, 更新 `SuperVersion` 并经 `gc_obsolete_files` 延迟物理删盘 (保留在途 `DBIterator` 读安全, 不保证既有 `Snapshot` 对已卸载区间的后续可见性).
