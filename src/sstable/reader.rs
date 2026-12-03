@@ -24,12 +24,14 @@ use crate::sstable::properties::{
     SstProperties, decode_range_dels,
 };
 
-/// 点查返回值, 与 `memtable::MemLookup` 保持同构语义.
+/// 点查返回值, 与 `memtable::MemLookup` 保持同构语义 (`operands` 按写入从旧到新排列).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SstLookup {
     Found(Bytes),
     Deleted,
-    Merge(Bytes),
+    MergeWithBase { base: Bytes, operands: Vec<Bytes> },
+    MergeWithDeletion { operands: Vec<Bytes> },
+    MergePartial { operands: Vec<Bytes> },
     NotFound,
 }
 
@@ -350,7 +352,7 @@ impl SSTableReader {
         user_key: &[u8],
         read_seq: SequenceNumber,
     ) -> Result<SstLookup> {
-        let range_del_seq = self.effective_range_del_seq(user_key, read_seq);
+        let range_del_seq = self.range_tombstones.max_covering_seq(user_key, read_seq);
 
         if let (Some(policy), Some(filter)) = (&self.filter_policy, &self.filter_data)
             && !policy.key_may_match(user_key, filter)
@@ -371,47 +373,114 @@ impl SSTableReader {
             return Ok(range_del_fallback(range_del_seq));
         }
 
-        let mut lookup: Option<SstLookup> = None;
+        enum PointHit {
+            Done(SstLookup),
+            Merge,
+        }
+
+        let mut hit: Option<PointHit> = None;
         encode_internal_key_buffered(user_key, read_seq, ValueType::Put, |target| {
-            lookup = data_block.seek_internal_point(target, self.global_seqno, |k, v| {
+            hit = data_block.seek_internal_point(target, self.global_seqno, |k, v| {
                 if extract_user_key(k) != user_key {
-                    return Ok(range_del_fallback(range_del_seq));
+                    return Ok(PointHit::Done(range_del_fallback(range_del_seq)));
                 }
                 let point_seq = extract_sequence(k)?;
                 if range_del_seq.is_some_and(|rseq| point_seq < rseq) {
-                    return Ok(SstLookup::Deleted);
+                    return Ok(PointHit::Done(SstLookup::Deleted));
                 }
                 match extract_value_type(k)? {
-                    ValueType::Put => Ok(SstLookup::Found(v)),
-                    ValueType::Delete | ValueType::RangeDelete => Ok(SstLookup::Deleted),
-                    ValueType::Merge => Ok(SstLookup::Merge(v)),
+                    ValueType::Put => Ok(PointHit::Done(SstLookup::Found(v))),
+                    ValueType::Delete | ValueType::RangeDelete => {
+                        Ok(PointHit::Done(SstLookup::Deleted))
+                    }
+                    ValueType::Merge => Ok(PointHit::Merge),
                 }
             })?;
             Ok::<_, Error>(())
         })?;
 
-        if let Some(res) = lookup {
-            if matches!(res, SstLookup::NotFound) {
-                self.record_bloom_fp();
+        match hit {
+            Some(PointHit::Done(res)) => {
+                if matches!(res, SstLookup::NotFound) {
+                    self.record_bloom_fp();
+                }
+                Ok(res)
             }
-            return Ok(res);
+            Some(PointHit::Merge) => {
+                self.collect_merge_chain(read_opts, user_key, read_seq, range_del_seq)
+            }
+            None => {
+                self.record_bloom_fp();
+                Ok(range_del_fallback(range_del_seq))
+            }
         }
-
-        self.record_bloom_fp();
-        Ok(range_del_fallback(range_del_seq))
     }
 
-    fn effective_range_del_seq(
+    fn collect_merge_chain(
         &self,
+        read_opts: &ReadOptions,
         user_key: &[u8],
         read_seq: SequenceNumber,
-    ) -> Option<SequenceNumber> {
-        let raw_seq = self.range_tombstones.max_covering_seq(user_key, read_seq)?;
-        if raw_seq == 0 {
-            self.global_seqno.filter(|&g| g <= read_seq).or(Some(0))
-        } else {
-            Some(raw_seq)
+        range_del_seq: Option<SequenceNumber>,
+    ) -> Result<SstLookup> {
+        let mut operands = Vec::new();
+        let mut index_iter = self.index_block.iter(true, None);
+        encode_internal_key_buffered(user_key, read_seq, ValueType::Put, |t| index_iter.seek(t));
+        index_iter.status()?;
+
+        let mut first_block = true;
+        while index_iter.valid() {
+            let (handle, _) = BlockHandle::decode_from(index_iter.value())?;
+            let block = self.read_data_block(handle, read_opts)?;
+            let mut data_iter = block.iter(true, self.global_seqno);
+            if first_block {
+                encode_internal_key_buffered(user_key, read_seq, ValueType::Put, |t| {
+                    data_iter.seek(t);
+                });
+                first_block = false;
+            } else {
+                data_iter.seek_to_first();
+            }
+            data_iter.status()?;
+
+            while data_iter.valid() {
+                let k = data_iter.key();
+                if extract_user_key(k) != user_key {
+                    operands.reverse();
+                    return Ok(finish_merge_without_base(operands, range_del_seq));
+                }
+                let seq = extract_sequence(k)?;
+                if seq > read_seq {
+                    data_iter.next();
+                    continue;
+                }
+                if range_del_seq.is_some_and(|r| seq < r) {
+                    operands.reverse();
+                    return Ok(SstLookup::MergeWithDeletion { operands });
+                }
+                match extract_value_type(k)? {
+                    ValueType::Merge => operands.push(Bytes::copy_from_slice(data_iter.value())),
+                    ValueType::Put => {
+                        operands.reverse();
+                        return Ok(SstLookup::MergeWithBase {
+                            base: Bytes::copy_from_slice(data_iter.value()),
+                            operands,
+                        });
+                    }
+                    ValueType::Delete | ValueType::RangeDelete => {
+                        operands.reverse();
+                        return Ok(SstLookup::MergeWithDeletion { operands });
+                    }
+                }
+                data_iter.next();
+            }
+            data_iter.status()?;
+            index_iter.next();
         }
+        index_iter.status()?;
+
+        operands.reverse();
+        Ok(finish_merge_without_base(operands, range_del_seq))
     }
 
     fn find_index_block_handle(
@@ -446,6 +515,17 @@ fn range_del_fallback(range_del_seq: Option<SequenceNumber>) -> SstLookup {
         SstLookup::Deleted
     } else {
         SstLookup::NotFound
+    }
+}
+
+fn finish_merge_without_base(
+    operands: Vec<Bytes>,
+    range_del_seq: Option<SequenceNumber>,
+) -> SstLookup {
+    if range_del_seq.is_some() {
+        SstLookup::MergeWithDeletion { operands }
+    } else {
+        SstLookup::MergePartial { operands }
     }
 }
 
@@ -514,7 +594,14 @@ fn load_meta_blocks(
     let mut range_tombstones = FragmentedRangeTombstones::default();
     if let Some(handle) = lookup_meta_handle(metaindex, RANGE_DEL_BLOCK_NAME.as_bytes())? {
         let bytes = read_block(file, handle, opts.verify_checksums)?;
-        let raw_rt = decode_range_dels(&bytes)?;
+        let mut raw_rt = decode_range_dels(&bytes)?;
+        if let Some(gseq) = opts.global_seqno.filter(|&g| g != 0) {
+            for rt in &mut raw_rt {
+                if rt.sequence == 0 {
+                    rt.sequence = gseq;
+                }
+            }
+        }
         range_tombstones = FragmentedRangeTombstones::from_tombstones(raw_rt);
     }
 
@@ -583,273 +670,5 @@ fn lookup_meta_handle(metaindex: &Block, name: &[u8]) -> Result<Option<BlockHand
 }
 
 #[cfg(test)]
-mod tests {
-    use tempfile::TempDir;
-
-    use super::*;
-    use crate::cache::BlockCacheConfig;
-    use crate::common::{FaultFs, FaultRule, PosixFs, RangeTombstone, encode_internal_key};
-    use crate::sstable::builder::{SSTableBuilder, SSTableBuilderOptions};
-
-    #[test]
-    fn reader_get_snapshot_visibility_and_lookup_states() {
-        let dir = TempDir::new().expect("tempdir");
-        let path = dir.path().join("mvcc.sst");
-        let fs = PosixFs;
-        let writer = fs.create_writable(&path).expect("open");
-        let mut builder =
-            SSTableBuilder::new(writer, SSTableBuilderOptions::default()).expect("builder");
-
-        builder
-            .add(&encode_internal_key(b"k", 40, ValueType::Put), b"v40")
-            .expect("put 40");
-        builder
-            .add(&encode_internal_key(b"k", 30, ValueType::Merge), b"m30")
-            .expect("merge 30");
-        builder
-            .add(&encode_internal_key(b"k", 20, ValueType::Delete), b"")
-            .expect("del 20");
-        builder
-            .add(&encode_internal_key(b"k", 10, ValueType::Put), b"v10")
-            .expect("put 10");
-        builder.finish().expect("finish");
-
-        let reader = SSTableReader::open(&fs, &path, SSTableOpenOptions::default()).expect("open");
-        let ro = ReadOptions::default();
-
-        assert_eq!(reader.get(&ro, b"k", 5).expect("5"), SstLookup::NotFound);
-        assert_eq!(
-            reader.get(&ro, b"k", 10).expect("10"),
-            SstLookup::Found(Bytes::from_static(b"v10"))
-        );
-        assert_eq!(reader.get(&ro, b"k", 20).expect("20"), SstLookup::Deleted);
-        assert_eq!(
-            reader.get(&ro, b"k", 30).expect("30"),
-            SstLookup::Merge(Bytes::from_static(b"m30"))
-        );
-        assert_eq!(
-            reader.get(&ro, b"k", 40).expect("40"),
-            SstLookup::Found(Bytes::from_static(b"v40"))
-        );
-    }
-
-    #[test]
-    fn reader_get_respects_range_tombstone() {
-        let dir = TempDir::new().expect("tempdir");
-        let path = dir.path().join("rdel.sst");
-        let fs = PosixFs;
-        let writer = fs.create_writable(&path).expect("open");
-        let mut builder =
-            SSTableBuilder::new(writer, SSTableBuilderOptions::default()).expect("builder");
-
-        builder
-            .add(&encode_internal_key(b"k", 30, ValueType::Put), b"v30")
-            .expect("put 30");
-        builder
-            .add(&encode_internal_key(b"k", 10, ValueType::Put), b"v10")
-            .expect("put 10");
-        builder
-            .add_range_tombstone(RangeTombstone {
-                start: Bytes::from_static(b"a"),
-                end: Bytes::from_static(b"z"),
-                sequence: 20,
-            })
-            .expect("rt");
-        builder.finish().expect("finish");
-
-        let reader = SSTableReader::open(&fs, &path, SSTableOpenOptions::default()).expect("open");
-        let ro = ReadOptions::default();
-        assert_eq!(
-            reader.get(&ro, b"k", 15).expect("15"),
-            SstLookup::Found(Bytes::from_static(b"v10"))
-        );
-        assert_eq!(reader.get(&ro, b"k", 25).expect("25"), SstLookup::Deleted);
-        assert_eq!(
-            reader.get(&ro, b"k", 35).expect("35"),
-            SstLookup::Found(Bytes::from_static(b"v30"))
-        );
-    }
-
-    #[test]
-    fn reader_bloom_filter_skips_missing_keys() {
-        let dir = TempDir::new().expect("tempdir");
-        let path = dir.path().join("bloom.sst");
-        let fs = PosixFs;
-        let writer = fs.create_writable(&path).expect("open");
-        let mut builder =
-            SSTableBuilder::new(writer, SSTableBuilderOptions::default()).expect("builder");
-        for i in 0..500u32 {
-            let k = encode_internal_key(format!("present-{i:04}").as_bytes(), 1, ValueType::Put);
-            builder.add(&k, b"val").expect("add");
-        }
-        builder.finish().expect("finish");
-
-        let stats = Arc::new(Statistics::new());
-        let reader = SSTableReader::open(
-            &fs,
-            &path,
-            SSTableOpenOptions {
-                statistics: Some(Arc::clone(&stats)),
-                ..SSTableOpenOptions::default()
-            },
-        )
-        .expect("open");
-
-        let ro = ReadOptions::default();
-        for i in 0..200u32 {
-            let res = reader
-                .get(&ro, format!("absent-{i:04}").as_bytes(), 1)
-                .expect("get");
-            assert_eq!(res, SstLookup::NotFound);
-        }
-        assert!(stats.snapshot().bloom_useful > 180);
-    }
-
-    #[test]
-    fn reader_cache_fill_and_pin_behavior() {
-        let dir = TempDir::new().expect("tempdir");
-        let path = dir.path().join("cache.sst");
-        let fs = PosixFs;
-        let writer = fs.create_writable(&path).expect("open");
-        let mut builder = SSTableBuilder::new(
-            writer,
-            SSTableBuilderOptions {
-                block_size: 128,
-                ..SSTableBuilderOptions::default()
-            },
-        )
-        .expect("builder");
-        for i in 0..50u32 {
-            let k = encode_internal_key(format!("ck-{i:04}").as_bytes(), 1, ValueType::Put);
-            builder.add(&k, b"cache-payload").expect("add");
-        }
-        builder.finish().expect("finish");
-
-        let stats = Arc::new(Statistics::new());
-        let block_cache = BlockCache::new(
-            BlockCacheConfig::with_capacity(1024 * 1024),
-            Some(Arc::clone(&stats)),
-        )
-        .expect("cache");
-        let table_cache = Arc::new(TableCache::new(16));
-
-        let reader = SSTableReader::open(
-            &fs,
-            &path,
-            SSTableOpenOptions {
-                file_number: 7,
-                block_cache: Some(Arc::clone(&block_cache)),
-                block_cache_namespace: block_cache.new_namespace_id(),
-                table_cache: Some(Arc::clone(&table_cache)),
-                table_cache_namespace: table_cache.new_namespace_id(),
-                statistics: Some(Arc::clone(&stats)),
-                ..SSTableOpenOptions::default()
-            },
-        )
-        .expect("open");
-
-        let no_fill = ReadOptions {
-            fill_cache: false,
-            ..ReadOptions::default()
-        };
-        let _ = reader.get(&no_fill, b"ck-0001", 1).expect("get no fill");
-        let insertions_before = block_cache.stats().insertions;
-
-        let fill = ReadOptions::default();
-        let _ = reader.get(&fill, b"ck-0001", 1).expect("get fill 1");
-        let insertions_after = block_cache.stats().insertions;
-        assert_eq!(insertions_after, insertions_before + 1);
-
-        let _ = reader.get(&fill, b"ck-0001", 1).expect("get fill 2");
-        assert!(block_cache.stats().hits >= 1);
-    }
-
-    #[test]
-    fn reader_fault_fs_propagation() {
-        let dir = TempDir::new().expect("tempdir");
-        let path = dir.path().join("fault_read.sst");
-        let posix = Arc::new(PosixFs);
-        let writer = posix.create_writable(&path).expect("open");
-        let mut builder =
-            SSTableBuilder::new(writer, SSTableBuilderOptions::default()).expect("builder");
-        builder
-            .add(&encode_internal_key(b"a", 1, ValueType::Put), b"val")
-            .expect("add");
-        builder.finish().expect("finish");
-
-        let fault_fs = FaultFs::new(posix);
-        let reader = SSTableReader::open(&fault_fs, &path, SSTableOpenOptions::default())
-            .expect("open before fault");
-
-        fault_fs.set_rules(vec![FaultRule::InjectReadCorruption {
-            path_prefix: path.clone(),
-            offset: 0,
-            xor_mask: 0xff,
-        }]);
-        let err = reader
-            .get(&ReadOptions::default(), b"a", 1)
-            .expect_err("must fail corruption");
-        assert!(matches!(err, Error::Corruption(_)));
-    }
-
-    #[test]
-    fn sstable_reads_legacy_blocked_bloom_and_prefix_bloom() {
-        struct TwoBytePrefix;
-        impl crate::common::SliceTransform for TwoBytePrefix {
-            fn name(&self) -> &str {
-                "two_byte"
-            }
-            fn transform<'a>(&self, key: &'a [u8]) -> &'a [u8] {
-                &key[..2.min(key.len())]
-            }
-            fn in_domain(&self, key: &[u8]) -> bool {
-                key.len() >= 2
-            }
-        }
-
-        let dir = TempDir::new().expect("tempdir");
-        let fs = PosixFs;
-
-        // 1. 老版本 SSTable (BlockedBloom v1) 须可被默认 SSTableOpenOptions 正确读取
-        let legacy_path = dir.path().join("legacy.sst");
-        let w1 = fs.create_writable(&legacy_path).expect("w1");
-        let mut b1 = SSTableBuilder::new(
-            w1,
-            SSTableBuilderOptions {
-                filter_policy: Some(Arc::new(BlockedBloomFilterPolicy::default())),
-                ..SSTableBuilderOptions::default()
-            },
-        )
-        .expect("b1");
-        b1.add(&encode_internal_key(b"aa:1", 1, ValueType::Put), b"v1")
-            .expect("add1");
-        b1.finish().expect("finish1");
-        let r1 = SSTableReader::open(&fs, &legacy_path, SSTableOpenOptions::default()).expect("r1");
-        assert_eq!(
-            r1.get(&ReadOptions::default(), b"aa:1", 1).expect("get1"),
-            SstLookup::Found(Bytes::from_static(b"v1"))
-        );
-        assert_eq!(
-            r1.get(&ReadOptions::default(), b"bb:1", 1).expect("miss1"),
-            SstLookup::NotFound
-        );
-
-        // 2. 新版 SSTable 带 PrefixExtractor
-        let pf_path = dir.path().join("prefix.sst");
-        let w2 = fs.create_writable(&pf_path).expect("w2");
-        let mut b2 = SSTableBuilder::new(
-            w2,
-            SSTableBuilderOptions {
-                prefix_extractor: Some(Arc::new(TwoBytePrefix)),
-                ..SSTableBuilderOptions::default()
-            },
-        )
-        .expect("b2");
-        b2.add(&encode_internal_key(b"p1:a", 1, ValueType::Put), b"va")
-            .expect("add2");
-        b2.finish().expect("finish2");
-        let r2 = SSTableReader::open(&fs, &pf_path, SSTableOpenOptions::default()).expect("r2");
-        assert!(r2.prefix_may_match(b"p1"));
-        assert!(!r2.prefix_may_match(b"p9"));
-    }
-}
+#[path = "reader_tests.rs"]
+mod tests;

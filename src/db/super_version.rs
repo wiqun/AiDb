@@ -11,9 +11,8 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::cache::{BlockCache, TableCache};
 use crate::common::{
-    ColumnFamilyOptions, CompactionPointReader, Error, FileSystem, InternalIterator, MergeOperator,
-    MergeOutput, ReadOptions, Result, SequenceNumber, Statistics, ValueType,
-    encode_internal_key_buffered, extract_sequence, extract_user_key, extract_value_type,
+    ColumnFamilyOptions, CompactionPointReader, Error, FileSystem, MergeOperator, MergeOutput,
+    ReadOptions, Result, SequenceNumber, Statistics,
 };
 use crate::compaction::CompactionPicker;
 use crate::db::inner::DbInner;
@@ -390,94 +389,28 @@ fn lookup_single_sst(
                 )?))
             }
         }
-        SstLookup::Merge(_) => {
-            let reader = env.reader_cache.get_or_open(meta.file_number, || {
-                let path = sst_path(env.db_dir, meta.file_number);
-                SSTableReader::open(
-                    env.fs.as_ref(),
-                    &path,
-                    env.open_options(meta, &sv.cf_options),
-                )
-            })?;
-            collect_sst_merges(
-                &reader,
-                meta,
-                read_opts,
+        SstLookup::MergeWithBase { base, operands } => {
+            operands_newest_first.extend(operands.into_iter().rev());
+            Ok(StepOutcome::Value(fold_merge_operands(
                 user_key,
-                read_seq,
+                Some(&base),
                 merge_op,
                 operands_newest_first,
-            )
+            )?))
         }
-    }
-}
-
-fn collect_sst_merges(
-    reader: &Arc<SSTableReader>,
-    meta: &FileMetaData,
-    read_opts: &ReadOptions,
-    user_key: &[u8],
-    read_seq: SequenceNumber,
-    merge_op: Option<&dyn MergeOperator>,
-    operands_newest_first: &mut Vec<Bytes>,
-) -> Result<StepOutcome> {
-    let raw_rdel = reader
-        .range_tombstones()
-        .max_covering_seq(user_key, read_seq);
-    let rdel_seq = raw_rdel.map(|s| {
-        if s == 0 && meta.global_seqno != 0 {
-            meta.global_seqno
-        } else {
-            s
-        }
-    });
-
-    let mut iter = reader.iter(read_opts.clone());
-    encode_internal_key_buffered(user_key, read_seq, ValueType::Put, |t| iter.seek(t));
-    iter.status()?;
-
-    while iter.valid() && extract_user_key(iter.key()) == user_key {
-        let seq = extract_sequence(iter.key())?;
-        if rdel_seq.is_some_and(|r| seq < r) {
-            return Ok(StepOutcome::Value(fold_merge_operands(
+        SstLookup::MergeWithDeletion { operands } => {
+            operands_newest_first.extend(operands.into_iter().rev());
+            Ok(StepOutcome::Value(fold_merge_operands(
                 user_key,
                 None,
                 merge_op,
                 operands_newest_first,
-            )?));
+            )?))
         }
-        match extract_value_type(iter.key())? {
-            ValueType::Merge => operands_newest_first.push(Bytes::copy_from_slice(iter.value())),
-            ValueType::Put => {
-                return Ok(StepOutcome::Value(fold_merge_operands(
-                    user_key,
-                    Some(iter.value()),
-                    merge_op,
-                    operands_newest_first,
-                )?));
-            }
-            ValueType::Delete | ValueType::RangeDelete => {
-                return Ok(StepOutcome::Value(fold_merge_operands(
-                    user_key,
-                    None,
-                    merge_op,
-                    operands_newest_first,
-                )?));
-            }
+        SstLookup::MergePartial { operands } => {
+            operands_newest_first.extend(operands.into_iter().rev());
+            Ok(StepOutcome::Continue)
         }
-        iter.next();
-    }
-    iter.status()?;
-
-    if rdel_seq.is_some() {
-        Ok(StepOutcome::Value(fold_merge_operands(
-            user_key,
-            None,
-            merge_op,
-            operands_newest_first,
-        )?))
-    } else {
-        Ok(StepOutcome::Continue)
     }
 }
 
