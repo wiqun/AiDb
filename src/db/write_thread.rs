@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -27,6 +27,18 @@ const SLOW_YIELD_US: u64 = 20;
 const MAX_SLOW_YIELDS: usize = 4;
 const YIELD_SAMPLING_MASK: u32 = 63;
 
+struct ParallelJoin<T, P> {
+    slots: Vec<Arc<WriteSlot<T, P>>>,
+    remaining: AtomicUsize,
+    first_err: Mutex<Option<Error>>,
+}
+
+struct ParallelDispatch<T, P> {
+    join: Arc<ParallelJoin<T, P>>,
+    arg: P,
+    slot_idx: usize,
+}
+
 /// 单个等待提交的写入槽位.
 pub struct WriteSlot<T, P = ()> {
     pub payload: Option<T>,
@@ -34,7 +46,7 @@ pub struct WriteSlot<T, P = ()> {
     pub disable_wal: bool,
     exclusive: bool,
     state: AtomicU8,
-    parallel_arg: Mutex<Option<P>>,
+    parallel_dispatch: Mutex<Option<ParallelDispatch<T, P>>>,
     err: Mutex<Option<Error>>,
     wait_mu: Mutex<()>,
     wait_cv: Condvar,
@@ -48,37 +60,21 @@ impl<T, P> WriteSlot<T, P> {
             disable_wal,
             exclusive,
             state: AtomicU8::new(STATE_QUEUED),
-            parallel_arg: Mutex::new(None),
+            parallel_dispatch: Mutex::new(None),
             err: Mutex::new(None),
             wait_mu: Mutex::new(()),
             wait_cv: Condvar::new(),
         })
     }
-
-    #[inline]
-    pub fn reset_for_commit(&self) {
-        self.state.store(STATE_QUEUED, Ordering::Release);
-    }
-
-    #[inline]
-    pub fn set_parallel_arg(&self, arg: P) {
-        *self.parallel_arg.lock() = Some(arg);
-    }
-
-    #[inline]
-    pub fn take_parallel_arg(&self) -> Option<P> {
-        self.parallel_arg.lock().take()
-    }
 }
 
-/// 组提交执行结果: 串行结果列表或已完成并行接力.
-pub enum GroupOutcome {
+/// 组提交执行计划: 串行结果列表或由 `WriteThread` 内部扇出并聚合的并行任务列表.
+pub enum GroupPlan<P> {
     Serial(Result<Vec<Result<()>>>),
-    ParallelDone(Result<()>),
+    Parallel { tasks: Vec<P> },
 }
 
-/// 可解绑的 Leader 生命周期守卫.
-pub struct LeaderGuard<'a, T, P> {
+struct LeaderGuard<'a, T, P> {
     wt: &'a WriteThread<T, P>,
     active: bool,
 }
@@ -88,9 +84,8 @@ impl<'a, T, P> LeaderGuard<'a, T, P> {
         Self { wt, active: true }
     }
 
-    /// 解除自动释放 (用于并行写组将领导权移交给最后一个完成者).
     #[inline]
-    pub fn disarm(&mut self) {
+    fn disarm(&mut self) {
         self.active = false;
     }
 }
@@ -133,8 +128,9 @@ impl<T> WriteThread<T, ()> {
                 let res = leader_fn(std::slice::from_ref(&slot))?;
                 res.into_iter().next().unwrap_or(Ok(()))
             },
-            |slots, _lg| GroupOutcome::Serial(leader_fn(slots)),
+            |slots| GroupPlan::Serial(leader_fn(slots)),
             |_slot, _| Ok(()),
+            |_| Ok(()),
         )
     }
 }
@@ -155,29 +151,21 @@ impl<T, P> WriteThread<T, P> {
     }
 
     #[inline]
-    pub fn complete_slot_ok(slot: &WriteSlot<T, P>) {
+    fn complete_slot_ok(slot: &WriteSlot<T, P>) {
         set_slot_state(slot, STATE_DONE_OK);
     }
 
-    pub fn complete_slot_err(slot: &WriteSlot<T, P>, err: Error) {
+    fn complete_slot_err(slot: &WriteSlot<T, P>, err: Error) {
         *slot.err.lock() = Some(err);
         set_slot_state(slot, STATE_DONE_ERR);
     }
 
-    #[inline]
-    pub fn dispatch_parallel(slot: &WriteSlot<T, P>, arg: P) {
-        slot.set_parallel_arg(arg);
-        set_slot_state(slot, STATE_PARALLEL_WORK);
-    }
-
-    /// 等待槽位进入 `DONE_OK` 或 `DONE_ERR`.
-    pub fn await_done(&self, slot: &WriteSlot<T, P>, allow_yield: bool) -> Result<()> {
+    fn await_done(&self, slot: &WriteSlot<T, P>, allow_yield: bool) -> Result<()> {
         let st = self.await_state(slot, MASK_DONE, allow_yield);
         take_slot_result(slot, st)
     }
 
-    /// 释放当前 Leader 资格并唤醒下一任队首或置空活跃标记.
-    pub fn release_leadership(&self) {
+    fn release_leadership(&self) {
         let next_leader = {
             let mut guard = self.inner.lock();
             if let Some(front) = guard.queue.front().cloned() {
@@ -193,8 +181,9 @@ impl<T, P> WriteThread<T, P> {
         }
     }
 
-    /// 自适应提交通道: 支持无竞争零分配直通, 短时自旋/让出与并行 `MemTable` 写派发.
-    pub fn submit_adaptive<FS, FG, FP>(
+    /// 自适应提交通道: 支持无竞争零分配直通, 短时自旋/让出与内部封装的并行扇出/汇合.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_adaptive<FS, FG, FP, FF>(
         &self,
         payload: T,
         sync: bool,
@@ -202,11 +191,13 @@ impl<T, P> WriteThread<T, P> {
         single_fn: FS,
         group_fn: FG,
         parallel_fn: FP,
+        finalize_fn: FF,
     ) -> Result<()>
     where
         FS: FnOnce(T, bool, bool) -> Result<()>,
-        FG: FnOnce(&[Arc<WriteSlot<T, P>>], &mut LeaderGuard<'_, T, P>) -> GroupOutcome,
-        FP: FnOnce(&Arc<WriteSlot<T, P>>, &P) -> Result<()>,
+        FG: FnOnce(&[Arc<WriteSlot<T, P>>]) -> GroupPlan<P>,
+        FP: FnOnce(&WriteSlot<T, P>, &P) -> Result<()>,
+        FF: FnOnce(&P) -> Result<()>,
     {
         if self.group_commit_batch_us == 0 && !self.leader_active_hint.load(Ordering::Relaxed) {
             let mut guard = self.inner.lock();
@@ -239,8 +230,8 @@ impl<T, P> WriteThread<T, P> {
                 STATE_DONE_OK => return Ok(()),
                 STATE_DONE_ERR => return take_slot_result(&slot, st),
                 STATE_PARALLEL_WORK => {
-                    return if let Some(arg) = slot.take_parallel_arg() {
-                        parallel_fn(&slot, &arg)
+                    return if let Some(dispatch) = slot.parallel_dispatch.lock().take() {
+                        self.run_parallel_slot(&slot, dispatch, parallel_fn, finalize_fn)
                     } else {
                         Err(Error::InvalidState("missing parallel task arg".into()))
                     };
@@ -253,9 +244,47 @@ impl<T, P> WriteThread<T, P> {
         if is_leader {
             let batch = self.drain_leader_batch();
             let mut lg = LeaderGuard::new(self);
-            match group_fn(&batch, &mut lg) {
-                GroupOutcome::ParallelDone(res) => return res,
-                GroupOutcome::Serial(outcome) => {
+            match group_fn(&batch) {
+                GroupPlan::Parallel { tasks } => {
+                    if tasks.len() != batch.len() {
+                        drop(lg);
+                        let err = Error::InvalidState("parallel task count mismatch".into());
+                        for s in batch.iter().skip(1) {
+                            Self::complete_slot_err(s, clone_error(&err));
+                        }
+                        return Err(err);
+                    }
+                    let join = Arc::new(ParallelJoin {
+                        slots: batch.clone(),
+                        remaining: AtomicUsize::new(batch.len()),
+                        first_err: Mutex::new(None),
+                    });
+                    lg.disarm();
+                    let mut iter = tasks.into_iter().enumerate();
+                    let Some((_, leader_arg)) = iter.next() else {
+                        self.release_leadership();
+                        return Ok(());
+                    };
+                    for (idx, arg) in iter {
+                        *batch[idx].parallel_dispatch.lock() = Some(ParallelDispatch {
+                            join: Arc::clone(&join),
+                            arg,
+                            slot_idx: idx,
+                        });
+                        set_slot_state(&batch[idx], STATE_PARALLEL_WORK);
+                    }
+                    return self.run_parallel_slot(
+                        &batch[0],
+                        ParallelDispatch {
+                            join,
+                            arg: leader_arg,
+                            slot_idx: 0,
+                        },
+                        parallel_fn,
+                        finalize_fn,
+                    );
+                }
+                GroupPlan::Serial(outcome) => {
                     drop(lg);
                     let mut results = normalize_group_outcome(&batch, outcome);
                     for (s, res) in batch.iter().zip(results.iter_mut()).skip(1) {
@@ -271,6 +300,54 @@ impl<T, P> WriteThread<T, P> {
         }
 
         self.await_done(&slot, !sync)
+    }
+
+    fn run_parallel_slot<FP, FF>(
+        &self,
+        slot: &WriteSlot<T, P>,
+        dispatch: ParallelDispatch<T, P>,
+        parallel_fn: FP,
+        finalize_fn: FF,
+    ) -> Result<()>
+    where
+        FP: FnOnce(&WriteSlot<T, P>, &P) -> Result<()>,
+        FF: FnOnce(&P) -> Result<()>,
+    {
+        if let Err(e) = parallel_fn(slot, &dispatch.arg) {
+            let mut g = dispatch.join.first_err.lock();
+            if g.is_none() {
+                *g = Some(e);
+            }
+        }
+        slot.state.store(STATE_QUEUED, Ordering::Release);
+
+        if dispatch.join.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let group_err = dispatch.join.first_err.lock().take();
+            let final_res = match group_err {
+                Some(e) => Err(e),
+                None => finalize_fn(&dispatch.arg),
+            };
+            self.release_leadership();
+            match &final_res {
+                Ok(()) => {
+                    for (idx, s) in dispatch.join.slots.iter().enumerate() {
+                        if idx != dispatch.slot_idx {
+                            Self::complete_slot_ok(s);
+                        }
+                    }
+                }
+                Err(e) => {
+                    for (idx, s) in dispatch.join.slots.iter().enumerate() {
+                        if idx != dispatch.slot_idx {
+                            Self::complete_slot_err(s, clone_error(e));
+                        }
+                    }
+                }
+            }
+            return final_res;
+        }
+
+        self.await_done(slot, !slot.sync)
     }
 
     /// 独占屏障执行: 排空前序写组后独占成为 Leader 执行闭包, 严禁被跳过或与普通写交错.
@@ -596,7 +673,7 @@ mod tests {
 
     #[test]
     fn write_thread_uncontended_and_parallel_dispatch() {
-        let wt = Arc::new(WriteThread::<usize, Arc<AtomicUsize>>::new(0));
+        let wt = Arc::new(WriteThread::<usize, usize>::new(0));
         let single_hits = Arc::new(AtomicUsize::new(0));
         wt.submit_adaptive(
             7,
@@ -607,18 +684,25 @@ mod tests {
                 single_hits.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             },
+            |_| unreachable!(),
             |_, _| unreachable!(),
-            |_, _| unreachable!(),
+            |_| unreachable!(),
         )
         .expect("single fast path ok");
         assert_eq!(single_hits.load(Ordering::Relaxed), 1);
 
+        let wt2 = Arc::new(WriteThread::<usize, usize>::new(10_000));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
         let sum = Arc::new(AtomicUsize::new(0));
+        let finalized = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::new();
         for tid in 0..4usize {
-            let wt_c = Arc::clone(&wt);
+            let wt_c = Arc::clone(&wt2);
+            let bar_c = Arc::clone(&barrier);
             let sum_c = Arc::clone(&sum);
+            let fin_c = Arc::clone(&finalized);
             handles.push(thread::spawn(move || {
+                bar_c.wait();
                 wt_c.submit_adaptive(
                     tid + 1,
                     false,
@@ -627,35 +711,17 @@ mod tests {
                         sum_c.fetch_add(v, Ordering::Relaxed);
                         Ok(())
                     },
-                    |slots, lg| {
-                        if slots.len() == 1 {
-                            sum_c.fetch_add(slots[0].payload.unwrap_or(0), Ordering::Relaxed);
-                            return GroupOutcome::Serial(Ok(vec![Ok(())]));
-                        }
-                        let rem = Arc::new(AtomicUsize::new(slots.len()));
-                        lg.disarm();
-                        for s in slots.iter().skip(1) {
-                            WriteThread::dispatch_parallel(s, Arc::clone(&rem));
-                        }
-                        sum_c.fetch_add(slots[0].payload.unwrap_or(0), Ordering::Relaxed);
-                        if rem.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            wt_c.release_leadership();
-                            for s in slots.iter().skip(1) {
-                                WriteThread::complete_slot_ok(s);
-                            }
-                            return GroupOutcome::ParallelDone(Ok(()));
-                        }
-                        GroupOutcome::ParallelDone(wt_c.await_done(&slots[0], true))
+                    |slots| {
+                        let tasks = slots.iter().map(|s| s.payload.unwrap_or(0)).collect();
+                        GroupPlan::Parallel { tasks }
                     },
-                    |slot, rem| {
-                        sum_c.fetch_add(slot.payload.unwrap_or(0), Ordering::Relaxed);
-                        slot.reset_for_commit();
-                        if rem.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            wt_c.release_leadership();
-                            WriteThread::complete_slot_ok(slot);
-                            return Ok(());
-                        }
-                        wt_c.await_done(slot, true)
+                    |_slot, val| {
+                        sum_c.fetch_add(*val, Ordering::Relaxed);
+                        Ok(())
+                    },
+                    |_| {
+                        fin_c.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
                     },
                 )
             }));
@@ -664,29 +730,37 @@ mod tests {
             h.join().expect("join").expect("parallel ok");
         }
         assert_eq!(sum.load(Ordering::Relaxed), 10);
+        assert!(finalized.load(Ordering::Relaxed) >= 1);
     }
 
     #[test]
     fn parallel_arg_cycle_breaks_on_take() {
-        struct CycleGroup {
-            _slots: Vec<Arc<WriteSlot<u32, Arc<CycleGroup>>>>,
-        }
-        let s1 = WriteSlot::new(Some(1), false, false, false);
-        let s2 = WriteSlot::new(Some(2), false, false, false);
-        let group = Arc::new(CycleGroup {
-            _slots: vec![Arc::clone(&s1), Arc::clone(&s2)],
+        let s1 = WriteSlot::<u32, ()>::new(Some(1), false, false, false);
+        let s2 = WriteSlot::<u32, ()>::new(Some(2), false, false, false);
+        let join = Arc::new(ParallelJoin {
+            slots: vec![Arc::clone(&s1), Arc::clone(&s2)],
+            remaining: AtomicUsize::new(2),
+            first_err: Mutex::new(None),
         });
-        let weak = Arc::downgrade(&group);
-        s1.set_parallel_arg(Arc::clone(&group));
-        s2.set_parallel_arg(Arc::clone(&group));
-        drop(group);
+        let weak = Arc::downgrade(&join);
+        *s1.parallel_dispatch.lock() = Some(ParallelDispatch {
+            join: Arc::clone(&join),
+            arg: (),
+            slot_idx: 0,
+        });
+        *s2.parallel_dispatch.lock() = Some(ParallelDispatch {
+            join: Arc::clone(&join),
+            arg: (),
+            slot_idx: 1,
+        });
+        drop(join);
 
         assert!(weak.upgrade().is_some());
-        drop(s1.take_parallel_arg());
-        drop(s2.take_parallel_arg());
+        drop(s1.parallel_dispatch.lock().take());
+        drop(s2.parallel_dispatch.lock().take());
         assert!(
             weak.upgrade().is_none(),
-            "Arc cycle leaked after take_parallel_arg"
+            "Arc cycle leaked after parallel_dispatch take"
         );
     }
 }
