@@ -21,7 +21,7 @@ flowchart LR
 ```
 
 - **冻结轮转 WAL**: 冻结列族或显式 `flush_cf` 在 `WriteThread` 串行上下文内按 `sync_wal` 轮转非空活跃 `WAL` (在 `sync=false` 下仅切换并刷新新旧文件句柄, 剥离前台 `sync_all()`), 使新 `MemTable` 绑定新 `log_number`, 避免已刷盘 CF 继续钉住旧 `WAL`. 文件编号通过 wait-free 原子计数器分配, 避免被后台 `MANIFEST sync_all()` 阻塞.
-- **单 CF 严格串行最老优先 Flush**: 同一时刻最多一个后台线程刷写同一列族最老的 `ImmutableMemTable`, 提交 `VersionEdit` 时同步推进各列族已刷盘序列号水位, `last_sequence` 并读取 `min_log_number`; 在未禁用文件删除时, 短持 `WALManager` 锁摘除过时记录后在锁外执行物理 `remove_file`; 显式 `flush_cf` 通过条件变量阻塞等待目标内存表完成落盘.
+- **单 CF 严格串行最老优先 Flush**: 同一时刻最多一个后台线程刷写同一列族最老的 `ImmutableMemTable`, 提交 `VersionEdit` 时同步推进各列族已刷盘序列号水位, `last_sequence`, 将活跃与冻结内存表均为空的其它存活列族 `log_number` 一并推进至当前活跃 `WAL` 编号 (防止空冷列族钉死旧 `WAL`), 并读取 `min_log_number`; 在未禁用文件删除时, 短持 `WALManager` 锁摘除过时记录后在锁外执行物理 `remove_file`; 显式 `flush_cf` 通过条件变量阻塞等待目标内存表完成落盘.
 - **严格后置回调与跨 CF 点查**: `CompactionRemovalListener::on_latest_put_removed(cf_id, user_key)` 必须在 `VersionEdit` 落盘且 `SuperVersion` 原子安装**之后**, 且不持有任何内部锁的前提下调用 (直接透传纯净 `UserKey`); `CompactionPointReader::get_cf(cf_id, user_key)` 支持压实过滤器无锁跨列族点查最新已提交版本 (不计入前台 `Get` 指标, 目标列族已删除时返回 `Error::ColumnFamilyDropped`).
 - **显式 WAL 刷盘**: `DB::sync_wal()` 同步补刷非同步轮转遗留的归档 `WAL`, 刷盘当前活跃 `WAL` 并按需 `sync_dir()`, `use_wal = false` 时为空操作, 后台已进入 `BackgroundError` 时直接返回该错误.
 - **优雅退出**: `DB::drop` 置关闭标志后, 先释放内部互斥锁再等待后台线程退出, 随后在释放目录 `LOCK` 前执行收尾垃圾回收与优雅关闭 `WALManager`; `create_column_family` 同样遵循先释放元数据版本锁再获取日志与列族表锁的分层加锁顺序, 防止 AB-BA 死锁.

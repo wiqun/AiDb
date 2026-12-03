@@ -639,6 +639,46 @@ fn multicf_default_cf_writes_exceeding_total_wal_limit_no_stall() {
 }
 
 #[test]
+fn multicf_empty_cold_cf_does_not_pin_obsolete_wals() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut db_opts = test_db_opts();
+    db_opts.max_wal_size = 4096;
+    db_opts.max_total_wal_size = 8192;
+    let mut cf_opts = test_cf_opts();
+    cf_opts.write_buffer_size = 64 * 1024;
+    let db = DB::open_cf(
+        dir.path(),
+        db_opts,
+        vec![
+            ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf_opts.clone()),
+            ColumnFamilyDescriptor::new("sub", cf_opts.clone()),
+            ColumnFamilyDescriptor::new("raft", cf_opts),
+        ],
+    )
+    .expect("open");
+    let wo = WriteOptions::default();
+    let val = [b'x'; 512];
+    for i in 0..300u32 {
+        db.put(&wo, format!("dk_{i:04}").as_bytes(), &val)
+            .expect("put default");
+    }
+    db.flush().expect("flush");
+    let wals = std::fs::read_dir(dir.path())
+        .expect("read_dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("wal_") && n.ends_with(".log"))
+        })
+        .count();
+    assert!(
+        wals <= 2,
+        "empty cold CFs should not pin obsolete WALs, found {wals} files",
+    );
+}
+
+#[test]
 fn prefix_bloom_skips_unrelated_l0_sst_and_preserves_range_tombstones() {
     use crate::WriteBatch;
     use bytes::Bytes;
