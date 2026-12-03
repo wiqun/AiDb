@@ -22,7 +22,7 @@ use crate::db::super_version::{ColumnFamilyData, SstReadEnv, lookup_in_super_ver
 use crate::db::write_batch::WritePayload;
 use crate::db::write_group::as_mem_op;
 use crate::db::write_stall::{StallPressure, WriteStallController};
-use crate::db::write_thread::{WriteSlot, WriteThread, clone_error};
+use crate::db::write_thread::{WriteThread, clone_error};
 use crate::manifest::{DEFAULT_CF_ID, DEFAULT_CF_NAME, VersionSet};
 use crate::memtable::MemTable;
 use crate::sstable::SstReaderCache;
@@ -32,20 +32,16 @@ pub(super) const PARALLEL_MEMTABLE_MIN_OPS: usize = 16;
 
 /// 并行 `MemTable` 写组共享上下文.
 pub(crate) struct ParallelMemGroup {
-    pub slots: Vec<Arc<WriteSlot<WritePayload, ParallelMemTask>>>,
     pub cf_mems: Vec<(u32, Arc<ColumnFamilyData>, Arc<MemTable>)>,
     pub last_seq: SequenceNumber,
     pub any_sync: bool,
-    pub remaining: AtomicUsize,
     pub total_delta: AtomicUsize,
-    pub first_err: Mutex<Option<Error>>,
 }
 
 /// 单个并行 `MemTable` 写入槽位任务描述符.
 pub(crate) struct ParallelMemTask {
     pub group: Arc<ParallelMemGroup>,
     pub start_seq: SequenceNumber,
-    pub slot_idx: usize,
 }
 
 /// `DB` 共享内核状态 (由 `DB` 与 `Snapshot` 共同持有).
@@ -262,14 +258,45 @@ impl DbInner {
             }
             let active_mem = Arc::clone(&self.default_cf.super_version.load().active_mem);
             let delta = active_mem.apply_batch(first_seq, ops.len(), ops.iter().map(as_mem_op))?;
-            self.reserve_mem_delta(delta);
-            self.committed_seq.store(last_seq, Ordering::Release);
-            self.maybe_freeze_cf(&self.default_cf, &active_mem, sync)?;
-            return Ok(());
+            return self.finish_single_cf_commit(
+                last_seq,
+                delta,
+                &self.default_cf,
+                &active_mem,
+                sync,
+            );
         }
 
         // 存在额外列族或跨列族写时走标准多 CF 路径
         self.execute_multi_cf_ops(payload, sync, disable_wal)
+    }
+
+    pub(super) fn finish_single_cf_commit(
+        &self,
+        last_seq: SequenceNumber,
+        delta: usize,
+        cf: &ColumnFamilyData,
+        active_mem: &MemTable,
+        sync: bool,
+    ) -> Result<()> {
+        self.reserve_mem_delta(delta);
+        self.committed_seq.store(last_seq, Ordering::Release);
+        self.maybe_freeze_cf(cf, active_mem, sync)
+    }
+
+    pub(super) fn finish_mem_commit(
+        &self,
+        last_seq: SequenceNumber,
+        total_delta: usize,
+        cf_mems: &[(u32, Arc<ColumnFamilyData>, Arc<MemTable>)],
+        any_sync: bool,
+    ) -> Result<()> {
+        self.reserve_mem_delta(total_delta);
+        self.committed_seq.store(last_seq, Ordering::Release);
+        for (_, cf, active_mem) in cf_mems {
+            self.maybe_freeze_cf(cf, active_mem, any_sync)?;
+        }
+        Ok(())
     }
 
     fn execute_multi_cf_ops(
@@ -298,12 +325,7 @@ impl DbInner {
         let mut cf_mems = Vec::new();
         let total_delta =
             self.apply_ops_to_cf_mems(first_seq, ops.iter(), &cfs_guard, &mut cf_mems)?;
-        self.reserve_mem_delta(total_delta);
-        self.committed_seq.store(last_seq, Ordering::Release);
-        for (_, cf, active_mem) in cf_mems {
-            self.maybe_freeze_cf(&cf, &active_mem, sync)?;
-        }
-        Ok(())
+        self.finish_mem_commit(last_seq, total_delta, &cf_mems, sync)
     }
 
     pub(super) fn write_wal_iter<'a, I>(

@@ -336,8 +336,9 @@ impl DB {
             opts.sync,
             opts.disable_wal,
             |p, sync, disable_wal| self.inner.execute_single_write(p, sync, disable_wal),
-            |slots, lg| self.inner.execute_write_group_adaptive(slots, lg),
+            |slots| self.inner.execute_write_group_adaptive(slots),
             |slot, task| self.inner.run_parallel_mem_task(slot, task),
+            |task| self.inner.finalize_parallel_mem_task(task),
         )
     }
 
