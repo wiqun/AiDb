@@ -175,19 +175,12 @@ impl CompactionJob {
                 continue;
             }
             let reader = self.open_sst(meta)?;
-            let mut seq_base = reader.range_tombstones();
-            let _ = &mut seq_base;
             for frag in reader.range_tombstones().fragments() {
                 for &seq in &frag.seqs {
-                    let effective_seq = if seq == 0 && meta.global_seqno != 0 {
-                        meta.global_seqno
-                    } else {
-                        seq
-                    };
                     out.push(RangeTombstone {
                         start: frag.start.clone(),
                         end: frag.end.clone(),
-                        sequence: effective_seq,
+                        sequence: seq,
                     });
                 }
             }

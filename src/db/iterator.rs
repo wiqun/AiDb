@@ -83,22 +83,13 @@ fn single_scan_prefix<'a>(
     Some(prefix)
 }
 
-fn append_sst_range_tombstones(
-    meta: &crate::manifest::FileMetaData,
-    reader: &SSTableReader,
-    out: &mut Vec<RangeTombstone>,
-) {
+fn append_sst_range_tombstones(reader: &SSTableReader, out: &mut Vec<RangeTombstone>) {
     for frag in reader.range_tombstones().fragments() {
         for &seq in &frag.seqs {
-            let effective = if seq == 0 && meta.global_seqno != 0 {
-                meta.global_seqno
-            } else {
-                seq
-            };
             out.push(RangeTombstone {
                 start: frag.start.clone(),
                 end: frag.end.clone(),
-                sequence: effective,
+                sequence: seq,
             });
         }
     }
@@ -136,7 +127,7 @@ fn add_l0_iterators(
         }
         let reader = open_sst_reader(meta, sv, env)?;
         if meta.has_range_tombstones {
-            append_sst_range_tombstones(meta, &reader, all_rts);
+            append_sst_range_tombstones(&reader, all_rts);
         }
         if let Some(prefix) = scan_prefix
             && !reader.prefix_may_match(prefix)
@@ -178,7 +169,7 @@ fn add_level_iterators(
         let meta = &slice[0];
         let reader = open_sst_reader(meta, sv, env)?;
         if meta.has_range_tombstones {
-            append_sst_range_tombstones(meta, &reader, all_rts);
+            append_sst_range_tombstones(&reader, all_rts);
         }
         if let Some(prefix) = scan_prefix
             && !reader.prefix_may_match(prefix)
@@ -191,7 +182,7 @@ fn add_level_iterators(
     for meta in slice {
         if meta.has_range_tombstones {
             let reader = open_sst_reader(meta, sv, env)?;
-            append_sst_range_tombstones(meta, &reader, all_rts);
+            append_sst_range_tombstones(&reader, all_rts);
         }
     }
     let base_opts = env.open_options(&slice[0], &sv.cf_options);

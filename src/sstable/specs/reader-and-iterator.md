@@ -21,12 +21,14 @@
   - 提供 16 分片, 读路径无锁的并发 `SSTableReader` 缓存 (`new(max_open_files)`, `get_or_open`, `get_or_open_with`, `evict(file_number)`).
   - 读热路径完全无互斥锁竞争并直接复用已解析的 `Footer`, `IndexBlock`, `Filter` 与 `RangeTombstone`; 仅缓存未命中时按分片锁打开并按有界容量淘汰.
 
-## 2. SstLookup 四态语义与点查路径
+## 2. SstLookup 六态语义与点查路径
 
-`SstLookup` 定义单 `SSTable` 点查的四态返回语义:
+`SstLookup` 定义与 `MemLookup` 同构的单 `SSTable` 点查六态返回语义 (`operands` 按写入从旧到新排列):
 - `Found(Bytes)`: 命中 `ValueType::Put`.
 - `Deleted`: 命中 `ValueType::Delete` 或被 `RangeTombstone` 覆盖.
-- `Merge(Bytes)`: 命中最上层 `ValueType::Merge` (点查遇到 `Merge` 停止并返回单个 `Merge`, 若底层还有更旧值则由上层合并读路径通过迭代器/多表拼装处理, 或在 `SSTableReader::get` 精确返回最新条目状态).
+- `MergeWithBase { base, operands }`: 命中 `Merge` 链并触达同表基底 `Put`.
+- `MergeWithDeletion { operands }`: 命中 `Merge` 链并被同表点删除或 `RangeTombstone` 截断.
+- `MergePartial { operands }`: 命中 `Merge` 链至表尾仍无基底, 需继续向更旧层查找.
 - `NotFound`: Index 未覆盖, Bloom Filter 拒绝, 或所有候选版本 `seq > read_seq` 均不可见.
 
 点查 `get(&self, read_opts: &ReadOptions, user_key: &[u8], read_seq: SequenceNumber) -> Result<SstLookup>` 流程:
@@ -40,15 +42,15 @@ flowchart TD
   Idx -->|越界| Short
   Idx -->|命中句柄| Block["经 BlockCache 按需读取 DataBlock"]
   Block --> Cmp{"点键 k.seq > range_del_seq?"}
-  Cmp -->|是| Hit["Put->Found / Delete->Deleted / Merge->Merge"]
+  Cmp -->|是| Hit["Put->Found / Delete->Deleted / Merge->完整单表 Merge 链"]
   Cmp -->|否或未找到| Short
 ```
 
-1. 先用 `FragmentedRangeTombstones::max_covering_seq(user_key, read_seq)` 计算覆盖该 `user_key` 的最大区间墓碑序列号 `range_del_seq`.
+1. `SSTableReader::open` 加载 `RangeTombstone` 元数据块时一次性将 `sequence == 0` 归一化为 `global_seqno`; 点查直接调用 `FragmentedRangeTombstones::max_covering_seq(user_key, read_seq)` 计算 `range_del_seq`.
 2. 若存在 `Filter` 块, 优先调用 `filter_policy.key_may_match(user_key, filter)` 检查; 若返回 `false`, 增加 `bloom_useful` 统计并结合 `range_del_seq` 直接返回 `Deleted` 或 `NotFound` (跳过 `IndexBlock` 二分与 `DataBlock` 读取).
 3. 在 `IndexBlock` 零分配二分查找第一个 `separator >= (user_key, read_seq, ValueType::Put)` (`ValueType::Put = K_TYPE_SEEK = 0`); 若越界且无有效 `range_del_seq`, 直接返回 `Ok(SstLookup::NotFound)`.
-4. 读取目标 `DataBlock` 并定位到 `target = (user_key, read_seq, ValueType::Put)`, 通过 `value_bytes()` 零拷贝切分返回值; 若首个匹配点键 `k.user_key == user_key` 且 `k.seq > range_del_seq` (注意 `global_seqno` 映射):
-   - `Put` -> `Found(val)`; `Delete` -> `Deleted`; `Merge` -> `Merge(val)`.
+4. 读取目标 `DataBlock` 并定位到 `target = (user_key, read_seq, ValueType::Put)`, 通过 `value_bytes()` 零拷贝切分返回值; 若首个匹配点键 `k.user_key == user_key` 且 `k.seq > range_del_seq`:
+   - `Put` -> `Found(val)`; `Delete` -> `Deleted`; `Merge` -> 继续沿 `IndexBlock` / `DataBlock` 收集当前表内连续 `MergeOperand` 直到基底 `Put`, 截断删除/`RangeTombstone` 或表尾.
    - 若点键不存在或 `k.seq < range_del_seq`, 若 `range_del_seq.is_some()` 返回 `Deleted`, 否则 `NotFound` (若经过了 Bloom 放行则计入 `bloom_false_positive`).
 
 ## 3. 双向 SSTableIterator
