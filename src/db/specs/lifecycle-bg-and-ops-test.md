@@ -4,7 +4,7 @@
 
 ## 1. 测试代码位置与运行命令
 
-- **代码位置**: `src/db/tests.rs` 与 `src/db/regression_tests.rs`.
+- **代码位置**: `src/db/tests.rs`, `src/db/regression_tests.rs` 与 `src/db/checkpoint_ingest.rs`.
 - **按需执行命令**:
 
 ```sh
@@ -31,3 +31,4 @@ cargo test db::
 | `[W] `DB::sync_wal` 轮转补刷, 故障传播与禁用 WAL` | 非同步写入触发 WAL 轮转后注入 `FailOnSync` 并恢复重开, 同时测试 `use_wal = false` | 故障时显式报错, 恢复后 `sync_wal()` 刷盘成功且重启全量恢复, `use_wal = false` 返回 `Ok(())` |
 | `[W] 跨旋转切分边界 `RangeTombstone` 压实与边界点查` `[Regression]` | 小 `target_file_size_base` 下写入跨切分边界 `delete_range` 与边界新写并压实至 `L1` | `L1` 各 SST 键范围不重叠, 全部未删键 (含切分边界键) 点查准确, 被删键返回 `None` |
 | `[W] 多 CF 空冷列族不钉死旧 WAL` `[Regression]` | 创建 3 个 CF 并仅对 `default` 持续写入触发多轮 WAL 轮转与 Flush | 其余空列族 `log_number` 随 Flush 推进至活跃 WAL, 历史 `wal_*.log` 自动回收仅保留当前活跃文件 |
+| `[W] `delete_files_in_range_cf` 区间卸载与安全边界` | 构造 `L0`/`L1` 含完全落入, 半开上界 `== end`, 跨边界, 含 `RangeTombstone` 文件及活跃 `DBIterator` | 仅卸载 `L1+` 完全落入且无 `RangeTombstone` 文件; 活跃迭代器可读完, Drop 后物理删盘; `begin >= end` 返回 `0`, 已删 CF 报错 |

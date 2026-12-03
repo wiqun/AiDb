@@ -14,7 +14,7 @@ use crate::compaction::{CompactionPicker, CompactionTask};
 use crate::db::background::{
     CompactionStep, execute_compaction_one, execute_flush_one, gc_obsolete_files,
 };
-use crate::db::checkpoint_ingest::{Checkpoint, ingest_external_files};
+use crate::db::checkpoint_ingest::{Checkpoint, delete_files_in_range, ingest_external_files};
 use crate::db::inner::DbInner;
 use crate::db::iterator::DBIterator;
 use crate::db::open::{list_cfs, open_db};
@@ -588,6 +588,16 @@ impl DB {
         opts: IngestExternalFileOptions,
     ) -> Result<()> {
         ingest_external_files(self, cf, paths, opts)
+    }
+
+    /// 卸载半开区间 `[begin_key, end_key)` 内完全落入且无 `RangeTombstone` 的 `L1+` `SSTable`.
+    pub fn delete_files_in_range_cf(
+        &self,
+        cf: &ColumnFamilyHandle,
+        begin_key: &[u8],
+        end_key: &[u8],
+    ) -> Result<usize> {
+        delete_files_in_range(self, cf, begin_key, end_key)
     }
 
     pub fn statistics(&self) -> &Arc<Statistics> {
