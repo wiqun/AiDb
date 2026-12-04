@@ -1,5 +1,6 @@
 //! 只读 LSM 存储运行态观测指标采集 (`StorageMetrics`, `CfMetrics`, `CfLevelMetrics`).
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::db::inner::DbInner;
@@ -44,14 +45,10 @@ pub struct StorageMetrics {
 
 /// 采集当前实例的无锁/轻锁只读运行态快照.
 pub(crate) fn collect_storage_metrics(inner: &DbInner) -> StorageMetrics {
-    let cfs: Vec<_> = {
-        let guard = inner.cfs.read();
-        guard
-            .values()
-            .filter(|cf| !cf.is_dropped())
-            .cloned()
-            .collect()
-    };
+    let mut cfs = Vec::new();
+    inner.cf_registry.for_each_live(|cf| {
+        cfs.push(Arc::clone(cf));
+    });
 
     let mut column_families = Vec::with_capacity(cfs.len());
     let mut total_sst_bytes = 0u64;

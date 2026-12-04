@@ -24,16 +24,8 @@ use crate::sstable::properties::{
     SstProperties, decode_range_dels,
 };
 
-/// 点查返回值, 与 `memtable::MemLookup` 保持同构语义 (`operands` 按写入从旧到新排列).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SstLookup {
-    Found(Bytes),
-    Deleted,
-    MergeWithBase { base: Bytes, operands: Vec<Bytes> },
-    MergeWithDeletion { operands: Vec<Bytes> },
-    MergePartial { operands: Vec<Bytes> },
-    NotFound,
-}
+/// 点查返回值 (`PointLookup` 别名, `operands` 按写入从旧到新排列).
+pub type SstLookup = crate::common::PointLookup;
 
 /// `SSTableReader::open` 打开配置.
 #[derive(Clone)]
@@ -47,6 +39,16 @@ pub struct SSTableOpenOptions {
     pub verify_checksums: bool,
     pub global_seqno: Option<SequenceNumber>,
     pub statistics: Option<Arc<Statistics>>,
+}
+
+impl SSTableOpenOptions {
+    /// 基于基础打开配置绑定具体 SST 文件编号与 `global_seqno`.
+    pub fn with_file(&self, file_number: u64, global_seqno: SequenceNumber) -> Self {
+        let mut opts = self.clone();
+        opts.file_number = file_number;
+        opts.global_seqno = (global_seqno != 0).then_some(global_seqno);
+        opts
+    }
 }
 
 impl Default for SSTableOpenOptions {

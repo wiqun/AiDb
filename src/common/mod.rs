@@ -7,6 +7,7 @@ pub mod fault_fs;
 pub mod fs;
 pub mod key;
 pub mod log_frame;
+pub mod lookup;
 pub mod options;
 pub mod range_tombstone;
 pub mod statistics;
@@ -31,6 +32,7 @@ pub use log_frame::{
     LOG_BLOCK_SIZE, LOG_HEADER_SIZE, LogFrameReader, LogFrameWriter, LogSink, LogSource,
     ReadFrameOutcome, RecordType,
 };
+pub use lookup::PointLookup;
 pub use options::{
     ColumnFamilyOptions, CompressionType, DbOptions, ReadOptions, SliceTransform, WriteOptions,
 };

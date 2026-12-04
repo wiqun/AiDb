@@ -20,11 +20,11 @@ flowchart LR
 
 ## 2. 数据结构与点查语义
 
-### `MemLookup` 六态点查结果
+### `MemLookup` (`PointLookup`) 六态点查结果
 
 | 变体 | 语义与约束 |
 | :--- | :--- |
-| `Value(Bytes)` | 最新可见记录为有效 `Put` (且未被更新的 `RangeTombstone` 覆盖) |
+| `Found(Bytes)` | 最新可见记录为有效 `Put` (且未被更新的 `RangeTombstone` 覆盖) |
 | `Deleted` | 最新可见记录为点删除 `Delete` 或被更高序列 `RangeTombstone` 覆盖 |
 | `MergeWithBase { base, operands }` | 存在旧基底 `Put` 及之后的增量 `Merge` 链 (`operands` 按写入时间**从旧到新**排列) |
 | `MergeWithDeletion { operands }` | 最新非 `Merge` 记录为 `Delete` 或被 `RangeTombstone` 截断, 之上存在更新的 `Merge` 链 |

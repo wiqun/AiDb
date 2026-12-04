@@ -2,14 +2,16 @@
 
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHasher};
 
-use crate::common::Result;
-use crate::sstable::reader::SSTableReader;
+use crate::common::{FileSystem, Result, SequenceNumber};
+use crate::sstable::reader::{SSTableOpenOptions, SSTableReader};
+use crate::sstable::sst_path;
 
 const NUM_SHARDS: usize = 16;
 const SHARD_MASK: usize = NUM_SHARDS - 1;
@@ -157,6 +159,77 @@ impl SstReaderCache {
     }
 }
 
+/// 统一 `SSTableReader` 打开接缝: 封装目录, 文件系统, 基础打开选项与可选 `SstReaderCache`.
+#[derive(Clone)]
+pub struct SstTableOpener {
+    db_dir: PathBuf,
+    fs: Arc<dyn FileSystem>,
+    base_opts: SSTableOpenOptions,
+    reader_cache: Option<Arc<SstReaderCache>>,
+}
+
+impl SstTableOpener {
+    pub fn new(db_dir: PathBuf, fs: Arc<dyn FileSystem>, base_opts: SSTableOpenOptions) -> Self {
+        Self {
+            db_dir,
+            fs,
+            base_opts,
+            reader_cache: None,
+        }
+    }
+
+    /// 绑定 `SstReaderCache`, 使点查与顺序迭代共享已解析元数据的 `SSTableReader`.
+    pub fn with_reader_cache(mut self, cache: Arc<SstReaderCache>) -> Self {
+        self.reader_cache = Some(cache);
+        self
+    }
+
+    /// 按 `file_number` 与 `global_seqno` 打开 (或命中缓存返回) `SSTableReader`.
+    pub fn open(
+        &self,
+        file_number: u64,
+        global_seqno: SequenceNumber,
+    ) -> Result<Arc<SSTableReader>> {
+        let open_fn = || {
+            let path = sst_path(&self.db_dir, file_number);
+            let opts = self.base_opts.with_file(file_number, global_seqno);
+            SSTableReader::open(self.fs.as_ref(), &path, opts)
+        };
+        match &self.reader_cache {
+            Some(cache) => cache.get_or_open(file_number, open_fn),
+            None => open_fn(),
+        }
+    }
+
+    /// 打开或命中缓存后直接借用 `&SSTableReader` 执行读取, 命中路径零 `Arc` 克隆.
+    pub fn with_reader<R, F>(
+        &self,
+        file_number: u64,
+        global_seqno: SequenceNumber,
+        use_reader: F,
+    ) -> Result<R>
+    where
+        F: FnOnce(&SSTableReader) -> Result<R>,
+    {
+        let open_fn = || {
+            let path = sst_path(&self.db_dir, file_number);
+            let opts = self.base_opts.with_file(file_number, global_seqno);
+            SSTableReader::open(self.fs.as_ref(), &path, opts)
+        };
+        match &self.reader_cache {
+            Some(cache) => cache.get_or_open_with(file_number, open_fn, use_reader),
+            None => {
+                let reader = open_fn()?;
+                use_reader(&reader)
+            }
+        }
+    }
+
+    pub fn db_dir(&self) -> &Path {
+        &self.db_dir
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -205,5 +278,37 @@ mod tests {
                 })
                 .expect("open bounded");
         }
+    }
+
+    #[test]
+    fn table_opener_handles_cache_and_global_seqno() {
+        let dir = TempDir::new().expect("tempdir");
+        let fs: Arc<dyn FileSystem> = Arc::new(PosixFs);
+        let path = sst_path(dir.path(), 7);
+        let wf = fs.create_writable(&path).expect("create");
+        let mut b = SSTableBuilder::new(wf, SSTableBuilderOptions::default()).expect("builder");
+        b.add(&encode_internal_key(b"k", 0, ValueType::Put), b"v")
+            .expect("add");
+        b.finish().expect("finish");
+
+        let cache = Arc::new(SstReaderCache::new(8));
+        let opener =
+            SstTableOpener::new(dir.path().to_path_buf(), fs, SSTableOpenOptions::default())
+                .with_reader_cache(Arc::clone(&cache));
+
+        let r1 = opener.open(7, 99).expect("open cached");
+        assert_eq!(r1.global_seqno(), Some(99));
+        let r2 = opener.open(7, 99).expect("cache hit");
+        assert!(Arc::ptr_eq(&r1, &r2));
+
+        let found = opener
+            .with_reader(7, 99, |r| {
+                r.get(&crate::common::ReadOptions::default(), b"k", 100)
+            })
+            .expect("with_reader");
+        assert_eq!(
+            found,
+            crate::common::PointLookup::Found(bytes::Bytes::from_static(b"v"))
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! 事件驱动后台 Flush / Compaction 线程池与后置清理调度.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
@@ -101,14 +101,6 @@ impl BackgroundScheduler {
             g.queue.push_back(cf_id);
             work_cv.notify_one();
         }
-    }
-
-    pub fn wait_for_flush_idle(&self) {
-        wait_idle(&self.flush_state);
-    }
-
-    pub fn wait_for_compaction_idle(&self) {
-        wait_idle(&self.comp_state);
     }
 
     pub(crate) fn running_counts(&self) -> (usize, usize) {
@@ -212,7 +204,7 @@ fn run_compaction_loop(db: &Arc<DbInner>, cf_id: u32) {
 
 /// 刷盘指定 `ColumnFamily` 最旧的未刷盘 `ImmutableMemTable`.
 pub(crate) fn execute_flush_one(db: &Arc<DbInner>, cf_id: u32) -> Result<bool> {
-    let Some(cf) = db.get_cf_data(cf_id) else {
+    let Some(cf) = db.cf_registry.get_raw(cf_id) else {
         return Ok(false);
     };
     if cf.is_dropped() {
@@ -251,9 +243,7 @@ pub(crate) fn execute_flush_one(db: &Arc<DbInner>, cf_id: u32) -> Result<bool> {
         wbm.free_mem(mem_bytes);
     }
     db.write_stall.notify_progress();
-    if db.has_obsolete_ssts.load(Ordering::Acquire) {
-        gc_obsolete_files(db);
-    }
+    db.try_gc();
     if has_more_imm && !db.is_shutting_down() {
         db.schedule_flush(cf_id);
     }
@@ -299,40 +289,36 @@ fn flush_imm_to_sst(
     if let Some(active_wal) = db.wal.lock().as_ref().map(|w| w.active_file_number())
         && active_wal > 0
     {
-        let cfs_guard = db.cfs.read();
-        for other_cf in cfs_guard.values() {
-            if other_cf.id == cf.id || other_cf.is_dropped() {
-                continue;
+        db.cf_registry.for_each_live(|other_cf| {
+            if other_cf.id == cf.id {
+                return;
             }
             let st = other_cf.state.lock();
             if st.active_mem.is_empty() && st.imm_mems.is_empty() && st.flushing_mem_id.is_none() {
                 edit.cf_log_numbers.push((other_cf.id, active_wal));
             }
-        }
+        });
     }
 
-    let (min_log, has_more_imm) = {
-        let mut vs = db.version_set.lock();
-        if let Err(e) = vs.log_and_apply(edit) {
-            if let Some(fnum) = written_file_num {
-                let _ = db.fs.remove_file(&sst_path(&db.db_dir, fnum));
-            }
-            return Err(e);
-        }
-        let canonical_ver = vs.current_version(cf.id)?;
-        let mut st = cf.state.lock();
-        st.flushing_mem_id = None;
-        st.last_flushed_mem_id = st.last_flushed_mem_id.max(imm.id());
-        st.imm_mems.retain(|m| m.id() != imm.id());
-        st.version = canonical_ver;
-        cf.install_super_version_locked(&mut st);
-        let more = !st.imm_mems.is_empty();
-        cf.flush_cv.notify_all();
-        (vs.min_log_number(), more)
-    };
+    let orphan_ssts: Vec<u64> = written_file_num.into_iter().collect();
+    let (min_log, has_more_imm) = db.file_lifecycle.commit_cf_version_edit(
+        &db.version_set,
+        cf,
+        edit,
+        &orphan_ssts,
+        Vec::new(),
+        |vs, st| {
+            st.flushing_mem_id = None;
+            st.last_flushed_mem_id = st.last_flushed_mem_id.max(imm.id());
+            st.imm_mems.retain(|m| m.id() != imm.id());
+            let more = !st.imm_mems.is_empty();
+            cf.flush_cv.notify_all();
+            (vs.min_log_number(), more)
+        },
+    )?;
     db.statistics.flush_count.fetch_add(1, Ordering::Relaxed);
 
-    if db.file_deletions_disabled.load(Ordering::Acquire) == 0 {
+    if !db.file_lifecycle.is_deletions_disabled() {
         let obsolete_wals = {
             let mut wal_guard = db.wal.lock();
             wal_guard
@@ -376,25 +362,7 @@ fn write_imm_sst(
     }
 
     let out = builder.finish()?;
-    let smallest_key = out
-        .smallest_key
-        .ok_or_else(|| crate::common::Error::InvalidState("empty flush SST".into()))?;
-    let largest_key = out
-        .largest_key
-        .ok_or_else(|| crate::common::Error::InvalidState("empty flush SST".into()))?;
-    Ok(Arc::new(FileMetaData {
-        file_number,
-        file_size: out.file_size,
-        smallest_key,
-        largest_key,
-        num_entries: out.properties.num_entries,
-        num_deletions: out.properties.num_deletions,
-        num_range_deletions: out.properties.num_range_deletions,
-        num_merge_operands: out.properties.num_merges,
-        creation_time_secs: out.properties.creation_time,
-        global_seqno: 0,
-        has_range_tombstones: out.properties.num_range_deletions > 0,
-    }))
+    crate::compaction::build_file_meta(file_number, out, "empty flush SST")
 }
 
 /// 单次 Compaction 调度结果.
@@ -410,7 +378,7 @@ pub(crate) fn execute_compaction_one(
     cf_id: u32,
     manual_task: Option<CompactionTask>,
 ) -> Result<CompactionStep> {
-    let Some(cf) = db.get_cf_data(cf_id) else {
+    let Some(cf) = db.cf_registry.get_raw(cf_id) else {
         return Ok(CompactionStep::Idle);
     };
     if cf.is_dropped() {
@@ -419,7 +387,7 @@ pub(crate) fn execute_compaction_one(
 
     let now = unix_now_secs();
     let (task, version) = {
-        let mut busy = db.compacting_files.lock();
+        let mut busy = db.file_lifecycle.lock_compacting();
         let version = Arc::clone(&cf.load_super_version().version);
         let picked = match manual_task {
             Some(t) => {
@@ -456,16 +424,11 @@ pub(crate) fn execute_compaction_one(
         .collect();
 
     let res = run_compaction_job(db, &cf, task, version, now);
-    {
-        let mut busy = db.compacting_files.lock();
-        for fnum in &task_files {
-            busy.remove(fnum);
-        }
-    }
+    db.file_lifecycle.release_compacting(&task_files);
 
     let output = res?;
     db.write_stall.notify_progress();
-    gc_obsolete_files(db);
+    db.try_gc();
 
     if let Some(listener) = &cf.options.compaction_removal_listener {
         for key in &output.removed_latest_puts {
@@ -515,76 +478,23 @@ fn run_compaction_job(
         Vec::new()
     };
 
-    {
-        let mut vs = db.version_set.lock();
-        if let Err(e) = vs.log_and_apply(output.edit.clone()) {
-            if !output.is_trivial_move {
-                for f in &output.output_files {
-                    let _ = db.fs.remove_file(&sst_path(&db.db_dir, f.file_number));
-                }
-            }
-            return Err(e);
-        }
-        let canonical_ver = vs.current_version(cf.id)?;
-        let mut st = cf.state.lock();
-        st.version = canonical_ver;
-        cf.install_super_version_locked(&mut st);
-    }
+    let orphan_ssts: Vec<u64> = if output.is_trivial_move {
+        Vec::new()
+    } else {
+        output.output_files.iter().map(|f| f.file_number).collect()
+    };
+    db.file_lifecycle.commit_cf_version_edit(
+        &db.version_set,
+        cf,
+        output.edit.clone(),
+        &orphan_ssts,
+        deleted_for_gc,
+        |_, _| (),
+    )?;
     db.statistics
         .compaction_count
         .fetch_add(1, Ordering::Relaxed);
-
-    if !deleted_for_gc.is_empty() {
-        db.mark_obsolete_ssts(deleted_for_gc);
-    }
     Ok(output)
-}
-
-/// 延迟清理已脱离 `VersionSet` 且无在途引用的旧 SST 文件.
-pub(crate) fn gc_obsolete_files(db: &Arc<DbInner>) {
-    if db.file_deletions_disabled.load(Ordering::Acquire) > 0
-        || !db.has_obsolete_ssts.load(Ordering::Acquire)
-    {
-        return;
-    }
-
-    let live = db.version_set.lock().live_file_numbers();
-    let busy = db.compacting_files.lock().clone();
-    let mut sv_refs = HashSet::new();
-    for cf in db.cfs.read().values() {
-        cf.collect_all_referenced_files(&mut sv_refs);
-    }
-
-    let to_delete = {
-        let mut obs = db.obsolete_ssts.lock();
-        if db.file_deletions_disabled.load(Ordering::Acquire) > 0 {
-            return;
-        }
-        let mut retained = Vec::new();
-        let mut doomed = Vec::new();
-        for fnum in obs.drain(..) {
-            if live.contains(&fnum) || busy.contains(&fnum) || sv_refs.contains(&fnum) {
-                retained.push(fnum);
-            } else {
-                doomed.push(fnum);
-            }
-        }
-        *obs = retained;
-        db.has_obsolete_ssts
-            .store(!obs.is_empty(), Ordering::Release);
-        doomed
-    };
-
-    for fnum in to_delete {
-        let _ = db.fs.remove_file(&sst_path(&db.db_dir, fnum));
-        db.reader_cache.evict(fnum);
-        if let Some(tc) = &db.table_cache {
-            tc.evict(&crate::cache::TableCacheKey {
-                namespace_id: db.table_cache_namespace,
-                file_number: fnum,
-            });
-        }
-    }
 }
 
 pub(crate) fn unix_now_secs() -> u64 {

@@ -113,6 +113,7 @@ pub struct WriteThread<T, P = ()> {
     wait_counter: AtomicU32,
 }
 
+#[cfg(test)]
 impl<T> WriteThread<T, ()> {
     /// 兼容旧接口: 提交单批写请求并由 Leader 串行合并执行.
     pub fn submit<F>(&self, payload: T, sync: bool, disable_wal: bool, leader_fn: F) -> Result<()>
@@ -250,7 +251,7 @@ impl<T, P> WriteThread<T, P> {
                         drop(lg);
                         let err = Error::InvalidState("parallel task count mismatch".into());
                         for s in batch.iter().skip(1) {
-                            Self::complete_slot_err(s, clone_error(&err));
+                            Self::complete_slot_err(s, err.clone_error());
                         }
                         return Err(err);
                     }
@@ -339,7 +340,7 @@ impl<T, P> WriteThread<T, P> {
                 Err(e) => {
                     for (idx, s) in dispatch.join.slots.iter().enumerate() {
                         if idx != dispatch.slot_idx {
-                            Self::complete_slot_err(s, clone_error(e));
+                            Self::complete_slot_err(s, e.clone_error());
                         }
                     }
                 }
@@ -539,20 +540,7 @@ fn normalize_group_outcome<T, P>(
             .iter()
             .map(|_| Err(Error::InvalidState("mismatched batch result count".into())))
             .collect(),
-        Err(e) => batch.iter().map(|_| Err(clone_error(&e))).collect(),
-    }
-}
-
-pub(crate) fn clone_error(err: &Error) -> Error {
-    match err {
-        Error::Io(io_err) => Error::Io(std::io::Error::new(io_err.kind(), io_err.to_string())),
-        Error::Corruption(msg) => Error::Corruption(msg.clone()),
-        Error::Busy(msg) => Error::Busy(msg.clone()),
-        Error::NotFound => Error::NotFound,
-        Error::InvalidArgument(msg) => Error::InvalidArgument(msg.clone()),
-        Error::InvalidState(msg) => Error::InvalidState(msg.clone()),
-        Error::ColumnFamilyDropped(cf) => Error::ColumnFamilyDropped(*cf),
-        Error::BackgroundError(msg) => Error::BackgroundError(msg.clone()),
+        Err(e) => batch.iter().map(|_| Err(e.clone_error())).collect(),
     }
 }
 

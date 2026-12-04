@@ -8,7 +8,6 @@ use crate::common::{
     CompressionType, DbOp, DbOptions, Error, FaultFs, FaultRule, FilterDecision, PosixFs,
     ReadOptions, WriteOptions,
 };
-use crate::db::background::gc_obsolete_files;
 use crate::db::db_impl::DB;
 use crate::db::options::ColumnFamilyDescriptor;
 use crate::manifest::DEFAULT_CF_NAME;
@@ -66,7 +65,13 @@ fn iterator_pins_obsolete_sst_until_drop() {
     }
     db.compact_range(None, None).expect("compact to bottom");
 
-    let old_sst_files = all_sst_files(&db.inner().default_cf.load_super_version().version);
+    let old_sst_files = all_sst_files(
+        &db.inner()
+            .cf_registry
+            .default_cf()
+            .load_super_version()
+            .version,
+    );
     assert!(!old_sst_files.is_empty());
 
     // 打开迭代器并定位首键 (仅打开未消耗完毕), 使其持有的旧 SuperVersion 钉住旧 SST
@@ -127,11 +132,17 @@ fn guard_and_drop_cf_pin_obsolete_sst() {
             .expect("put");
     }
     db.compact_range(None, None).expect("compact default");
-    let pinned_default_ssts = all_sst_files(&db.inner().default_cf.load_super_version().version);
+    let pinned_default_ssts = all_sst_files(
+        &db.inner()
+            .cf_registry
+            .default_cf()
+            .load_super_version()
+            .version,
+    );
     assert!(!pinned_default_ssts.is_empty());
 
     // 1. arc_swap::Guard 存活期间不得清理旧 SST
-    let guard = db.inner().default_cf.super_version.load();
+    let guard = db.inner().cf_registry.default_cf().super_version.load();
     for i in 0..30u32 {
         db.delete(&wo, format!("g_{i:04}").as_bytes())
             .expect("delete");
@@ -141,7 +152,7 @@ fn guard_and_drop_cf_pin_obsolete_sst() {
         assert!(sst_path(dir.path(), *fnum).exists());
     }
     drop(guard);
-    gc_obsolete_files(db.inner());
+    db.inner().try_gc();
     for fnum in &pinned_default_ssts {
         assert!(!sst_path(dir.path(), *fnum).exists());
     }
@@ -157,7 +168,8 @@ fn guard_and_drop_cf_pin_obsolete_sst() {
     db.flush_cf(&cf).expect("flush cf");
     let cf_files: Vec<u64> = db
         .inner()
-        .get_cf_data(cf.id())
+        .cf_registry
+        .get_raw(cf.id())
         .expect("cf data")
         .load_super_version()
         .version
@@ -186,7 +198,7 @@ fn guard_and_drop_cf_pin_obsolete_sst() {
     for fnum in &cf_files {
         assert!(!sst_path(dir.path(), *fnum).exists());
     }
-    let _ = Arc::strong_count(&db.inner().default_cf);
+    let _ = Arc::strong_count(db.inner().cf_registry.default_cf());
 }
 
 #[test]
@@ -321,7 +333,7 @@ fn compaction_point_reader_get_cf_checks_self_dropped() {
     let cf = db
         .create_column_family("victim", test_cf_opts())
         .expect("create victim");
-    let cf_data = db.inner().get_cf_data(cf.id()).expect("cf_data");
+    let cf_data = db.inner().cf_registry.get_raw(cf.id()).expect("cf_data");
     let reader =
         crate::db::super_version::DbCompactionPointReader::new(Arc::clone(db.inner()), cf_data);
     db.drop_column_family(&cf).expect("drop victim");
@@ -411,7 +423,7 @@ fn db_sync_wal_noop_without_wal_and_propagates_background_error() {
 
 fn assert_rotated_l1_tombstone_invariants(db: &DB, snap: &crate::db::Snapshot, deleted: &[u32]) {
     let ro = ReadOptions::default();
-    let sv = db.inner().default_cf.load_super_version();
+    let sv = db.inner().cf_registry.default_cf().load_super_version();
     let mut rotated_lvl_found = false;
     let mut surviving_boundary_checked = false;
     let mut iter = snap.iter(ro.clone()).expect("snap iter");

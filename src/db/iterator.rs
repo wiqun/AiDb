@@ -1,7 +1,6 @@
 //! 统一双向 `DBIterator` (聚合 `MemTable` / `ImmutableMemTable` / `SSTable` 与 `DeleteRange` 掩盖).
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 
@@ -13,7 +12,6 @@ use crate::common::{
 use crate::compaction::{LevelConcatIterator, MergingIterator};
 use crate::db::inner::DbInner;
 use crate::db::super_version::{SstReadEnv, SuperVersion};
-use crate::sstable::{SSTableReader, sst_path};
 
 /// 跨多层并发安全只读快照双向迭代器 (`'static`).
 pub struct DBIterator {
@@ -83,33 +81,6 @@ fn single_scan_prefix<'a>(
     Some(prefix)
 }
 
-fn append_sst_range_tombstones(reader: &SSTableReader, out: &mut Vec<RangeTombstone>) {
-    for frag in reader.range_tombstones().fragments() {
-        for &seq in &frag.seqs {
-            out.push(RangeTombstone {
-                start: frag.start.clone(),
-                end: frag.end.clone(),
-                sequence: seq,
-            });
-        }
-    }
-}
-
-fn open_sst_reader(
-    meta: &crate::manifest::FileMetaData,
-    sv: &SuperVersion,
-    env: &SstReadEnv<'_>,
-) -> Result<Arc<SSTableReader>> {
-    env.reader_cache.get_or_open(meta.file_number, || {
-        let path = sst_path(env.db_dir, meta.file_number);
-        SSTableReader::open(
-            env.fs.as_ref(),
-            &path,
-            env.open_options(meta, &sv.cf_options),
-        )
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn add_l0_iterators(
     sv: &SuperVersion,
@@ -121,13 +92,14 @@ fn add_l0_iterators(
     children: &mut Vec<Box<dyn InternalIterator>>,
     all_rts: &mut Vec<RangeTombstone>,
 ) -> Result<()> {
+    let opener = env.opener(&sv.cf_options);
     for meta in sv.version.level(0) {
         if !sst_overlaps_bounds(meta, lo, hi) {
             continue;
         }
-        let reader = open_sst_reader(meta, sv, env)?;
+        let reader = opener.open(meta.file_number, meta.global_seqno)?;
         if meta.has_range_tombstones {
-            append_sst_range_tombstones(&reader, all_rts);
+            reader.range_tombstones().append_raw_to(all_rts);
         }
         if let Some(prefix) = scan_prefix
             && !reader.prefix_may_match(prefix)
@@ -164,12 +136,13 @@ fn add_level_iterators(
     if start >= end {
         return Ok(());
     }
+    let opener = env.opener(&sv.cf_options);
     let slice = &level_files[start..end];
     if slice.len() == 1 {
         let meta = &slice[0];
-        let reader = open_sst_reader(meta, sv, env)?;
+        let reader = opener.open(meta.file_number, meta.global_seqno)?;
         if meta.has_range_tombstones {
-            append_sst_range_tombstones(&reader, all_rts);
+            reader.range_tombstones().append_raw_to(all_rts);
         }
         if let Some(prefix) = scan_prefix
             && !reader.prefix_may_match(prefix)
@@ -181,21 +154,15 @@ fn add_level_iterators(
     }
     for meta in slice {
         if meta.has_range_tombstones {
-            let reader = open_sst_reader(meta, sv, env)?;
-            append_sst_range_tombstones(&reader, all_rts);
+            let reader = opener.open(meta.file_number, meta.global_seqno)?;
+            reader.range_tombstones().append_raw_to(all_rts);
         }
     }
-    let base_opts = env.base_open_options(&sv.cf_options);
-    children.push(Box::new(
-        LevelConcatIterator::new(
-            slice.to_vec(),
-            env.db_dir.to_path_buf(),
-            Arc::clone(env.fs),
-            base_opts,
-            read_opts.clone(),
-        )
-        .with_reader_cache(Arc::clone(env.reader_cache)),
-    ));
+    children.push(Box::new(LevelConcatIterator::new(
+        slice.to_vec(),
+        opener,
+        read_opts.clone(),
+    )));
     Ok(())
 }
 
@@ -288,7 +255,7 @@ impl DBIterator {
 
     pub fn status(&self) -> Result<()> {
         if let Some(e) = &self.err {
-            return Err(crate::db::write_thread::clone_error(e));
+            return Err(e.clone_error());
         }
         self.merge_iter.status()
     }
@@ -593,8 +560,8 @@ impl Drop for DBIterator {
     fn drop(&mut self) {
         self.merge_iter = MergingIterator::new(Vec::new());
         let _ = self.sv.take();
-        if !self.db.is_shutting_down() && self.db.has_obsolete_ssts.load(Ordering::Acquire) {
-            crate::db::background::gc_obsolete_files(&self.db);
+        if !self.db.is_shutting_down() {
+            self.db.try_gc();
         }
     }
 }

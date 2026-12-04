@@ -182,7 +182,8 @@ impl<'a> OutputWriterState<'a> {
         };
         let out = builder.finish()?;
         self.bytes_written += out.file_size;
-        self.output_files.push(build_file_meta(fnum, out)?);
+        self.output_files
+            .push(build_file_meta(fnum, out, "empty compaction SST")?);
         Ok(())
     }
 
@@ -198,13 +199,17 @@ impl<'a> OutputWriterState<'a> {
     }
 }
 
-pub(crate) fn build_file_meta(file_number: u64, out: SstBuildOutput) -> Result<Arc<FileMetaData>> {
+pub fn build_file_meta(
+    file_number: u64,
+    out: SstBuildOutput,
+    empty_msg: &str,
+) -> Result<Arc<FileMetaData>> {
     let smallest_key = out
         .smallest_key
-        .ok_or_else(|| Error::InvalidState("empty compaction SST".into()))?;
+        .ok_or_else(|| Error::InvalidState(empty_msg.into()))?;
     let largest_key = out
         .largest_key
-        .ok_or_else(|| Error::InvalidState("empty compaction SST".into()))?;
+        .ok_or_else(|| Error::InvalidState(empty_msg.into()))?;
     Ok(Arc::new(FileMetaData {
         file_number,
         file_size: out.file_size,

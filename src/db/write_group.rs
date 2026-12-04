@@ -114,7 +114,7 @@ impl DbInner {
         &self,
         slots: &[Arc<WriteSlot<WritePayload, ParallelMemTask>>],
     ) -> Result<Vec<Result<()>>> {
-        let cfs_guard = self.cfs.read();
+        let cfs_guard = self.cf_registry.read_cfs();
         let mut total_ops = 0u64;
         let mut wal_count = 0usize;
         let mut any_sync = false;
@@ -207,9 +207,10 @@ impl DbInner {
             }
         }
 
-        let active_mem = Arc::clone(&self.default_cf.super_version.load().active_mem);
+        let default_cf = self.cf_registry.default_cf();
+        let active_mem = Arc::clone(&default_cf.super_version.load().active_mem);
         if slots.len() >= 2 && total_ops >= PARALLEL_MEMTABLE_MIN_OPS as u64 {
-            let cf_mems = vec![(DEFAULT_CF_ID, Arc::clone(&self.default_cf), active_mem)];
+            let cf_mems = vec![(DEFAULT_CF_ID, Arc::clone(default_cf), active_mem)];
             return build_parallel_plan(slots, cf_mems, first_seq, last_seq, any_sync);
         }
 
@@ -218,13 +219,9 @@ impl DbInner {
             Ok(d) => d,
             Err(e) => return GroupPlan::Serial(Err(e)),
         };
-        if let Err(e) = self.finish_single_cf_commit(
-            last_seq,
-            total_delta,
-            &self.default_cf,
-            &active_mem,
-            any_sync,
-        ) {
+        if let Err(e) =
+            self.finish_single_cf_commit(last_seq, total_delta, default_cf, &active_mem, any_sync)
+        {
             return GroupPlan::Serial(Err(e));
         }
         GroupPlan::Serial(Ok((0..slots.len()).map(|_| Ok(())).collect()))
@@ -238,7 +235,7 @@ impl DbInner {
         let mut wal_count = 0usize;
         let mut any_sync = false;
         let mut cf_mems: Vec<(u32, Arc<ColumnFamilyData>, Arc<MemTable>)> = Vec::with_capacity(4);
-        let cfs_guard = self.cfs.read();
+        let cfs_guard = self.cf_registry.read_cfs();
         for s in slots {
             any_sync |= s.sync;
             let Some(ops) = s.payload.as_ref().map(WritePayload::as_slice) else {

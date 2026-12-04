@@ -12,20 +12,21 @@ use parking_lot::{Condvar, Mutex};
 use crate::cache::{BlockCache, TableCache};
 use crate::common::{
     ColumnFamilyOptions, CompactionPointReader, Error, FileSystem, MergeOperator, MergeOutput,
-    ReadOptions, Result, SequenceNumber, Statistics,
+    PointLookup, ReadOptions, Result, SequenceNumber, Statistics,
 };
 use crate::compaction::CompactionPicker;
 use crate::db::inner::DbInner;
 use crate::manifest::{FileMetaData, Version};
-use crate::memtable::{ImmutableMemTable, MemLookup, MemTable};
+use crate::memtable::{ImmutableMemTable, MemTable};
 use crate::sstable::{
-    BlockedBloom2FilterPolicy, FilterPolicy, SSTableOpenOptions, SSTableReader, SstLookup,
-    SstReaderCache, sst_path,
+    BlockedBloom2FilterPolicy, FilterPolicy, SSTableOpenOptions, SstReaderCache, SstTableOpener,
 };
 
 /// 单个 `ColumnFamily` 在某一逻辑时刻的无锁只读视图.
 pub struct SuperVersion {
+    #[allow(dead_code)]
     pub sv_number: u64,
+    #[allow(dead_code)]
     pub cf_id: u32,
     pub active_mem: Arc<MemTable>,
     pub imm_mems: Vec<Arc<ImmutableMemTable>>,
@@ -191,15 +192,13 @@ impl<'a> SstReadEnv<'a> {
         }
     }
 
-    pub fn open_options(
-        &self,
-        meta: &FileMetaData,
-        cf_options: &ColumnFamilyOptions,
-    ) -> SSTableOpenOptions {
-        let mut opts = self.base_open_options(cf_options);
-        opts.file_number = meta.file_number;
-        opts.global_seqno = (meta.global_seqno != 0).then_some(meta.global_seqno);
-        opts
+    pub fn opener(&self, cf_options: &ColumnFamilyOptions) -> SstTableOpener {
+        SstTableOpener::new(
+            self.db_dir.to_path_buf(),
+            Arc::clone(self.fs),
+            self.base_open_options(cf_options),
+        )
+        .with_reader_cache(Arc::clone(self.reader_cache))
     }
 }
 
@@ -220,7 +219,7 @@ pub fn lookup_in_super_version(
     let merge_op = sv.cf_options.merge_operator.as_deref();
 
     if !sv.active_mem.is_empty()
-        && let StepOutcome::Value(res) = apply_mem_lookup(
+        && let StepOutcome::Value(res) = apply_point_lookup(
             sv.active_mem.get(user_key, read_seq),
             user_key,
             merge_op,
@@ -231,7 +230,7 @@ pub fn lookup_in_super_version(
     }
 
     for imm in &sv.imm_mems {
-        if let StepOutcome::Value(res) = apply_mem_lookup(
+        if let StepOutcome::Value(res) = apply_point_lookup(
             imm.get(user_key, read_seq),
             user_key,
             merge_op,
@@ -289,15 +288,15 @@ pub fn lookup_in_super_version(
     }
 }
 
-fn apply_mem_lookup(
-    lookup: MemLookup,
+fn apply_point_lookup(
+    lookup: PointLookup,
     user_key: &[u8],
     merge_op: Option<&dyn MergeOperator>,
     operands_newest_first: &mut Vec<Bytes>,
 ) -> Result<StepOutcome> {
     match lookup {
-        MemLookup::NotFound => Ok(StepOutcome::Continue),
-        MemLookup::Value(v) => {
+        PointLookup::NotFound => Ok(StepOutcome::Continue),
+        PointLookup::Found(v) => {
             if operands_newest_first.is_empty() {
                 Ok(StepOutcome::Value(Some(v)))
             } else {
@@ -309,7 +308,7 @@ fn apply_mem_lookup(
                 )?))
             }
         }
-        MemLookup::Deleted => {
+        PointLookup::Deleted => {
             if operands_newest_first.is_empty() {
                 Ok(StepOutcome::Value(None))
             } else {
@@ -321,7 +320,7 @@ fn apply_mem_lookup(
                 )?))
             }
         }
-        MemLookup::MergeWithBase { base, operands } => {
+        PointLookup::MergeWithBase { base, operands } => {
             operands_newest_first.extend(operands.into_iter().rev());
             Ok(StepOutcome::Value(fold_merge_operands(
                 user_key,
@@ -330,7 +329,7 @@ fn apply_mem_lookup(
                 operands_newest_first,
             )?))
         }
-        MemLookup::MergeWithDeletion { operands } => {
+        PointLookup::MergeWithDeletion { operands } => {
             operands_newest_first.extend(operands.into_iter().rev());
             Ok(StepOutcome::Value(fold_merge_operands(
                 user_key,
@@ -339,7 +338,7 @@ fn apply_mem_lookup(
                 operands_newest_first,
             )?))
         }
-        MemLookup::MergePartial { operands } => {
+        PointLookup::MergePartial { operands } => {
             operands_newest_first.extend(operands.into_iter().rev());
             Ok(StepOutcome::Continue)
         }
@@ -357,68 +356,11 @@ fn lookup_single_sst(
     merge_op: Option<&dyn MergeOperator>,
     operands_newest_first: &mut Vec<Bytes>,
 ) -> Result<StepOutcome> {
-    let open_reader = || {
-        let path = sst_path(env.db_dir, meta.file_number);
-        SSTableReader::open(
-            env.fs.as_ref(),
-            &path,
-            env.open_options(meta, &sv.cf_options),
-        )
-    };
-    let lookup = env
-        .reader_cache
-        .get_or_open_with(meta.file_number, open_reader, |reader| {
-            reader.get(read_opts, user_key, read_seq)
-        })?;
-    match lookup {
-        SstLookup::NotFound => Ok(StepOutcome::Continue),
-        SstLookup::Found(v) => {
-            if operands_newest_first.is_empty() {
-                Ok(StepOutcome::Value(Some(v)))
-            } else {
-                Ok(StepOutcome::Value(fold_merge_operands(
-                    user_key,
-                    Some(&v),
-                    merge_op,
-                    operands_newest_first,
-                )?))
-            }
-        }
-        SstLookup::Deleted => {
-            if operands_newest_first.is_empty() {
-                Ok(StepOutcome::Value(None))
-            } else {
-                Ok(StepOutcome::Value(fold_merge_operands(
-                    user_key,
-                    None,
-                    merge_op,
-                    operands_newest_first,
-                )?))
-            }
-        }
-        SstLookup::MergeWithBase { base, operands } => {
-            operands_newest_first.extend(operands.into_iter().rev());
-            Ok(StepOutcome::Value(fold_merge_operands(
-                user_key,
-                Some(&base),
-                merge_op,
-                operands_newest_first,
-            )?))
-        }
-        SstLookup::MergeWithDeletion { operands } => {
-            operands_newest_first.extend(operands.into_iter().rev());
-            Ok(StepOutcome::Value(fold_merge_operands(
-                user_key,
-                None,
-                merge_op,
-                operands_newest_first,
-            )?))
-        }
-        SstLookup::MergePartial { operands } => {
-            operands_newest_first.extend(operands.into_iter().rev());
-            Ok(StepOutcome::Continue)
-        }
-    }
+    let opener = env.opener(&sv.cf_options);
+    let lookup = opener.with_reader(meta.file_number, meta.global_seqno, |reader| {
+        reader.get(read_opts, user_key, read_seq)
+    })?;
+    apply_point_lookup(lookup, user_key, merge_op, operands_newest_first)
 }
 
 fn fold_merge_operands(
@@ -471,11 +413,62 @@ impl CompactionPointReader for DbCompactionPointReader {
             }
             return self.read_from_cf(&self.cf, user_key);
         }
-        let target = self
-            .db
-            .get_cf_data(cf_id)
-            .filter(|c| !c.is_dropped())
-            .ok_or(Error::ColumnFamilyDropped(cf_id))?;
+        let target = self.db.cf_registry.get_live(cf_id)?;
         self.read_from_cf(&target, user_key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ConcatMerge;
+
+    impl MergeOperator for ConcatMerge {
+        fn name(&self) -> &str {
+            "concat"
+        }
+
+        fn full_merge(
+            &self,
+            _key: &[u8],
+            existing: Option<&[u8]>,
+            operands: &[&[u8]],
+        ) -> Result<MergeOutput> {
+            let mut out = existing.map(<[u8]>::to_vec).unwrap_or_default();
+            for op in operands {
+                out.extend_from_slice(op);
+            }
+            Ok(MergeOutput::Put(out))
+        }
+    }
+
+    #[test]
+    fn apply_point_lookup_folds_partial_operands_across_layers() {
+        let merge_op = ConcatMerge;
+        let mut ops = Vec::new();
+        assert!(matches!(
+            apply_point_lookup(
+                PointLookup::MergePartial {
+                    operands: vec![Bytes::from_static(b"2"), Bytes::from_static(b"3")],
+                },
+                b"k",
+                Some(&merge_op),
+                &mut ops,
+            )
+            .unwrap(),
+            StepOutcome::Continue
+        ));
+        let outcome = apply_point_lookup(
+            PointLookup::Found(Bytes::from_static(b"1")),
+            b"k",
+            Some(&merge_op),
+            &mut ops,
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            StepOutcome::Value(Some(v)) if v == Bytes::from_static(b"123")
+        ));
     }
 }

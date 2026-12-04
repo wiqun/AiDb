@@ -20,7 +20,7 @@ pub use format::{BlockHandle, Footer};
 pub use iterator::SSTableIterator;
 pub use properties::SstProperties;
 pub use reader::{SSTableOpenOptions, SSTableReader, SstLookup};
-pub use reader_cache::SstReaderCache;
+pub use reader_cache::{SstReaderCache, SstTableOpener};
 
 /// 根据数据库目录与文件编号生成标准 SST 文件路径 (`<dir>/<number:06>.sst`).
 pub fn sst_path(dir: &Path, file_number: u64) -> PathBuf {

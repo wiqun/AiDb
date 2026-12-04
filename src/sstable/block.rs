@@ -12,7 +12,6 @@ pub use crate::sstable::block_builder::BlockBuilder;
 use crate::sstable::block_builder::{
     EMPTY_BUCKET, HASH_INDEX_BIT, MAX_HASH_RESTARTS, hash_user_key_bucket,
 };
-use crate::sstable::format::clone_error;
 
 #[derive(Debug, Clone)]
 struct HashIndexView {
@@ -632,7 +631,7 @@ impl InternalIterator for BlockIterator {
 
     fn status(&self) -> Result<()> {
         match &self.err {
-            Some(e) => Err(clone_error(e)),
+            Some(e) => Err(e.clone_error()),
             None => Ok(()),
         }
     }

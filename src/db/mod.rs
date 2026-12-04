@@ -1,19 +1,21 @@
 //! 顶层编排 (`DB`) 组件.
 
-pub mod background;
-pub mod checkpoint_ingest;
-pub mod db_impl;
+pub(crate) mod background;
+mod cf_registry;
+pub(crate) mod checkpoint_ingest;
+mod db_impl;
+mod file_lifecycle;
 mod inner;
-pub mod iterator;
-pub mod metrics;
+mod iterator;
+mod metrics;
 mod open;
-pub mod options;
-pub mod snapshot;
-pub mod super_version;
-pub mod write_batch;
+mod options;
+mod snapshot;
+pub(crate) mod super_version;
+mod write_batch;
 mod write_group;
-pub mod write_stall;
-pub mod write_thread;
+mod write_stall;
+mod write_thread;
 
 #[cfg(test)]
 mod regression_tests;
