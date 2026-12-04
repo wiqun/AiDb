@@ -761,3 +761,73 @@ fn open_db_advances_wal_number_past_crash_wal() {
     assert_eq!(db3.get(&ro, b"k1").expect("k1"), Some(b"v1".to_vec()));
     assert_eq!(db3.get(&ro, b"k2").expect("k2"), Some(b"v2".to_vec()));
 }
+
+#[test]
+fn db_storage_metrics_reports_levels_memtables_snapshots_and_bg_counts() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = DB::open_cf(
+        dir.path(),
+        DbOptions::for_testing(),
+        vec![
+            ColumnFamilyDescriptor::new("default", ColumnFamilyOptions::for_testing()),
+            ColumnFamilyDescriptor::new("extra", ColumnFamilyOptions::for_testing()),
+        ],
+    )
+    .expect("open multi-cf");
+
+    let extra_cf = db.cf_handle("extra").expect("extra cf");
+    let wo = WriteOptions::default();
+    for i in 0..20u32 {
+        db.put(&wo, format!("k_{i:02}").as_bytes(), b"val")
+            .expect("put default");
+        db.put_cf(&wo, &extra_cf, format!("e_{i:02}").as_bytes(), b"extra")
+            .expect("put extra");
+    }
+
+    let m1 = db.storage_metrics();
+    assert!(m1.latest_sequence >= 40);
+    assert_eq!(m1.num_snapshots, 0);
+    assert!(!m1.has_background_error);
+    assert_eq!(m1.column_families.len(), 2);
+    let def_m1 = m1
+        .column_families
+        .iter()
+        .find(|c| c.name == "default")
+        .expect("default cf metrics");
+    assert!(def_m1.active_memtable_bytes > 0);
+    assert!(def_m1.estimate_num_keys >= 20);
+
+    let snap = db.snapshot();
+    assert_eq!(db.storage_metrics().num_snapshots, 1);
+    drop(snap);
+    assert_eq!(db.storage_metrics().num_snapshots, 0);
+
+    db.flush().expect("flush default");
+    let m2 = db.storage_metrics();
+    assert!(m2.flush_count >= 1);
+    assert!(m2.total_sst_bytes > 0);
+    let def_m2 = m2
+        .column_families
+        .iter()
+        .find(|c| c.name == "default")
+        .expect("default cf after flush");
+    assert!(!def_m2.levels.is_empty());
+    assert!(def_m2.levels[0].file_count >= 1);
+
+    for i in 20..40u32 {
+        db.put(&wo, format!("k_{i:02}").as_bytes(), b"val2")
+            .expect("put default batch 2");
+    }
+    db.flush().expect("flush default 2");
+    db.compact_range(None, None).expect("compact default");
+
+    let m3 = db.storage_metrics();
+    assert!(m3.compaction_count >= 1);
+    let mut wb = WriteBatch::new();
+    wb.put(b"wb_k1", b"wb_v1");
+    db.write(&wo, wb).expect("write batch");
+    let snap_stats = db.statistics().snapshot();
+    assert!(snap_stats.op_counts[crate::common::DbOp::WriteBatch as usize] >= 1);
+    assert_eq!(snap_stats.flush_count, m3.flush_count);
+    assert_eq!(snap_stats.compaction_count, m3.compaction_count);
+}

@@ -18,7 +18,7 @@
 
 ## 3. 核心对外抽象
 
-- 引擎与句柄: `DB`, `ColumnFamilyDescriptor`, `ColumnFamilyHandle`, `DBSharedResources`, `WriteBatch`, `Snapshot`, `DBIterator`, `PinnableSlice`
+- 引擎与句柄: `DB`, `ColumnFamilyDescriptor`, `ColumnFamilyHandle`, `DBSharedResources`, `WriteBatch`, `Snapshot`, `DBIterator`, `PinnableSlice`, `StorageMetrics`, `CfMetrics`, `CfLevelMetrics`
 - 快照与导入: `Checkpoint`, `IngestExternalFileOptions`
 
 ## 4. 关联决策与详细契约导航
