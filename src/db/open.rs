@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use parking_lot::{Mutex, RwLock};
 
@@ -71,7 +72,13 @@ pub(crate) fn open_db(
     };
 
     let mut vs = if exists {
-        VersionSet::recover(Arc::clone(&fs), &dir, manifest_cfg)?
+        let manifest_started = Instant::now();
+        let recovered = VersionSet::recover(Arc::clone(&fs), &dir, manifest_cfg)?;
+        stats.recovery_manifest_duration_us.store(
+            manifest_started.elapsed().as_micros() as u64,
+            Ordering::Relaxed,
+        );
+        recovered
     } else {
         VersionSet::create_new(Arc::clone(&fs), &dir, manifest_cfg)?
     };
@@ -81,6 +88,7 @@ pub(crate) fn open_db(
     let min_log = vs.min_log_number();
     let mut max_seq = vs.last_sequence();
     if opts.use_wal {
+        let wal_started = Instant::now();
         let mut wal_iter =
             WalRecoveryIter::open(Arc::clone(&fs), &dir, min_log, Some(Arc::clone(&stats)))?;
         while let Some(batch) = wal_iter.next_batch()? {
@@ -101,6 +109,9 @@ pub(crate) fn open_db(
                 max_seq = max_seq.max(cur_seq);
             }
         }
+        stats
+            .recovery_wal_replay_duration_us
+            .store(wal_started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     let max_existing_wal = scan_wal_files(fs.as_ref(), &dir)?

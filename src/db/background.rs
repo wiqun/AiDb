@@ -111,6 +111,12 @@ impl BackgroundScheduler {
         wait_idle(&self.comp_state);
     }
 
+    pub(crate) fn running_counts(&self) -> (usize, usize) {
+        let flushes = self.flush_state.0.lock().in_flight;
+        let compactions = self.comp_state.0.lock().in_flight;
+        (flushes, compactions)
+    }
+
     pub(crate) fn comp_idle_signal(&self) -> Arc<(Mutex<QueueInner>, Condvar, Condvar)> {
         Arc::clone(&self.comp_state)
     }
@@ -324,6 +330,7 @@ fn flush_imm_to_sst(
         cf.flush_cv.notify_all();
         (vs.min_log_number(), more)
     };
+    db.statistics.flush_count.fetch_add(1, Ordering::Relaxed);
 
     if db.file_deletions_disabled.load(Ordering::Acquire) == 0 {
         let obsolete_wals = {
@@ -523,6 +530,9 @@ fn run_compaction_job(
         st.version = canonical_ver;
         cf.install_super_version_locked(&mut st);
     }
+    db.statistics
+        .compaction_count
+        .fetch_add(1, Ordering::Relaxed);
 
     if !deleted_for_gc.is_empty() {
         db.mark_obsolete_ssts(deleted_for_gc);

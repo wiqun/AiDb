@@ -72,7 +72,11 @@ impl HistogramSnapshot {
         for (idx, &cnt) in self.buckets.iter().enumerate() {
             acc += cnt;
             if acc >= target {
-                return HISTOGRAM_BOUNDS_US.get(idx).copied().unwrap_or(self.max_us);
+                return HISTOGRAM_BOUNDS_US
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(self.max_us)
+                    .min(self.max_us);
             }
         }
         self.max_us
@@ -154,6 +158,8 @@ pub struct StatsSnapshot {
     pub recovery_wal_replay_duration_us: u64,
     pub recovery_wal_replayed_bytes: u64,
     pub recovery_manifest_duration_us: u64,
+    pub flush_count: u64,
+    pub compaction_count: u64,
 }
 
 /// 实例级无锁原子指标集合 (零外部依赖).
@@ -183,6 +189,8 @@ pub struct Statistics {
     pub recovery_wal_replay_duration_us: AtomicU64,
     pub recovery_wal_replayed_bytes: AtomicU64,
     pub recovery_manifest_duration_us: AtomicU64,
+    pub flush_count: AtomicU64,
+    pub compaction_count: AtomicU64,
 }
 
 impl Statistics {
@@ -227,6 +235,8 @@ impl Statistics {
             recovery_manifest_duration_us: self
                 .recovery_manifest_duration_us
                 .load(Ordering::Relaxed),
+            flush_count: self.flush_count.load(Ordering::Relaxed),
+            compaction_count: self.compaction_count.load(Ordering::Relaxed),
         }
     }
 }
@@ -258,6 +268,12 @@ mod tests {
         assert_eq!(hist.max(), 500_000_000);
         assert!(hist.percentile(50.0) >= 64);
         assert_eq!(hist.percentile(99.0), 500_000_000);
+
+        let small = AtomicHistogram::default();
+        small.record(26);
+        let s = small.snapshot();
+        assert!(s.percentile(50.0) <= 26);
+        assert!(s.percentile(99.0) <= 26);
     }
 
     #[test]

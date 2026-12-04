@@ -38,6 +38,11 @@ impl SnapshotList {
     pub fn active_sequences(&self) -> Vec<SequenceNumber> {
         self.counts.lock().keys().copied().collect()
     }
+
+    /// 返回当前活跃快照引用总数.
+    pub fn active_count(&self) -> usize {
+        self.counts.lock().values().sum()
+    }
 }
 
 /// 跨 `ColumnFamily` 一致性只读时间点快照 (`Drop` 自动释放引用).

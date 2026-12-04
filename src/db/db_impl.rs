@@ -308,8 +308,19 @@ impl DB {
     }
 
     pub fn write(&self, opts: &WriteOptions, batch: WriteBatch) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
         let approx_bytes = batch.approx_bytes();
-        self.write_payload(opts, WritePayload::Batch(batch.into_ops()), approx_bytes)
+        let res = self.write_payload(opts, WritePayload::Batch(batch.into_ops()), approx_bytes);
+        if res.is_ok() {
+            let elapsed_us = started.elapsed().as_micros() as u64;
+            self.inner.statistics.op_counts[DbOp::WriteBatch as usize]
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner.statistics.op_durations[DbOp::WriteBatch as usize].record(elapsed_us);
+        }
+        res
     }
 
     fn write_payload(
@@ -602,6 +613,10 @@ impl DB {
 
     pub fn statistics(&self) -> &Arc<Statistics> {
         &self.inner.statistics
+    }
+
+    pub fn storage_metrics(&self) -> crate::db::metrics::StorageMetrics {
+        crate::db::metrics::collect_storage_metrics(&self.inner)
     }
 
     pub fn background_error(&self) -> Option<Error> {

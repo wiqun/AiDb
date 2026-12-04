@@ -5,6 +5,7 @@ pub mod checkpoint_ingest;
 pub mod db_impl;
 mod inner;
 pub mod iterator;
+pub mod metrics;
 mod open;
 pub mod options;
 pub mod snapshot;
@@ -22,6 +23,7 @@ mod tests;
 pub use checkpoint_ingest::Checkpoint;
 pub use db_impl::DB;
 pub use iterator::DBIterator;
+pub use metrics::{CfLevelMetrics, CfMetrics, StorageMetrics};
 pub use options::{
     ColumnFamilyDescriptor, ColumnFamilyHandle, DBSharedResources, IngestExternalFileOptions,
     PinnableSlice,

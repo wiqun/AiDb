@@ -5,6 +5,8 @@
 )]
 //! AiDb: 纯同步, 零运行时耦合的 Rust 嵌入式 LSM-Tree 存储引擎.
 
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod cache;
 pub mod common;
 pub mod compaction;
@@ -29,8 +31,9 @@ pub use compaction::{
     MergingIterator, ProcessedEntry, SubcompactionRange,
 };
 pub use db::{
-    Checkpoint, ColumnFamilyDescriptor, ColumnFamilyHandle, DB, DBIterator, DBSharedResources,
-    IngestExternalFileOptions, PinnableSlice, Snapshot, WriteBatch,
+    CfLevelMetrics, CfMetrics, Checkpoint, ColumnFamilyDescriptor, ColumnFamilyHandle, DB,
+    DBIterator, DBSharedResources, IngestExternalFileOptions, PinnableSlice, Snapshot,
+    StorageMetrics, WriteBatch,
 };
 pub use manifest::{
     ColumnFamilyMeta, CreateColumnFamilyEdit, DEFAULT_CF_ID, DEFAULT_CF_NAME, FileMetaData,
