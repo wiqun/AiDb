@@ -23,7 +23,8 @@ pub use cache::{
 pub use common::{
     ColumnFamilyOptions, CompactionFilter, CompactionPointReader, CompactionRemovalListener,
     CompressionType, DbOptions, Error, FileSystem, FilterDecision, MergeOperator, MergeOutput,
-    PosixFs, ReadOptions, Result, SliceTransform, Statistics, StatsSnapshot, WriteOptions,
+    PointLookup, PosixFs, ReadOptions, Result, SliceTransform, Statistics, StatsSnapshot,
+    WriteOptions,
 };
 pub use compaction::{
     CompactionExecutionContext, CompactionJob, CompactionOutput, CompactionPicker,

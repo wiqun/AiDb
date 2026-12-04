@@ -1,26 +1,20 @@
 //! 非重叠层串联迭代器 (`LevelConcatIterator`) 与多路归并迭代器 (`MergingIterator`).
 
 use std::cmp::Ordering;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::common::{
-    Error, FileSystem, InternalIterator, MAX_SEQUENCE, ReadOptions, Result, ValueType,
-    compare_internal_key, encode_internal_key_buffered, extract_user_key,
+    Error, InternalIterator, MAX_SEQUENCE, ReadOptions, Result, ValueType, compare_internal_key,
+    encode_internal_key_buffered, extract_user_key,
 };
 use crate::manifest::FileMetaData;
-use crate::sstable::{
-    SSTableIterator, SSTableOpenOptions, SSTableReader, SstReaderCache, sst_path,
-};
+use crate::sstable::{SSTableIterator, SstTableOpener};
 
 /// 沿互不重叠且按 `smallest_user_key` 升序排列的 `L1+` SST 文件延迟打开并双向遍历.
 pub struct LevelConcatIterator {
     files: Vec<Arc<FileMetaData>>,
-    db_dir: PathBuf,
-    fs: Arc<dyn FileSystem>,
-    base_open_opts: SSTableOpenOptions,
+    opener: SstTableOpener,
     read_opts: ReadOptions,
-    reader_cache: Option<Arc<SstReaderCache>>,
     file_idx: usize,
     current_iter: Option<SSTableIterator>,
     err: Option<Error>,
@@ -29,29 +23,18 @@ pub struct LevelConcatIterator {
 impl LevelConcatIterator {
     pub fn new(
         files: Vec<Arc<FileMetaData>>,
-        db_dir: PathBuf,
-        fs: Arc<dyn FileSystem>,
-        base_open_opts: SSTableOpenOptions,
+        opener: SstTableOpener,
         read_opts: ReadOptions,
     ) -> Self {
         let len = files.len();
         Self {
             files,
-            db_dir,
-            fs,
-            base_open_opts,
+            opener,
             read_opts,
-            reader_cache: None,
             file_idx: len,
             current_iter: None,
             err: None,
         }
-    }
-
-    /// 绑定 `SstReaderCache`, 避免跨文件迭代重复打开 SST 与反复解码元数据块.
-    pub fn with_reader_cache(mut self, cache: Arc<SstReaderCache>) -> Self {
-        self.reader_cache = Some(cache);
-        self
     }
 
     fn invalidate(&mut self) {
@@ -73,17 +56,7 @@ impl LevelConcatIterator {
             return true;
         }
         let meta = &self.files[idx];
-        let mut opts = self.base_open_opts.clone();
-        opts.file_number = meta.file_number;
-        opts.global_seqno = (meta.global_seqno != 0).then_some(meta.global_seqno);
-        let path = sst_path(&self.db_dir, meta.file_number);
-        let opened = match &self.reader_cache {
-            Some(cache) => cache.get_or_open(meta.file_number, || {
-                SSTableReader::open(self.fs.as_ref(), &path, opts)
-            }),
-            None => SSTableReader::open(self.fs.as_ref(), &path, opts),
-        };
-        match opened {
+        match self.opener.open(meta.file_number, meta.global_seqno) {
             Ok(reader) => {
                 self.file_idx = idx;
                 self.current_iter = Some(reader.iter(self.read_opts.clone()));
@@ -259,7 +232,7 @@ impl InternalIterator for LevelConcatIterator {
 
     fn status(&self) -> Result<()> {
         if let Some(e) = &self.err {
-            return Err(clone_error(e));
+            return Err(e.clone_error());
         }
         if let Some(it) = &self.current_iter {
             it.status()?;
@@ -485,7 +458,7 @@ impl InternalIterator for MergingIterator {
 
     fn status(&self) -> Result<()> {
         if let Some(e) = &self.err {
-            return Err(clone_error(e));
+            return Err(e.clone_error());
         }
         for child in &self.children {
             child.status()?;
@@ -502,26 +475,16 @@ where
     encode_internal_key_buffered(user_key, MAX_SEQUENCE, ValueType::Put, f)
 }
 
-fn clone_error(err: &Error) -> Error {
-    match err {
-        Error::Io(io_err) => Error::Io(std::io::Error::new(io_err.kind(), io_err.to_string())),
-        Error::Corruption(msg) => Error::Corruption(msg.clone()),
-        Error::Busy(msg) => Error::Busy(msg.clone()),
-        Error::NotFound => Error::NotFound,
-        Error::InvalidArgument(msg) => Error::InvalidArgument(msg.clone()),
-        Error::InvalidState(msg) => Error::InvalidState(msg.clone()),
-        Error::ColumnFamilyDropped(cf) => Error::ColumnFamilyDropped(*cf),
-        Error::BackgroundError(msg) => Error::BackgroundError(msg.clone()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::common::{FaultFs, FaultRule, PosixFs, encode_internal_key};
-    use crate::sstable::{SSTableBuilder, SSTableBuilderOptions};
+    use crate::common::{FaultFs, FaultRule, FileSystem, PosixFs, encode_internal_key};
+    use crate::sstable::{
+        SSTableBuilder, SSTableBuilderOptions, SSTableOpenOptions, SSTableReader, SstReaderCache,
+        sst_path,
+    };
 
     fn write_test_sst(
         fs: &dyn FileSystem,
@@ -634,9 +597,11 @@ mod tests {
 
         let mut concat = LevelConcatIterator::new(
             vec![f1.clone(), f2.clone(), f3.clone()],
-            dir.path().to_path_buf(),
-            posix.clone(),
-            SSTableOpenOptions::default(),
+            SstTableOpener::new(
+                dir.path().to_path_buf(),
+                posix.clone(),
+                SSTableOpenOptions::default(),
+            ),
             ReadOptions::default(),
         );
         concat.seek_to_first();
@@ -663,9 +628,11 @@ mod tests {
         }]);
         let mut bad_concat = LevelConcatIterator::new(
             vec![f1, f2, f3],
-            dir.path().to_path_buf(),
-            fault_fs,
-            SSTableOpenOptions::default(),
+            SstTableOpener::new(
+                dir.path().to_path_buf(),
+                fault_fs,
+                SSTableOpenOptions::default(),
+            ),
             ReadOptions::default(),
         );
         bad_concat.seek_to_first();
@@ -690,12 +657,10 @@ mod tests {
         };
         let mut concat = LevelConcatIterator::new(
             vec![Arc::new(f1), f2],
-            dir.path().to_path_buf(),
-            posix.clone(),
-            base_opts,
+            SstTableOpener::new(dir.path().to_path_buf(), posix.clone(), base_opts)
+                .with_reader_cache(Arc::clone(&cache)),
             ReadOptions::default(),
-        )
-        .with_reader_cache(Arc::clone(&cache));
+        );
 
         concat.seek_to_first();
         assert!(concat.valid());
@@ -729,8 +694,12 @@ mod tests {
             sequence: 50,
         })
         .expect("rt1");
-        let f1 = crate::compaction::output_writer::build_file_meta(10, b1.finish().expect("fin1"))
-            .expect("meta1");
+        let f1 = crate::compaction::output_writer::build_file_meta(
+            10,
+            b1.finish().expect("fin1"),
+            "empty test SST",
+        )
+        .expect("meta1");
         let f2 = write_test_sst(
             posix.as_ref(),
             dir.path(),
@@ -743,9 +712,11 @@ mod tests {
         );
         let mut concat = LevelConcatIterator::new(
             vec![f1, f2],
-            dir.path().to_path_buf(),
-            posix,
-            SSTableOpenOptions::default(),
+            SstTableOpener::new(
+                dir.path().to_path_buf(),
+                posix,
+                SSTableOpenOptions::default(),
+            ),
             ReadOptions::default(),
         );
         for (seq, expect) in [(60, &b"v8_mid"[..]), (70, &b"v8_mid"[..])] {

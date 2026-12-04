@@ -99,10 +99,7 @@ pub(crate) fn ingest_external_files(
     if let Some(bg_err) = inner.get_bg_error() {
         return Err(bg_err);
     }
-    let cf_data = inner
-        .get_cf_data(cf.id())
-        .filter(|c| !c.is_dropped())
-        .ok_or_else(|| Error::ColumnFamilyDropped(cf.id()))?;
+    let cf_data = inner.cf_registry.get_live(cf.id())?;
 
     // 1. 预校验全部外部 SST 文件并读取边界
     let mut staged = Vec::with_capacity(paths.len());
@@ -194,14 +191,14 @@ pub(crate) fn ingest_external_files(
             edit.added_files.push((cf.id(), target_level, Arc::new(m)));
         }
 
-        {
-            let mut vs = inner.version_set.lock();
-            vs.log_and_apply(edit)?;
-            let canonical_ver = vs.current_version(cf.id())?;
-            let mut st = cf_data.state.lock();
-            st.version = canonical_ver;
-            cf_data.install_super_version_locked(&mut st);
-        }
+        inner.file_lifecycle.commit_cf_version_edit(
+            &inner.version_set,
+            &cf_data,
+            edit,
+            &[],
+            Vec::new(),
+            |_, _| (),
+        )?;
         advance_committed_seq(inner, seq);
         Ok(())
     });
@@ -317,7 +314,6 @@ fn copy_file(fs: &dyn FileSystem, src: &Path, dst: &Path) -> Result<()> {
 }
 
 use crate::common::InternalIterator;
-use crate::db::background::gc_obsolete_files;
 
 /// 卸载 `cf` 的 `L1+` 中严格完全落入 `[begin_key, end_key)` 且无 `RangeTombstone` 的未压实 `SSTable`.
 pub(crate) fn delete_files_in_range(
@@ -330,49 +326,18 @@ pub(crate) fn delete_files_in_range(
     if let Some(bg_err) = inner.get_bg_error() {
         return Err(bg_err);
     }
-    let cf_data = inner
-        .get_cf_data(cf.id())
-        .filter(|c| !c.is_dropped())
-        .ok_or_else(|| Error::ColumnFamilyDropped(cf.id()))?;
+    let cf_data = inner.cf_registry.get_live(cf.id())?;
     if begin_key >= end_key {
         return Ok(0);
     }
 
-    let (deleted_files, deleted_nums) = {
-        let mut vs = inner.version_set.lock();
-        let busy = inner.compacting_files.lock();
-        let cur_ver = vs.current_version(cf.id())?;
-        let mut edits = Vec::new();
-        let mut nums = Vec::new();
-        for lvl in 1..cur_ver.max_levels() {
-            for f in cur_ver.level(lvl) {
-                if !busy.contains(&f.file_number)
-                    && !f.has_range_tombstones
-                    && f.smallest_user_key() >= begin_key
-                    && f.largest_user_key() < end_key
-                {
-                    edits.push((cf.id(), lvl, f.file_number));
-                    nums.push(f.file_number);
-                }
-            }
-        }
-        if !edits.is_empty() {
-            vs.log_and_apply(VersionEdit {
-                deleted_files: edits,
-                ..Default::default()
-            })?;
-            let canonical_ver = vs.current_version(cf.id())?;
-            let mut st = cf_data.state.lock();
-            st.version = canonical_ver;
-            cf_data.install_super_version_locked(&mut st);
-        }
-        (nums.len(), nums)
-    };
-
-    if !deleted_nums.is_empty() {
-        inner.mark_obsolete_ssts(deleted_nums);
-    }
-    gc_obsolete_files(inner);
+    let deleted_files = inner.file_lifecycle.commit_range_unload(
+        &inner.version_set,
+        &cf_data,
+        begin_key,
+        end_key,
+    )?;
+    inner.try_gc();
     Ok(deleted_files)
 }
 

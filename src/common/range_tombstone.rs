@@ -78,6 +78,19 @@ impl FragmentedRangeTombstones {
         }
         frag.seqs.iter().copied().find(|&seq| seq <= max_seq)
     }
+
+    /// 将片段化范围墓碑展开回原始 `RangeTombstone` 并追加到 `out`.
+    pub fn append_raw_to(&self, out: &mut Vec<RangeTombstone>) {
+        for frag in &self.fragments {
+            for &seq in &frag.seqs {
+                out.push(RangeTombstone {
+                    start: frag.start.clone(),
+                    end: frag.end.clone(),
+                    sequence: seq,
+                });
+            }
+        }
+    }
 }
 
 struct BoundaryEvent {
@@ -179,6 +192,11 @@ mod tests {
         assert_eq!(frags.max_covering_seq(b"d", 100), Some(20));
         assert_eq!(frags.max_covering_seq(b"f", 100), None);
         assert_eq!(frags.max_covering_seq(b"z", 100), None);
+
+        let mut raw = Vec::new();
+        frags.append_raw_to(&mut raw);
+        assert!(!raw.is_empty());
+        assert!(raw.iter().any(|r| r.sequence == 20));
     }
 
     #[test]

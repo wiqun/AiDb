@@ -19,16 +19,8 @@ use crate::memtable::mem_key::{MemKey, MemKeyLike, MemKeyLookup};
 /// 跳表单个节点开销估算 (指针 + 节点头近似值).
 const SKIPLIST_NODE_OVERHEAD: usize = 64;
 
-/// 内存表点查多版本语义结果 (`operands` 按写入时间从旧到新排列).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MemLookup {
-    Value(Bytes),
-    Deleted,
-    MergeWithBase { base: Bytes, operands: Vec<Bytes> },
-    MergeWithDeletion { operands: Vec<Bytes> },
-    MergePartial { operands: Vec<Bytes> },
-    NotFound,
-}
+/// 内存表点查多版本语义结果 (`PointLookup` 别名, `operands` 按写入时间从旧到新排列).
+pub type MemLookup = crate::common::PointLookup;
 
 /// 内存表运行统计快照.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -166,7 +158,7 @@ impl MemTableCore {
 
 fn build_put_lookup(value: Bytes, operands: &mut Vec<Bytes>) -> MemLookup {
     if operands.is_empty() {
-        MemLookup::Value(value)
+        MemLookup::Found(value)
     } else {
         operands.reverse();
         MemLookup::MergeWithBase {
@@ -532,11 +524,11 @@ mod tests {
         assert_eq!(mem.get(b"k1", 5), MemLookup::NotFound);
         assert_eq!(
             mem.get(b"k1", 10),
-            MemLookup::Value(Bytes::from_static(b"v10"))
+            MemLookup::Found(Bytes::from_static(b"v10"))
         );
         assert_eq!(
             mem.get(b"k1", 25),
-            MemLookup::Value(Bytes::from_static(b"v20"))
+            MemLookup::Found(Bytes::from_static(b"v20"))
         );
         assert_eq!(mem.get(b"k1", 30), MemLookup::Deleted);
 
@@ -615,7 +607,7 @@ mod tests {
                         let seq = t * 100 + i + 1;
                         let key = format!("k_{t}_{i}");
                         m.put(key.as_bytes(), b"val", seq).unwrap();
-                        assert!(matches!(m.get(key.as_bytes(), seq), MemLookup::Value(_)));
+                        assert!(matches!(m.get(key.as_bytes(), seq), MemLookup::Found(_)));
                     }
                 })
             })

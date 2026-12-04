@@ -203,19 +203,6 @@ pub fn read_block(
     decode_raw_block(&raw_buf, handle.offset, verify_checksums)
 }
 
-pub(crate) fn clone_error(err: &Error) -> Error {
-    match err {
-        Error::Io(io_err) => Error::Io(std::io::Error::new(io_err.kind(), io_err.to_string())),
-        Error::Corruption(msg) => Error::Corruption(msg.clone()),
-        Error::Busy(msg) => Error::Busy(msg.clone()),
-        Error::NotFound => Error::NotFound,
-        Error::InvalidArgument(msg) => Error::InvalidArgument(msg.clone()),
-        Error::InvalidState(msg) => Error::InvalidState(msg.clone()),
-        Error::ColumnFamilyDropped(cf) => Error::ColumnFamilyDropped(*cf),
-        Error::BackgroundError(msg) => Error::BackgroundError(msg.clone()),
-    }
-}
-
 fn decode_compression_type(byte: u8) -> Result<CompressionType> {
     match byte {
         0 => Ok(CompressionType::None),

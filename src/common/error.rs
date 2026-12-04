@@ -39,6 +39,22 @@ pub enum Error {
 /// `AiDb` 统一结果类型.
 pub type Result<T> = std::result::Result<T, Error>;
 
+impl Error {
+    /// 克隆错误语义, 保留 `Io` 变体的 `ErrorKind` 与描述文本.
+    pub fn clone_error(&self) -> Self {
+        match self {
+            Self::Io(io_err) => Self::Io(std::io::Error::new(io_err.kind(), io_err.to_string())),
+            Self::Corruption(msg) => Self::Corruption(msg.clone()),
+            Self::Busy(msg) => Self::Busy(msg.clone()),
+            Self::NotFound => Self::NotFound,
+            Self::InvalidArgument(msg) => Self::InvalidArgument(msg.clone()),
+            Self::InvalidState(msg) => Self::InvalidState(msg.clone()),
+            Self::ColumnFamilyDropped(cf) => Self::ColumnFamilyDropped(*cf),
+            Self::BackgroundError(msg) => Self::BackgroundError(msg.clone()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,5 +92,29 @@ mod tests {
                 .to_string()
                 .contains("disk full")
         );
+    }
+
+    #[test]
+    fn clone_error_preserves_all_variants() {
+        let cases = [
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "eacces",
+            )),
+            Error::Corruption("bad crc".into()),
+            Error::Busy("stalled".into()),
+            Error::NotFound,
+            Error::InvalidArgument("bad".into()),
+            Error::InvalidState("closed".into()),
+            Error::ColumnFamilyDropped(42),
+            Error::BackgroundError("io err".into()),
+        ];
+        for err in cases {
+            let cloned = err.clone_error();
+            assert_eq!(cloned.to_string(), err.to_string());
+            if let (Error::Io(orig), Error::Io(dup)) = (&err, &cloned) {
+                assert_eq!(orig.kind(), dup.kind());
+            }
+        }
     }
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::common::{Error, InternalIterator, ReadOptions, Result};
 use crate::sstable::block::BlockIterator;
-use crate::sstable::format::{BlockHandle, clone_error};
+use crate::sstable::format::BlockHandle;
 use crate::sstable::reader::{SSTableReader, SeqReadahead};
 
 /// SSTable 双向有序内部迭代器.
@@ -220,7 +220,7 @@ impl InternalIterator for SSTableIterator {
 
     fn status(&self) -> Result<()> {
         if let Some(e) = &self.err {
-            return Err(clone_error(e));
+            return Err(e.clone_error());
         }
         self.index_iter.status()?;
         if let Some(di) = &self.data_iter {

@@ -12,7 +12,7 @@ use crate::common::{
     Statistics, ValueType, decode_internal_key, extract_user_key,
 };
 use crate::manifest::{FileMetaData, Version, VersionEdit};
-use crate::sstable::{SSTableBuilderOptions, SSTableOpenOptions, SSTableReader, sst_path};
+use crate::sstable::{SSTableBuilderOptions, SSTableOpenOptions, SstTableOpener, sst_path};
 
 use crate::compaction::merging_iter::{LevelConcatIterator, MergingIterator, seek_user_key_start};
 use crate::compaction::output_writer::{OutputWriterState, clip_kept_tombstones};
@@ -162,6 +162,7 @@ impl CompactionJob {
 
     fn collect_all_range_tombstones(&self) -> Result<Vec<RangeTombstone>> {
         let mut out = Vec::new();
+        let opener = self.sst_opener();
         for meta in self
             .task
             .input_files
@@ -171,16 +172,8 @@ impl CompactionJob {
             if !meta.has_range_tombstones {
                 continue;
             }
-            let reader = self.open_sst(meta)?;
-            for frag in reader.range_tombstones().fragments() {
-                for &seq in &frag.seqs {
-                    out.push(RangeTombstone {
-                        start: frag.start.clone(),
-                        end: frag.end.clone(),
-                        sequence: seq,
-                    });
-                }
-            }
+            let reader = opener.open(meta.file_number, meta.global_seqno)?;
+            reader.range_tombstones().append_raw_to(&mut out);
         }
         Ok(out)
     }
@@ -345,18 +338,17 @@ impl CompactionJob {
             iterate_lower_bound: None,
             iterate_upper_bound: None,
         };
+        let opener = self.sst_opener();
         let mut children: Vec<Box<dyn InternalIterator>> = Vec::new();
         if self.task.input_level == 0 {
             for meta in &self.task.input_files {
-                let reader = self.open_sst(meta)?;
+                let reader = opener.open(meta.file_number, meta.global_seqno)?;
                 children.push(Box::new(reader.iter(ro.clone())));
             }
         } else if !self.task.input_files.is_empty() {
             children.push(Box::new(LevelConcatIterator::new(
                 self.task.input_files.clone(),
-                self.ctx.db_dir.clone(),
-                Arc::clone(&self.ctx.fs),
-                self.ctx.base_open_options.clone(),
+                opener.clone(),
                 ro.clone(),
             )));
         }
@@ -364,9 +356,7 @@ impl CompactionJob {
         if !self.task.output_level_files.is_empty() {
             children.push(Box::new(LevelConcatIterator::new(
                 self.task.output_level_files.clone(),
-                self.ctx.db_dir.clone(),
-                Arc::clone(&self.ctx.fs),
-                self.ctx.base_open_options.clone(),
+                opener,
                 ro,
             )));
         }
@@ -374,12 +364,12 @@ impl CompactionJob {
         Ok(MergingIterator::new(children))
     }
 
-    fn open_sst(&self, meta: &FileMetaData) -> Result<Arc<SSTableReader>> {
-        let mut opts = self.ctx.base_open_options.clone();
-        opts.file_number = meta.file_number;
-        opts.global_seqno = (meta.global_seqno != 0).then_some(meta.global_seqno);
-        let path = sst_path(&self.ctx.db_dir, meta.file_number);
-        SSTableReader::open(self.ctx.fs.as_ref(), &path, opts)
+    fn sst_opener(&self) -> SstTableOpener {
+        SstTableOpener::new(
+            self.ctx.db_dir.clone(),
+            Arc::clone(&self.ctx.fs),
+            self.ctx.base_open_options.clone(),
+        )
     }
 
     fn is_range_bottommost(&self, range: &SubcompactionRange) -> bool {
@@ -450,7 +440,7 @@ mod tests {
     };
     use crate::compaction::output_writer::build_file_meta;
     use crate::compaction::picker::CompactionPicker;
-    use crate::sstable::{SSTableBuilder, SstLookup};
+    use crate::sstable::{SSTableBuilder, SSTableReader, SstLookup};
 
     fn write_sst(
         fs: &dyn FileSystem,
@@ -469,7 +459,7 @@ mod tests {
             b.add_range_tombstone(rt.clone()).expect("rt");
         }
         let out = b.finish().expect("finish");
-        build_file_meta(fnum, out).expect("meta")
+        build_file_meta(fnum, out, "empty test SST").expect("meta")
     }
 
     fn make_ctx(

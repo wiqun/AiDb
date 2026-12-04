@@ -11,9 +11,7 @@ use crate::common::{
     ColumnFamilyOptions, DbOp, DbOptions, Error, ReadOptions, Result, Statistics, WriteOptions,
 };
 use crate::compaction::{CompactionPicker, CompactionTask};
-use crate::db::background::{
-    CompactionStep, execute_compaction_one, execute_flush_one, gc_obsolete_files,
-};
+use crate::db::background::{CompactionStep, execute_compaction_one, execute_flush_one};
 use crate::db::checkpoint_ingest::{Checkpoint, delete_files_in_range, ingest_external_files};
 use crate::db::inner::DbInner;
 use crate::db::iterator::DBIterator;
@@ -25,9 +23,7 @@ use crate::db::options::{
 use crate::db::snapshot::Snapshot;
 use crate::db::super_version::{ColumnFamilyData, lookup_in_super_version};
 use crate::db::write_batch::{WriteBatch, WritePayload};
-use crate::manifest::{
-    CreateColumnFamilyEdit, DEFAULT_CF_ID, DEFAULT_CF_NAME, Version, VersionEdit,
-};
+use crate::manifest::{CreateColumnFamilyEdit, DEFAULT_CF_ID, DEFAULT_CF_NAME, VersionEdit};
 use crate::wal::BatchOp;
 
 /// 纯同步嵌入式 LSM-Tree 存储引擎顶层入口 (`DB`).
@@ -82,8 +78,7 @@ impl DB {
     }
 
     pub fn cf_handle(&self, name: &str) -> Option<ColumnFamilyHandle> {
-        let id = *self.inner.cf_names.read().get(name)?;
-        Some(ColumnFamilyHandle::new(id, name.to_string()))
+        self.inner.cf_registry.handle_by_name(name)
     }
 
     pub fn create_column_family(
@@ -95,7 +90,7 @@ impl DB {
         if let Some(err) = self.inner.get_bg_error() {
             return Err(err);
         }
-        if self.inner.cf_names.read().contains_key(name) {
+        if self.inner.cf_registry.contains_name(name) {
             return Err(Error::InvalidArgument(format!(
                 "column family `{name}` already exists"
             )));
@@ -129,13 +124,7 @@ impl DB {
             active_wal,
             false,
         ));
-        {
-            let mut cfs = self.inner.cfs.write();
-            cfs.insert(cf_id, data);
-            self.inner.sync_cf_table(&cfs);
-        }
-        self.inner.cf_names.write().insert(name.to_string(), cf_id);
-        self.inner.has_extra_cfs.store(true, Ordering::Release);
+        self.inner.cf_registry.insert(data);
         Ok(ColumnFamilyHandle::new(cf_id, name.to_string()))
     }
 
@@ -145,38 +134,12 @@ impl DB {
                 "cannot drop default column family".into(),
             ));
         }
-        let cf_data = self
-            .inner
-            .get_cf_data(cf.id())
-            .filter(|c| !c.is_dropped())
-            .ok_or_else(|| Error::ColumnFamilyDropped(cf.id()))?;
-        cf_data.dropped.store(true, Ordering::Release);
-        {
-            let cfs = self.inner.cfs.read();
-            self.inner.sync_cf_table(&cfs);
-        }
-        self.inner.cf_names.write().remove(cf.name());
-
-        self.inner.version_set.lock().log_and_apply(VersionEdit {
-            dropped_cfs: vec![cf.id()],
-            ..Default::default()
-        })?;
-
-        let old_files = {
-            let mut st = cf_data.state.lock();
-            let mut nums = Vec::new();
-            for lvl in 0..st.version.max_levels() {
-                for f in st.version.level(lvl) {
-                    nums.push(f.file_number);
-                }
-            }
-            st.imm_mems.clear();
-            st.version = Arc::new(Version::new(cf_data.options.max_levels));
-            cf_data.install_super_version_locked(&mut st);
-            nums
-        };
-        self.inner.mark_obsolete_ssts(old_files);
-        gc_obsolete_files(&self.inner);
+        let cf_data = self.inner.cf_registry.get_live(cf.id())?;
+        self.inner.cf_registry.mark_dropped(&cf_data, cf.name());
+        self.inner
+            .file_lifecycle
+            .commit_drop_cf(&self.inner.version_set, &cf_data)?;
+        self.inner.try_gc();
         Ok(())
     }
 
@@ -418,27 +381,18 @@ impl DB {
         cf: &ColumnFamilyHandle,
         keys: &[&[u8]],
     ) -> Result<Vec<Option<PinnableSlice>>> {
-        let sv_owned;
-        let sv = if cf.id() == DEFAULT_CF_ID {
-            self.inner.default_cf.super_version.load()
-        } else {
-            let cf_data = self
-                .inner
-                .get_cf_data(cf.id())
-                .filter(|c| !c.is_dropped())
-                .ok_or_else(|| Error::ColumnFamilyDropped(cf.id()))?;
-            sv_owned = cf_data;
-            sv_owned.super_version.load()
-        };
         let seq = self.inner.committed_seq.load(Ordering::Acquire);
         let env = self.inner.sst_env();
-        let mut out = Vec::with_capacity(keys.len());
-        for &k in keys {
-            let v = lookup_in_super_version(&sv, &env, opts, k, seq)?.map(PinnableSlice);
-            out.push(v);
-        }
-        self.inner.statistics.op_counts[DbOp::MultiGet as usize].fetch_add(1, Ordering::Relaxed);
-        Ok(out)
+        self.inner.cf_registry.with_live_sv(cf.id(), |sv| {
+            let mut out = Vec::with_capacity(keys.len());
+            for &k in keys {
+                let v = lookup_in_super_version(sv, &env, opts, k, seq)?.map(PinnableSlice);
+                out.push(v);
+            }
+            self.inner.statistics.op_counts[DbOp::MultiGet as usize]
+                .fetch_add(1, Ordering::Relaxed);
+            Ok(out)
+        })?
     }
 
     pub fn key_exists(&self, opts: &ReadOptions, key: &[u8]) -> Result<bool> {
@@ -494,11 +448,7 @@ impl DB {
         if let Some(err) = self.inner.get_bg_error() {
             return Err(err);
         }
-        let cf_data = self
-            .inner
-            .get_cf_data(cf.id())
-            .filter(|c| !c.is_dropped())
-            .ok_or_else(|| Error::ColumnFamilyDropped(cf.id()))?;
+        let cf_data = self.inner.cf_registry.get_live(cf.id())?;
 
         let target_mem_id = self
             .inner
@@ -554,18 +504,14 @@ impl DB {
         }
         self.flush_cf(cf)?;
         self.inner.wait_for_compaction_idle();
-        let cf_data = self
-            .inner
-            .get_cf_data(cf.id())
-            .filter(|c| !c.is_dropped())
-            .ok_or_else(|| Error::ColumnFamilyDropped(cf.id()))?;
+        let cf_data = self.inner.cf_registry.get_live(cf.id())?;
 
         let max_levels = cf_data.options.max_levels;
         for lvl in 0..max_levels {
             let out_lvl = if lvl + 1 < max_levels { lvl + 1 } else { lvl };
             loop {
                 let version = Arc::clone(&cf_data.load_super_version().version);
-                let busy = self.inner.compacting_files.lock().clone();
+                let busy = self.inner.file_lifecycle.snapshot_compacting();
                 let task: Option<CompactionTask> = CompactionPicker::pick_manual_compaction(
                     cf.id(),
                     &version,
@@ -628,17 +574,15 @@ impl Drop for DB {
     fn drop(&mut self) {
         self.inner.shutting_down.store(true, Ordering::Release);
         self.inner.write_stall.notify_progress();
-        for cf in self.inner.cfs.read().values() {
+        self.inner.cf_registry.for_each_all(|cf| {
             let _st = cf.state.lock();
             cf.flush_cv.notify_all();
-        }
+        });
         let sched = self.inner.scheduler.lock().take();
         if let Some(mut sched) = sched {
             sched.shutdown();
         }
-        if self.inner.has_obsolete_ssts.load(Ordering::Acquire) {
-            gc_obsolete_files(&self.inner);
-        }
+        self.inner.try_gc();
         let wal = self.inner.wal.lock().take();
         if let Some(wal) = wal {
             let _ = wal.close();
