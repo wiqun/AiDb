@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use parking_lot::Mutex;
 
-use crate::common::{ReadOptions, Result, SequenceNumber};
+use crate::common::{DbOp, ReadOptions, Result, SequenceNumber};
 use crate::db::inner::DbInner;
 use crate::db::iterator::DBIterator;
 use crate::db::options::{ColumnFamilyHandle, PinnableSlice};
@@ -72,10 +72,7 @@ impl Snapshot {
         opts: &ReadOptions,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .db
-            .get_cf_at(cf.id(), opts, key, self.sequence)?
-            .map(|b| b.to_vec()))
+        Ok(self.get_pinned_cf(cf, opts, key)?.map(|p| p.to_vec()))
     }
 
     pub fn get_pinned(&self, opts: &ReadOptions, key: &[u8]) -> Result<Option<PinnableSlice>> {
@@ -89,10 +86,13 @@ impl Snapshot {
         opts: &ReadOptions,
         key: &[u8],
     ) -> Result<Option<PinnableSlice>> {
-        Ok(self
+        let start = self.db.statistics.begin_op_sample(DbOp::Get);
+        let res = self
             .db
             .get_cf_at(cf.id(), opts, key, self.sequence)?
-            .map(PinnableSlice))
+            .map(PinnableSlice);
+        self.db.statistics.finish_op_sample(DbOp::Get, start);
+        Ok(res)
     }
 
     pub fn iter(&self, opts: ReadOptions) -> Result<DBIterator> {
@@ -101,7 +101,10 @@ impl Snapshot {
     }
 
     pub fn iter_cf(&self, cf: &ColumnFamilyHandle, opts: ReadOptions) -> Result<DBIterator> {
-        self.db.iter_cf_at(cf.id(), opts, self.sequence)
+        let start = self.db.statistics.begin_op_sample(DbOp::Iter);
+        let iter = self.db.iter_cf_at(cf.id(), opts, self.sequence)?;
+        self.db.statistics.finish_op_sample(DbOp::Iter, start);
+        Ok(iter)
     }
 }
 

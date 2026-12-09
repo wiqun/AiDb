@@ -110,7 +110,7 @@ pub trait CompactionRemovalListener: Send + Sync {
 
 | 指标分组 | 枚举 / 核心字段 | 说明 |
 | :--- | :--- | :--- |
-| **操作计数与延迟** | `DbOp` (`Get`, `MultiGet`, `KeyExists`, `Put`, `Delete`, `DeleteRange`, `Merge`, `WriteBatch`, `Snapshot`), `op_counts`, `op_durations` (`AtomicHistogram`) | 覆盖全公开读写原语吞吐与微秒延迟分布 |
+| **操作计数与延迟** | `DbOp` (`Get`, `MultiGet`, `KeyExists`, `Put`, `Delete`, `DeleteRange`, `Merge`, `WriteBatch`, `Snapshot`, `Iter`), `op_counts`, `op_durations` (`AtomicHistogram`) | 覆盖全公开读写原语吞吐与微秒延迟分布 |
 | **缓存与过滤器** | `block_cache_high_pri_hits`, `block_cache_high_pri_misses`, `block_cache_data_hits`, `block_cache_data_misses`, `block_cache_evictions`, `bloom_useful`, `bloom_false_positive` | 量化两级缓存命中率与 Bloom 过滤收益 |
 | **写放大与压实** | `logical_write_bytes`, `wal_written_bytes`, `flush_written_bytes`, `compaction_read_bytes`, `compaction_written_bytes`, `tombstone_compactions`, `periodic_compactions`, `trivial_moves`, `flush_count`, `compaction_count` | 观测写放大系数, Flush/压实完成次数与墓碑/周期压实触发频次 |
 | **背压与停顿** | `WriteStallKind` (`MemTable`, `L0Files`, `PendingCompactionBytes`, `WriteBufferManager`), `write_stall_counts`, `write_stall_durations`, `write_stall_delayed_bytes`, `write_stall_no_slowdown_rejects` | 精确归因四维写停顿耗时与非阻塞拒绝次数 |

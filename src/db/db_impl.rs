@@ -147,13 +147,14 @@ impl DB {
 
     pub fn put(&self, opts: &WriteOptions, key: &[u8], value: &[u8]) -> Result<()> {
         let approx_bytes = key.len() + value.len() + 16;
-        self.write_payload(
+        self.write_single_op(
+            DbOp::Put,
             opts,
-            WritePayload::Single(BatchOp::Put {
+            BatchOp::Put {
                 cf_id: DEFAULT_CF_ID,
                 key: Bytes::copy_from_slice(key),
                 value: Bytes::copy_from_slice(value),
-            }),
+            },
             approx_bytes,
         )
     }
@@ -166,25 +167,27 @@ impl DB {
         value: &[u8],
     ) -> Result<()> {
         let approx_bytes = key.len() + value.len() + 16;
-        self.write_payload(
+        self.write_single_op(
+            DbOp::Put,
             opts,
-            WritePayload::Single(BatchOp::Put {
+            BatchOp::Put {
                 cf_id: cf.id(),
                 key: Bytes::copy_from_slice(key),
                 value: Bytes::copy_from_slice(value),
-            }),
+            },
             approx_bytes,
         )
     }
 
     pub fn delete(&self, opts: &WriteOptions, key: &[u8]) -> Result<()> {
         let approx_bytes = key.len() + 12;
-        self.write_payload(
+        self.write_single_op(
+            DbOp::Delete,
             opts,
-            WritePayload::Single(BatchOp::Delete {
+            BatchOp::Delete {
                 cf_id: DEFAULT_CF_ID,
                 key: Bytes::copy_from_slice(key),
-            }),
+            },
             approx_bytes,
         )
     }
@@ -196,25 +199,27 @@ impl DB {
         key: &[u8],
     ) -> Result<()> {
         let approx_bytes = key.len() + 12;
-        self.write_payload(
+        self.write_single_op(
+            DbOp::Delete,
             opts,
-            WritePayload::Single(BatchOp::Delete {
+            BatchOp::Delete {
                 cf_id: cf.id(),
                 key: Bytes::copy_from_slice(key),
-            }),
+            },
             approx_bytes,
         )
     }
 
     pub fn merge(&self, opts: &WriteOptions, key: &[u8], operand: &[u8]) -> Result<()> {
         let approx_bytes = key.len() + operand.len() + 16;
-        self.write_payload(
+        self.write_single_op(
+            DbOp::Merge,
             opts,
-            WritePayload::Single(BatchOp::Merge {
+            BatchOp::Merge {
                 cf_id: DEFAULT_CF_ID,
                 key: Bytes::copy_from_slice(key),
                 operand: Bytes::copy_from_slice(operand),
-            }),
+            },
             approx_bytes,
         )
     }
@@ -227,26 +232,28 @@ impl DB {
         operand: &[u8],
     ) -> Result<()> {
         let approx_bytes = key.len() + operand.len() + 16;
-        self.write_payload(
+        self.write_single_op(
+            DbOp::Merge,
             opts,
-            WritePayload::Single(BatchOp::Merge {
+            BatchOp::Merge {
                 cf_id: cf.id(),
                 key: Bytes::copy_from_slice(key),
                 operand: Bytes::copy_from_slice(operand),
-            }),
+            },
             approx_bytes,
         )
     }
 
     pub fn delete_range(&self, opts: &WriteOptions, start: &[u8], end: &[u8]) -> Result<()> {
         let approx_bytes = start.len() + end.len() + 16;
-        self.write_payload(
+        self.write_single_op(
+            DbOp::DeleteRange,
             opts,
-            WritePayload::Single(BatchOp::DeleteRange {
+            BatchOp::DeleteRange {
                 cf_id: DEFAULT_CF_ID,
                 start: Bytes::copy_from_slice(start),
                 end: Bytes::copy_from_slice(end),
-            }),
+            },
             approx_bytes,
         )
     }
@@ -259,15 +266,34 @@ impl DB {
         end: &[u8],
     ) -> Result<()> {
         let approx_bytes = start.len() + end.len() + 16;
-        self.write_payload(
+        self.write_single_op(
+            DbOp::DeleteRange,
             opts,
-            WritePayload::Single(BatchOp::DeleteRange {
+            BatchOp::DeleteRange {
                 cf_id: cf.id(),
                 start: Bytes::copy_from_slice(start),
                 end: Bytes::copy_from_slice(end),
-            }),
+            },
             approx_bytes,
         )
+    }
+
+    fn write_single_op(
+        &self,
+        op: DbOp,
+        opts: &WriteOptions,
+        batch_op: BatchOp,
+        approx_bytes: usize,
+    ) -> Result<()> {
+        let idx = op as usize;
+        let sample = (self.inner.statistics.op_counts[idx].load(Ordering::Relaxed) & 63) == 0;
+        let start = sample.then(Instant::now);
+        self.write_payload(opts, WritePayload::Single(batch_op), approx_bytes)?;
+        self.inner.statistics.op_counts[idx].fetch_add(1, Ordering::Relaxed);
+        if let Some(t0) = start {
+            self.inner.statistics.op_durations[idx].record(t0.elapsed().as_micros() as u64);
+        }
+        Ok(())
     }
 
     pub fn write(&self, opts: &WriteOptions, batch: WriteBatch) -> Result<()> {
@@ -335,25 +361,29 @@ impl DB {
         self.get_pinned_cf(opts, &self.default_cf_handle(), key)
     }
 
+    #[inline]
+    fn begin_op_sample(&self, op: DbOp) -> Option<Instant> {
+        self.inner.statistics.begin_op_sample(op)
+    }
+
+    #[inline]
+    fn finish_op_sample(&self, op: DbOp, start: Option<Instant>) {
+        self.inner.statistics.finish_op_sample(op, start);
+    }
+
     pub fn get_pinned_cf(
         &self,
         opts: &ReadOptions,
         cf: &ColumnFamilyHandle,
         key: &[u8],
     ) -> Result<Option<PinnableSlice>> {
-        let count =
-            self.inner.statistics.op_counts[DbOp::Get as usize].fetch_add(1, Ordering::Relaxed);
-        let sample = (count & 63) == 0;
-        let start = sample.then(Instant::now);
+        let start = self.begin_op_sample(DbOp::Get);
         let seq = self.inner.committed_seq.load(Ordering::Acquire);
         let res = self
             .inner
             .get_cf_at(cf.id(), opts, key, seq)?
             .map(PinnableSlice);
-        if let Some(t0) = start {
-            self.inner.statistics.op_durations[DbOp::Get as usize]
-                .record(t0.elapsed().as_micros() as u64);
-        }
+        self.finish_op_sample(DbOp::Get, start);
         Ok(res)
     }
 
@@ -381,18 +411,19 @@ impl DB {
         cf: &ColumnFamilyHandle,
         keys: &[&[u8]],
     ) -> Result<Vec<Option<PinnableSlice>>> {
+        let start = self.begin_op_sample(DbOp::MultiGet);
         let seq = self.inner.committed_seq.load(Ordering::Acquire);
         let env = self.inner.sst_env();
-        self.inner.cf_registry.with_live_sv(cf.id(), |sv| {
+        let out = self.inner.cf_registry.with_live_sv(cf.id(), |sv| -> Result<_> {
             let mut out = Vec::with_capacity(keys.len());
             for &k in keys {
                 let v = lookup_in_super_version(sv, &env, opts, k, seq)?.map(PinnableSlice);
                 out.push(v);
             }
-            self.inner.statistics.op_counts[DbOp::MultiGet as usize]
-                .fetch_add(1, Ordering::Relaxed);
             Ok(out)
-        })?
+        })??;
+        self.finish_op_sample(DbOp::MultiGet, start);
+        Ok(out)
     }
 
     pub fn key_exists(&self, opts: &ReadOptions, key: &[u8]) -> Result<bool> {
@@ -405,16 +436,19 @@ impl DB {
         cf: &ColumnFamilyHandle,
         key: &[u8],
     ) -> Result<bool> {
+        let start = self.begin_op_sample(DbOp::KeyExists);
         let seq = self.inner.committed_seq.load(Ordering::Acquire);
         let exists = self.inner.get_cf_at(cf.id(), opts, key, seq)?.is_some();
-        self.inner.statistics.op_counts[DbOp::KeyExists as usize].fetch_add(1, Ordering::Relaxed);
+        self.finish_op_sample(DbOp::KeyExists, start);
         Ok(exists)
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        let start = self.begin_op_sample(DbOp::Snapshot);
         let seq = self.inner.committed_seq.load(Ordering::Acquire);
-        self.inner.statistics.op_counts[DbOp::Snapshot as usize].fetch_add(1, Ordering::Relaxed);
-        Snapshot::new(Arc::clone(&self.inner), seq)
+        let snap = Snapshot::new(Arc::clone(&self.inner), seq);
+        self.finish_op_sample(DbOp::Snapshot, start);
+        snap
     }
 
     pub fn iter(&self, opts: ReadOptions) -> Result<DBIterator> {
@@ -422,8 +456,11 @@ impl DB {
     }
 
     pub fn iter_cf(&self, cf: &ColumnFamilyHandle, opts: ReadOptions) -> Result<DBIterator> {
+        let start = self.begin_op_sample(DbOp::Iter);
         let seq = self.inner.committed_seq.load(Ordering::Acquire);
-        self.inner.iter_cf_at(cf.id(), opts, seq)
+        let iter = self.inner.iter_cf_at(cf.id(), opts, seq)?;
+        self.finish_op_sample(DbOp::Iter, start);
+        Ok(iter)
     }
 
     // ---- 运维与刷盘压实 ----

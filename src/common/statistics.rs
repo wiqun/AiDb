@@ -15,9 +15,10 @@ pub enum DbOp {
     Merge = 6,
     WriteBatch = 7,
     Snapshot = 8,
+    Iter = 9,
 }
 
-pub const NUM_DB_OPS: usize = 9;
+pub const NUM_DB_OPS: usize = 10;
 
 /// 写停顿背压维度索引.
 #[repr(usize)]
@@ -196,6 +197,21 @@ pub struct Statistics {
 impl Statistics {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 递增 `DbOp` 计数并按 1/64 概率返回采样起始时间戳.
+    #[inline]
+    pub fn begin_op_sample(&self, op: DbOp) -> Option<std::time::Instant> {
+        let count = self.op_counts[op as usize].fetch_add(1, Ordering::Relaxed);
+        ((count & 63) == 0).then(std::time::Instant::now)
+    }
+
+    /// 记录采样命中的 `DbOp` 微秒耗时到直方图.
+    #[inline]
+    pub fn finish_op_sample(&self, op: DbOp, start: Option<std::time::Instant>) {
+        if let Some(t0) = start {
+            self.op_durations[op as usize].record(t0.elapsed().as_micros() as u64);
+        }
     }
 
     /// 原子读取当前全部计数器与直方图生成只读快照.
