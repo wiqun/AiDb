@@ -5,7 +5,8 @@ pub mod record;
 pub mod recovery;
 
 pub use manager::{
-    AppendOutcome, WALManager, WalConfig, WalFileMeta, parse_wal_filename, scan_wal_files, wal_path,
+    AppendOutcome, WALManager, WalConfig, WalFileMeta, WalMetricsHandle, parse_wal_filename,
+    scan_wal_files, wal_path,
 };
 pub use record::{BatchOp, BatchOpRef, BatchOpTag, BatchRecord, encode_batch_refs};
 pub use recovery::{RecoveredBatch, RecoveryReport, WalRecoveryIter};

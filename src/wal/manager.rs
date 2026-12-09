@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::common::{
     FileSystem, LogFrameWriter, SequenceNumber, Statistics, WritableFile,
@@ -92,6 +92,26 @@ struct PendingSyncWal {
     path: PathBuf,
 }
 
+#[derive(Debug, Default)]
+struct WalLiveMetrics {
+    total_bytes: AtomicU64,
+    file_count: AtomicUsize,
+}
+
+/// 无锁只读 `WAL` 存活占用的轻量原子句柄 (供指标采集免锁读取).
+#[derive(Debug, Clone)]
+pub struct WalMetricsHandle(Arc<WalLiveMetrics>);
+
+impl WalMetricsHandle {
+    pub fn total_wal_bytes(&self) -> u64 {
+        self.0.total_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn wal_file_count(&self) -> usize {
+        self.0.file_count.load(Ordering::Relaxed)
+    }
+}
+
 /// `WAL` 管理器 (不持有目录 `LOCK`, 不私自分配全局文件号).
 pub struct WALManager {
     fs: Arc<dyn FileSystem>,
@@ -105,6 +125,7 @@ pub struct WALManager {
     dir_needs_sync: bool,
     encode_buf: Vec<u8>,
     stats: Option<Arc<Statistics>>,
+    live_metrics: Arc<WalLiveMetrics>,
 }
 
 impl WALManager {
@@ -130,7 +151,7 @@ impl WALManager {
             wf.allocate(config.preallocate_size)?;
         }
 
-        Ok(Self {
+        let mgr = Self {
             fs,
             dir: dir.to_path_buf(),
             config,
@@ -142,7 +163,10 @@ impl WALManager {
             dir_needs_sync: true,
             encode_buf: Vec::with_capacity(4096),
             stats,
-        })
+            live_metrics: Arc::new(WalLiveMetrics::default()),
+        };
+        mgr.sync_live_metrics();
+        Ok(mgr)
     }
 
     /// 将多条操作编码为单条 `BatchRecord` 写入 `WAL`.
@@ -193,6 +217,7 @@ impl WALManager {
 
         let active_bytes = self.writer.total_bytes_written();
         let total_wal_bytes = self.archived_bytes.saturating_add(active_bytes);
+        self.sync_live_metrics();
         let needs_rotate = self.config.max_wal_size > 0 && active_bytes >= self.config.max_wal_size;
         let exceeds_total_wal_limit =
             self.config.max_total_wal_size > 0 && total_wal_bytes >= self.config.max_total_wal_size;
@@ -282,6 +307,7 @@ impl WALManager {
         });
         self.archived_bytes = self.archived_bytes.saturating_add(old_written);
         self.active_file_number = new_file_number;
+        self.sync_live_metrics();
         Ok(())
     }
 
@@ -301,6 +327,7 @@ impl WALManager {
             }
         }
         self.archived = retained;
+        self.sync_live_metrics();
         obsolete
     }
 
@@ -335,6 +362,23 @@ impl WALManager {
     pub fn total_wal_bytes(&self) -> u64 {
         self.archived_bytes
             .saturating_add(self.writer.total_bytes_written())
+    }
+
+    pub fn wal_file_count(&self) -> usize {
+        self.archived.len() + 1
+    }
+
+    pub fn metrics_handle(&self) -> WalMetricsHandle {
+        WalMetricsHandle(Arc::clone(&self.live_metrics))
+    }
+
+    fn sync_live_metrics(&self) {
+        self.live_metrics
+            .total_bytes
+            .store(self.total_wal_bytes(), Ordering::Relaxed);
+        self.live_metrics
+            .file_count
+            .store(self.wal_file_count(), Ordering::Relaxed);
     }
 
     pub fn archived_wals(&self) -> &[WalFileMeta] {
@@ -540,5 +584,63 @@ mod tests {
         assert_eq!(iter.next_batch().unwrap().unwrap().file_number, 1);
         assert_eq!(iter.next_batch().unwrap().unwrap().file_number, 2);
         assert!(iter.next_batch().unwrap().is_none());
+    }
+
+    #[test]
+    fn wal_metrics_handle_tracks_open_append_rotate_and_obsolete() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = Arc::new(PosixFs::new());
+        let cfg = WalConfig {
+            max_wal_size: 40,
+            max_total_wal_size: 1024,
+            preallocate_size: 0,
+            sync_on_write: false,
+        };
+
+        // 先写入 1 个历史 WAL 并关闭, 验证 reopen 时即包含归档文件与当前活跃文件
+        let mut mgr1 = WALManager::open(fs.clone(), dir.path(), 1, cfg, None).unwrap();
+        let out1 = mgr1.append_batch(1, &put_op(b"k1"), true).unwrap();
+        mgr1.close().unwrap();
+
+        let mut mgr2 = WALManager::open(fs.clone(), dir.path(), 2, cfg, None).unwrap();
+        let handle = mgr2.metrics_handle();
+        assert_eq!(handle.total_wal_bytes(), out1.bytes_written as u64);
+        assert_eq!(handle.wal_file_count(), 2);
+
+        let out2 = mgr2.append_batch(2, &put_op(b"k2"), false).unwrap();
+        let expected_after_app2 = (out1.bytes_written + out2.bytes_written) as u64;
+        assert_eq!(handle.total_wal_bytes(), expected_after_app2);
+        assert_eq!(handle.wal_file_count(), 2);
+
+        mgr2.rotate_with_sync(3, false).unwrap();
+        assert_eq!(handle.total_wal_bytes(), expected_after_app2);
+        assert_eq!(handle.wal_file_count(), 3);
+
+        let out3 = mgr2.append_batch(3, &put_op(b"k3"), false).unwrap();
+        let expected_after_app3 = expected_after_app2 + out3.bytes_written as u64;
+        assert_eq!(handle.total_wal_bytes(), expected_after_app3);
+        assert_eq!(handle.wal_file_count(), 3);
+
+        let taken = mgr2.take_obsolete(2);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(
+            handle.total_wal_bytes(),
+            (out2.bytes_written + out3.bytes_written) as u64
+        );
+        assert_eq!(handle.wal_file_count(), 2);
+
+        let removed = mgr2.purge_obsolete(3).unwrap();
+        assert_eq!(removed, vec![2]);
+        assert_eq!(handle.total_wal_bytes(), out3.bytes_written as u64);
+        assert_eq!(handle.wal_file_count(), 1);
+
+        let disk_files = scan_wal_files(fs.as_ref(), dir.path()).unwrap();
+        let disk_bytes: u64 = disk_files
+            .iter()
+            .filter(|m| m.file_number >= 2)
+            .map(|m| m.file_size)
+            .sum();
+        assert_eq!(handle.total_wal_bytes(), disk_bytes);
+        mgr2.close().unwrap();
     }
 }

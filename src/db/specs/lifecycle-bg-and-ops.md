@@ -5,7 +5,7 @@
 ## 1. 打开恢复, 目录锁与后台故障降级
 
 - **独占目录锁**: `DB::open` / `open_cf` 通过 `fs.lock_exclusive(&dir.join("LOCK"))` 持有排他锁, 即使 `use_wal = false` 也阻止多进程并发打开同一数据目录.
-- **启动恢复**: 若目录不存在且 `create_if_missing = true`, 调用 `VersionSet::create_new` 初始化默认 CF (`cf_id = 0`, `"default"`); 若存在且 `error_if_exists = true` 返回 `Error::InvalidState`. 否则调用 `VersionSet::recover`; 若扫描到历史 `WAL`, 调用 `VersionSet::advance_next_file_number(max_wal + 1)` 防止文件号回卷复用, 再经 `WalRecoveryIter::open(fs, dir, version_set.min_log_number())` 按目标列族最小未刷 `WAL` 编号与已刷盘序列号水位双重过滤重放未持久化批 (保障已刷盘且被 `CompactionFilter` 删除的键重启后绝不复活) 并推进已提交序列号与新活跃 `WAL`.
+- **启动恢复**: 若目录不存在且 `create_if_missing = true`, 调用 `VersionSet::create_new` 初始化默认 CF (`cf_id = 0`, `"default"`); 若存在且 `error_if_exists = true` 返回 `Error::InvalidState`. 否则调用 `VersionSet::recover`; 若扫描到历史 `WAL`, 调用 `VersionSet::advance_next_file_number(max_wal + 1)` 防止文件号回卷复用, 再经 `WalRecoveryIter::open(fs, dir, version_set.min_log_number())` 按目标列族最小未刷 `WAL` 编号与已刷盘序列号水位双重过滤重放未持久化批 (保障已刷盘且被 `CompactionFilter` 删除的键重启后绝不复活) 并推进已提交序列号与新活跃 `WAL`, 并在打开 `WALManager` 后立即调用 `purge_obsolete(min_log)` 清理 `< min_log` 的历史孤儿 `WAL`.
 - **`BackgroundError` 只读降级**: 后台 Flush 或 Compaction 遭遇任何不可恢复 I/O 或损坏错误时, `DB` 锁定首个错误进入只读故障态, 唤醒所有 `WriteStall` 阻塞写线程并拒绝后续前台写入 (`Error::BackgroundError`), 已持久化及内存数据仍可安全只读.
 
 ## 2. 事件驱动后台 Flush 与 Compaction
@@ -29,7 +29,7 @@ flowchart LR
 ## 3. 列族管理, Checkpoint 与外部 SST 导入
 
 - **ColumnFamily 生命周期**: `create_column_family` 分配 `cf_id` 并持久化 `VersionEdit`; `drop_column_family` (禁止删除 `"default"`) 持久化删除标记, 拒绝新读写并安装空 `Version` `SuperVersion`, 物理 SST 清理延迟至在途 `SuperVersion` 释放后执行.
-- **`Checkpoint::create`**: 刷盘当前 `WAL` 并持有文件删除保护窗口防止硬链接期间旧 SST 被删, 硬链接全部存活 SST, 复制当前 `MANIFEST` 与活跃 `WAL`, 写入 `CURRENT` 并 `sync_dir`, 生成完全独立可打开的数据库副本.
+- **`Checkpoint::create`**: 刷盘当前 `WAL` 并持有文件删除保护窗口防止硬链接期间旧 SST 与旧 `WAL` 被删 (窗口释放时同步补扫过期 SST 与 `< min_log` 过期 `WAL`), 硬链接全部存活 SST, 复制当前 `MANIFEST` 与活跃 `WAL`, 写入 `CURRENT` 并 `sync_dir`, 生成完全独立可打开的数据库副本.
 - **`ingest_external_file`**: 校验外部 SST 合法性; 若键范围与活跃/冻结 `MemTable` 重叠且 `allow_blocking_flush = true` 先触发同步 Flush (否则报错); 硬链接 (跨文件系统时回退复制+重命名) 为新 `<file_number:06>.sst`, 经写入管线独占屏障串行分配 `global_seqno`, 选择无重叠最深层 (或 L0) 提交 `VersionEdit` 并原子安装 `SuperVersion`.
 - **`delete_files_in_range_cf`**: 按半开区间 `[begin_key, end_key)` 扫描 `L1+` 层级, 按 `version_set -> compacting_files -> cf.state` 锁序原子卸载未在压实, 不含 `RangeTombstone` 且完全落入区间的 `SSTable`, 更新 `SuperVersion` 并经 `FileLifecycle::try_gc` 延迟物理删盘 (保留在途 `DBIterator` 读安全, 不保证既有 `Snapshot` 对已卸载区间的后续可见性).
-- **`DB::storage_metrics`**: 无锁/轻锁采集各存活列族的 `SuperVersion` 层级 SST 文件数与字节数, 近似键数 (`estimate_num_keys`), 活跃/冻结 `MemTable` 字节, `pending_compaction_bytes`, `live_super_versions`, 以及全局 `latest_sequence`, 活跃 `Snapshot` 数, 后台运行中与累计 `flush_count`/`compaction_count` 及 `has_background_error`.
+- **`DB::storage_metrics`**: 无锁/轻锁采集各存活列族的 `SuperVersion` 层级 SST 文件数与字节数, 近似键数 (`estimate_num_keys`), 活跃/冻结 `MemTable` 字节, `pending_compaction_bytes`, `live_super_versions`, 以及全局 `latest_sequence`, 活跃 `Snapshot` 数, 后台运行中与累计 `flush_count`/`compaction_count`, `has_background_error` 与无锁读取的当前存活 `total_wal_bytes`/`wal_file_count`.

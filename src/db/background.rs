@@ -317,21 +317,7 @@ fn flush_imm_to_sst(
         },
     )?;
     db.statistics.flush_count.fetch_add(1, Ordering::Relaxed);
-
-    if !db.file_lifecycle.is_deletions_disabled() {
-        let obsolete_wals = {
-            let mut wal_guard = db.wal.lock();
-            wal_guard
-                .as_mut()
-                .map(|wal| wal.take_obsolete(min_log))
-                .unwrap_or_default()
-        };
-        for meta in obsolete_wals {
-            if db.fs.exists(&meta.path) {
-                let _ = db.fs.remove_file(&meta.path);
-            }
-        }
-    }
+    db.purge_obsolete_wals_if_enabled(min_log);
     Ok(has_more_imm)
 }
 

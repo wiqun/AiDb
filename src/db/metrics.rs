@@ -40,6 +40,8 @@ pub struct StorageMetrics {
     pub compaction_count: u64,
     pub has_background_error: bool,
     pub total_sst_bytes: u64,
+    pub total_wal_bytes: u64,
+    pub wal_file_count: usize,
     pub column_families: Vec<CfMetrics>,
 }
 
@@ -63,6 +65,10 @@ pub(crate) fn collect_storage_metrics(inner: &DbInner) -> StorageMetrics {
         .lock()
         .as_ref()
         .map_or((0, 0), |s| s.running_counts());
+    let (total_wal_bytes, wal_file_count) = inner
+        .wal_metrics
+        .as_ref()
+        .map_or((0, 0), |m| (m.total_wal_bytes(), m.wal_file_count()));
 
     StorageMetrics {
         latest_sequence: inner.committed_seq.load(Ordering::Acquire),
@@ -73,6 +79,8 @@ pub(crate) fn collect_storage_metrics(inner: &DbInner) -> StorageMetrics {
         compaction_count: inner.statistics.compaction_count.load(Ordering::Relaxed),
         has_background_error: inner.has_bg_error(),
         total_sst_bytes,
+        total_wal_bytes,
+        wal_file_count,
         column_families,
     }
 }

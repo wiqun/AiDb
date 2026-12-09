@@ -258,6 +258,8 @@ impl Drop for FileDeletionGuard {
             self.db
                 .file_lifecycle
                 .try_gc(&self.db.version_set, &self.db.cf_registry);
+            let min_log = self.db.version_set.lock().min_log_number();
+            self.db.purge_obsolete_wals_if_enabled(min_log);
         }
     }
 }

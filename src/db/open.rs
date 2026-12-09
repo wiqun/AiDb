@@ -129,13 +129,15 @@ pub(crate) fn open_db(
             preallocate_size: 0,
             sync_on_write: false,
         };
-        Some(WALManager::open(
+        let mut mgr = WALManager::open(
             Arc::clone(&fs),
             &dir,
             new_wal_num,
             wal_cfg,
             Some(Arc::clone(&stats)),
-        )?)
+        )?;
+        mgr.purge_obsolete(min_log)?;
+        Some(mgr)
     } else {
         None
     };
@@ -146,6 +148,8 @@ pub(crate) fn open_db(
         .table_cache
         .or_else(|| Some(Arc::new(TableCache::new(opts.max_open_files))));
     let table_cache_ns = table_cache.as_ref().map_or(0, |c| c.new_namespace_id());
+
+    let wal_metrics = wal_mgr.as_ref().map(WALManager::metrics_handle);
 
     let cf_registry = crate::db::cf_registry::ColumnFamilyRegistry::new(cfs_map, cf_names)?;
     let next_file_number = vs.next_file_number_handle();
@@ -173,6 +177,7 @@ pub(crate) fn open_db(
         next_file_number,
         version_set: Mutex::new(vs),
         wal: Mutex::new(wal_mgr),
+        wal_metrics,
         cf_registry,
         committed_seq: Arc::new(AtomicU64::new(max_seq)),
         next_seq: AtomicU64::new(max_seq + 1),

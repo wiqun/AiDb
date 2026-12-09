@@ -24,3 +24,4 @@ cargo test wal::
 | `[W] `FaultFs` 末文件 torn write 与零尾自愈` | 利用 `FaultFs::FailAfterBytes { partial_write: true }` 制造末文件残损及预分配零尾, 随后恢复并继续追加 | `WalRecoveryIter` 自动截断自愈并记录 `truncated_tail`, 随后 `WALManager` 打开新文件可正常写入与再次恢复 |
 | `[W] 非末文件截断与中间坏块硬拦截` | 1) 在非最后一个 `WAL` 文件尾部截断; 2) 在任意 `WAL` 中间偏移注入 `InjectReadCorruption` | 两类场景均立即返回 `Err(Error::Corruption(_))`, 绝不静默跳过 |
 | `[W] `FaultFs` 断电回滚恢复` | 开启 `DropUnsyncedOnCrash`, 第一批 `sync=true`, 第二批 `sync=false`, 触发 `simulate_crash()` 后恢复 | 已 `sync` 批完整恢复, 未 `sync` 批安全丢失且不触发损坏错误 |
+| `[W] `WalMetricsHandle` 无锁观测存活占用` | 打开含历史 `WAL` 的目录, 获取 `metrics_handle()` 后依次追加, 轮转, `take_obsolete` 与 `purge_obsolete` | `total_wal_bytes()` 与 `wal_file_count()` 在每步后与磁盘存活 `WAL` 字节和文件数严格一致 |
