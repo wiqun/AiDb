@@ -768,3 +768,69 @@ fn prefix_bloom_skips_unrelated_l0_sst_and_preserves_range_tombstones() {
     assert!(pinned[1].is_none());
     assert_eq!(pinned[2].as_deref(), Some(b"20".as_slice()));
 }
+
+#[test]
+fn db_op_counts_and_durations_cover_all_write_and_read_primitives() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = open_test_db(dir.path());
+    let cf = db
+        .create_column_family("extra", test_cf_opts())
+        .expect("create extra cf");
+    let wo = WriteOptions::default();
+    let ro = ReadOptions::default();
+
+    let before = db.statistics().snapshot();
+
+    // 写入原语: default CF 与指定 CF 各执行 1 次
+    db.put(&wo, b"k1", b"v1").expect("put");
+    db.put_cf(&wo, &cf, b"k1", b"v1").expect("put_cf");
+    db.merge(&wo, b"k1", b"m1").expect("merge");
+    db.merge_cf(&wo, &cf, b"k1", b"m1").expect("merge_cf");
+    db.delete(&wo, b"k1").expect("delete");
+    db.delete_cf(&wo, &cf, b"k1").expect("delete_cf");
+    db.delete_range(&wo, b"a", b"z").expect("delete_range");
+    db.delete_range_cf(&wo, &cf, b"a", b"z")
+        .expect("delete_range_cf");
+
+    let mut wb = crate::WriteBatch::new();
+    wb.put(b"kb", b"vb");
+    db.write(&wo, wb).expect("write_batch");
+
+    // 读取与快照原语
+    let _ = db.get(&ro, b"kb").expect("get");
+    let _ = db.multi_get(&ro, &[b"kb", b"missing"]).expect("multi_get");
+    let _ = db.key_exists(&ro, b"kb").expect("key_exists");
+    let snap = db.snapshot();
+    let _ = snap.get(&ro, b"kb").expect("snap.get");
+    let _ = snap.get_pinned(&ro, b"kb").expect("snap.get_pinned");
+    let _it = db.iter(ro.clone()).expect("iter");
+    let _snap_it = snap.iter(ro).expect("snap.iter");
+
+    let after = db.statistics().snapshot();
+
+    // 新库首次调用 (count == 0) 必命中 (count & 63) == 0 采样, 之后第 2 次不采样
+    for (op, expected_count, expected_samples) in [
+        (DbOp::Put, 2, 1),
+        (DbOp::Merge, 2, 1),
+        (DbOp::Delete, 2, 1),
+        (DbOp::DeleteRange, 2, 1),
+        (DbOp::WriteBatch, 1, 1),
+        (DbOp::Get, 3, 1),
+        (DbOp::MultiGet, 1, 1),
+        (DbOp::KeyExists, 1, 1),
+        (DbOp::Snapshot, 1, 1),
+        (DbOp::Iter, 2, 1),
+    ] {
+        let idx = op as usize;
+        assert_eq!(
+            after.op_counts[idx] - before.op_counts[idx],
+            expected_count,
+            "op_counts delta mismatch for {op:?}"
+        );
+        assert_eq!(
+            after.op_durations[idx].count - before.op_durations[idx].count,
+            expected_samples,
+            "op_durations sample count mismatch for {op:?}"
+        );
+    }
+}
