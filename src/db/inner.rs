@@ -26,7 +26,7 @@ use crate::db::write_thread::WriteThread;
 use crate::manifest::{DEFAULT_CF_ID, DEFAULT_CF_NAME, VersionSet};
 use crate::memtable::MemTable;
 use crate::sstable::SstReaderCache;
-use crate::wal::{BatchOp, WALManager};
+use crate::wal::{BatchOp, WALManager, WalMetricsHandle};
 
 pub(super) const PARALLEL_MEMTABLE_MIN_OPS: usize = 16;
 
@@ -59,6 +59,7 @@ pub(crate) struct DbInner {
     pub next_file_number: Arc<AtomicU64>,
     pub version_set: Mutex<VersionSet>,
     pub wal: Mutex<Option<WALManager>>,
+    pub wal_metrics: Option<WalMetricsHandle>,
     pub(crate) cf_registry: ColumnFamilyRegistry,
     pub committed_seq: Arc<AtomicU64>,
     pub next_seq: AtomicU64,
@@ -164,6 +165,28 @@ impl DbInner {
     pub(crate) fn try_gc(&self) {
         self.file_lifecycle
             .try_gc(&self.version_set, &self.cf_registry);
+    }
+
+    /// 在未禁用文件删除时摘除并清理编号 `< min_log` 的已归档 `WAL` 文件.
+    pub(crate) fn purge_obsolete_wals_if_enabled(&self, min_log: u64) {
+        if self.file_lifecycle.is_deletions_disabled() {
+            return;
+        }
+        let obsolete_wals = {
+            let mut wal_guard = self.wal.lock();
+            if self.file_lifecycle.is_deletions_disabled() {
+                return;
+            }
+            wal_guard
+                .as_mut()
+                .map(|wal| wal.take_obsolete(min_log))
+                .unwrap_or_default()
+        };
+        for meta in obsolete_wals {
+            if self.fs.exists(&meta.path) {
+                let _ = self.fs.remove_file(&meta.path);
+            }
+        }
     }
 
     pub fn schedule_flush(&self, cf_id: u32) {

@@ -831,3 +831,44 @@ fn db_storage_metrics_reports_levels_memtables_snapshots_and_bg_counts() {
     assert_eq!(snap_stats.flush_count, m3.flush_count);
     assert_eq!(snap_stats.compaction_count, m3.compaction_count);
 }
+
+#[test]
+fn db_storage_metrics_wal_bytes_grows_reclaims_and_zero_when_disabled() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut opts = DbOptions::for_testing();
+    opts.max_wal_size = 512;
+    let db = DB::open(dir.path(), opts).expect("open db");
+    let wo = WriteOptions::default();
+
+    for i in 0..24u32 {
+        db.put(&wo, format!("wk_{i:02}").as_bytes(), &[b'v'; 128])
+            .expect("put");
+    }
+
+    let m1 = db.storage_metrics();
+    let wal_files1 =
+        crate::wal::scan_wal_files(&crate::common::PosixFs::new(), dir.path()).expect("scan wal");
+    let disk_bytes1: u64 = wal_files1.iter().map(|f| f.file_size).sum();
+    assert!(m1.wal_file_count >= 2);
+    assert_eq!(m1.wal_file_count, wal_files1.len());
+    assert_eq!(m1.total_wal_bytes, disk_bytes1);
+    assert!(m1.total_wal_bytes > 512);
+
+    db.flush().expect("flush");
+    let m2 = db.storage_metrics();
+    let wal_files2 = crate::wal::scan_wal_files(&crate::common::PosixFs::new(), dir.path())
+        .expect("scan wal after flush");
+    let disk_bytes2: u64 = wal_files2.iter().map(|f| f.file_size).sum();
+    assert_eq!(m2.wal_file_count, 1);
+    assert_eq!(wal_files2.len(), 1);
+    assert_eq!(m2.total_wal_bytes, disk_bytes2);
+
+    let dir_no_wal = TempDir::new().expect("tempdir no wal");
+    let mut no_wal_opts = DbOptions::for_testing();
+    no_wal_opts.use_wal = false;
+    let db_no_wal = DB::open(dir_no_wal.path(), no_wal_opts).expect("open no wal");
+    db_no_wal.put(&wo, b"k", b"v").expect("put no wal");
+    let m_no_wal = db_no_wal.storage_metrics();
+    assert_eq!(m_no_wal.total_wal_bytes, 0);
+    assert_eq!(m_no_wal.wal_file_count, 0);
+}

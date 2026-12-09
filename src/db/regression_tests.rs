@@ -834,3 +834,66 @@ fn db_op_counts_and_durations_cover_all_write_and_read_primitives() {
         );
     }
 }
+
+/// `[Regression]`: `Checkpoint` / `FileDeletionGuard` 释放后应立即补扫延迟回收的过期 `WAL`.
+#[test]
+fn file_deletion_guard_drop_purges_deferred_obsolete_wals() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut opts = test_db_opts();
+    opts.max_wal_size = 512;
+    let db = DB::open(dir.path(), opts).expect("open db");
+    let wo = WriteOptions::default();
+
+    for i in 0..20u32 {
+        db.put(&wo, format!("guard_k_{i:02}").as_bytes(), &[b'x'; 128])
+            .expect("put");
+    }
+
+    let guard = db.inner().disable_file_deletions();
+    db.flush().expect("flush under guard");
+
+    let fs = crate::common::PosixFs::new();
+    let during = crate::wal::scan_wal_files(&fs, dir.path()).expect("scan during guard");
+    assert!(
+        during.len() >= 2,
+        "expected archived WALs retained during guard"
+    );
+    assert!(db.storage_metrics().wal_file_count >= 2);
+
+    drop(guard);
+
+    let after = crate::wal::scan_wal_files(&fs, dir.path()).expect("scan after guard drop");
+    let disk_bytes: u64 = after.iter().map(|m| m.file_size).sum();
+    assert_eq!(after.len(), 1);
+    let m = db.storage_metrics();
+    assert_eq!(m.wal_file_count, 1);
+    assert_eq!(m.total_wal_bytes, disk_bytes);
+}
+
+/// `[Regression]`: 重启 `DB::open` 应立即清理编号 `< min_log_number` 的历史孤儿 `WAL`.
+#[test]
+fn open_db_purges_obsolete_wals_below_min_log() {
+    let dir = TempDir::new().expect("tempdir");
+    let wo = WriteOptions::default();
+    {
+        let db = DB::open(dir.path(), test_db_opts()).expect("open 1");
+        db.put(&wo, b"k1", b"v1").expect("put");
+        db.flush().expect("flush");
+    }
+
+    // 注入一个编号低于 min_log (000001) 的非空历史 WAL 模拟崩溃遗留
+    let orphan_wal = crate::wal::wal_path(dir.path(), 1);
+    std::fs::write(&orphan_wal, b"stale_wal_payload").expect("write orphan wal");
+    assert!(orphan_wal.exists());
+
+    let db2 = DB::open(dir.path(), test_db_opts()).expect("open 2");
+    assert!(
+        !orphan_wal.exists(),
+        "orphan WAL < min_log should be purged on open"
+    );
+    let remaining = crate::wal::scan_wal_files(&crate::common::PosixFs::new(), dir.path())
+        .expect("scan remaining wals");
+    let m = db2.storage_metrics();
+    assert_eq!(m.wal_file_count, remaining.len());
+    assert_eq!(m.total_wal_bytes, 0);
+}
