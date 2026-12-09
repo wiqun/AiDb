@@ -414,14 +414,17 @@ impl DB {
         let start = self.begin_op_sample(DbOp::MultiGet);
         let seq = self.inner.committed_seq.load(Ordering::Acquire);
         let env = self.inner.sst_env();
-        let out = self.inner.cf_registry.with_live_sv(cf.id(), |sv| -> Result<_> {
-            let mut out = Vec::with_capacity(keys.len());
-            for &k in keys {
-                let v = lookup_in_super_version(sv, &env, opts, k, seq)?.map(PinnableSlice);
-                out.push(v);
-            }
-            Ok(out)
-        })??;
+        let out = self
+            .inner
+            .cf_registry
+            .with_live_sv(cf.id(), |sv| -> Result<_> {
+                let mut out = Vec::with_capacity(keys.len());
+                for &k in keys {
+                    let v = lookup_in_super_version(sv, &env, opts, k, seq)?.map(PinnableSlice);
+                    out.push(v);
+                }
+                Ok(out)
+            })??;
         self.finish_op_sample(DbOp::MultiGet, start);
         Ok(out)
     }
