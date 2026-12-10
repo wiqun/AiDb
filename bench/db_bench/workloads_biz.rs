@@ -13,8 +13,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use crate::metrics::{
-    LatencyRecorder, WorkloadSummary, build_summary, dir_size_bytes, format_key,
-    make_compressible_value,
+    LatencyRecorder, ValuePool, WorkloadSummary, build_summary, dir_size_bytes, format_key,
 };
 use crate::options::BenchConfig;
 
@@ -239,7 +238,8 @@ pub fn run_bulk_ingest(
     cfg: &BenchConfig,
 ) -> Result<WorkloadSummary, String> {
     let sst_path = cfg.db_path.join("bulk_ingest_tmp.sst");
-    let val = make_compressible_value(cfg.seed ^ 0x424B, cfg.value_size, cfg.compression_ratio);
+    let pool = ValuePool::new(cfg.seed ^ 0x424B, cfg.value_size, cfg.compression_ratio);
+    let mut val_cursor = pool.initial_cursor(0);
     let opts = SSTableBuilderOptions {
         block_size: cfg.block_size,
         compression: cfg.compression,
@@ -252,7 +252,7 @@ pub fn run_bulk_ingest(
     let mut w = SstFileWriter::open(&PosixFs, &sst_path, opts)
         .map_err(|e| format!("bulkingest open sst writer: {e}"))?;
     for i in 0..cfg.num {
-        w.put(&format_key(i, cfg.key_size), &val)
+        w.put(&format_key(i, cfg.key_size), pool.slice(&mut val_cursor))
             .map_err(|e| format!("bulkingest put: {e}"))?;
     }
     w.finish().map_err(|e| format!("bulkingest finish: {e}"))?;

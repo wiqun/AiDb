@@ -76,7 +76,8 @@ class SubprocessExecutor:
                 raise RuntimeError(
                     f"db_bench failed ({proc.returncode}): {proc.stderr.strip() or proc.stdout[-300:]}"
                 )
-            return self._adapter.parse_output(proc.stdout, json_path)
+            output = f"{proc.stdout}\n{proc.stderr}" if proc.stderr else proc.stdout
+            return self._adapter.parse_output(output, json_path)
 
 
 class BenchPipeline:
@@ -143,27 +144,43 @@ class BenchPipeline:
                 self._db_dir.mkdir(parents=True, exist_ok=True)
                 use_existing = skip_seed
                 if not skip_seed and spec.seed_benchmarks:
+                    seed_base = {k: v for k, v in spec.params.items() if k != "duration"}
                     self._exec.run(
                         benchmarks=spec.seed_benchmarks,
                         db_dir=self._db_dir,
-                        params={**spec.params, **spec.seed_params},
+                        params={**seed_base, **spec.seed_params},
                         use_existing_db=False,
                     )
                     use_existing = True
-                warmup_info = self._run_warmup(spec, skip_warmup)
-                measured = self._exec.run(
-                    benchmarks=spec.benchmarks,
-                    db_dir=self._db_dir,
-                    params=spec.params,
-                    use_existing_db=use_existing or bool(spec.seed_benchmarks),
-                )
+                if not skip_warmup and spec.warmup_mode == "in_process":
+                    warm_bms = spec.warmup_benchmarks or ["readtocache"]
+                    warmup_info = {"mode": "in_process", "windows": len(warm_bms), "converged": True}
+                    measured = self._exec.run(
+                        benchmarks=[*warm_bms, *spec.benchmarks],
+                        db_dir=self._db_dir,
+                        params=spec.params,
+                        use_existing_db=use_existing or bool(spec.seed_benchmarks),
+                    )
+                    all_w = measured.get("workloads", [])
+                    target_names = set(spec.benchmarks)
+                    filtered = [w for w in all_w if w.get("name") in target_names][-len(spec.benchmarks) :]
+                    workloads = filtered or all_w[-len(spec.benchmarks) :]
+                else:
+                    warmup_info = self._run_warmup(spec, skip_warmup)
+                    measured = self._exec.run(
+                        benchmarks=spec.benchmarks,
+                        db_dir=self._db_dir,
+                        params=spec.params,
+                        use_existing_db=use_existing or bool(spec.seed_benchmarks),
+                    )
+                    workloads = measured.get("workloads", [])
                 if measured.get("alignment_notes") and not notes:
                     notes = list(measured["alignment_notes"])
                 results.append({
                     "id": spec.id,
                     "display_name": spec.display_name,
                     "warmup": warmup_info,
-                    "workloads": measured.get("workloads", []),
+                    "workloads": workloads,
                     "stats_snapshot": measured.get("stats_snapshot", {}),
                 })
         finally:

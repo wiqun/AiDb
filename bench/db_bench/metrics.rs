@@ -62,22 +62,58 @@ pub fn format_key(idx: u64, key_size: usize) -> Vec<u8> {
     buf
 }
 
-pub fn make_compressible_value(seed: u64, len: usize, compression_ratio: f64) -> Vec<u8> {
-    if len == 0 {
-        return Vec::new();
+pub struct ValuePool {
+    data: Vec<u8>,
+    value_size: usize,
+}
+
+impl ValuePool {
+    pub fn new(seed: u64, value_size: usize, compression_ratio: f64) -> Self {
+        if value_size == 0 {
+            return Self {
+                data: Vec::new(),
+                value_size: 0,
+            };
+        }
+        let pool_size = (1024 * 1024).max(value_size * 4);
+        let ratio = compression_ratio.clamp(0.0, 1.0);
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut data = Vec::with_capacity(pool_size + 100);
+        while data.len() < pool_size {
+            let mut piece = [b'A'; 100];
+            if ratio > 0.0 {
+                let raw = ((100.0 * ratio).round() as usize).clamp(1, 100);
+                for b in &mut piece[..raw] {
+                    *b = rng.random();
+                }
+                for idx in raw..100 {
+                    piece[idx] = piece[idx % raw];
+                }
+            }
+            data.extend_from_slice(&piece);
+        }
+        Self { data, value_size }
     }
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let mut out = vec![0u8; len];
-    let random_bytes = ((len as f64) * compression_ratio).round() as usize;
-    let rand_len = random_bytes.min(len);
-    for b in &mut out[..rand_len] {
-        *b = rng.random();
+
+    pub fn initial_cursor(&self, tid: usize) -> usize {
+        if self.data.len() <= self.value_size {
+            0
+        } else {
+            tid.wrapping_mul(131_071) % (self.data.len() - self.value_size)
+        }
     }
-    let pattern = b"AiDbBenchCompressibleBlock012345";
-    for (idx, b) in out[rand_len..].iter_mut().enumerate() {
-        *b = pattern[idx % pattern.len()];
+
+    pub fn slice(&self, cursor: &mut usize) -> &[u8] {
+        if self.value_size == 0 {
+            return &[];
+        }
+        if *cursor + self.value_size > self.data.len() {
+            *cursor = 0;
+        }
+        let out = &self.data[*cursor..*cursor + self.value_size];
+        *cursor += self.value_size;
+        out
     }
-    out
 }
 
 pub fn dir_size_bytes(dir: &Path) -> u64 {

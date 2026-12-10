@@ -29,6 +29,7 @@ pub struct BenchConfig {
     pub bloom_bits: i32,
     pub level0_compaction_trigger: usize,
     pub target_file_size_base: u64,
+    pub level_compaction_dynamic_level_bytes: bool,
     pub max_background_flushes: usize,
     pub max_background_compactions: usize,
     pub sync: bool,
@@ -63,6 +64,7 @@ impl Default for BenchConfig {
             bloom_bits: 10,
             level0_compaction_trigger: 4,
             target_file_size_base: 64 * 1024 * 1024,
+            level_compaction_dynamic_level_bytes: true,
             max_background_flushes: 2,
             max_background_compactions: 4,
             sync: false,
@@ -164,6 +166,9 @@ fn apply_kv_flag(cfg: &mut BenchConfig, key: &str, val: &str) -> Result<(), Stri
                 .parse()
                 .map_err(|e| format!("target_file_size_base: {e}"))?
         }
+        "level_compaction_dynamic_level_bytes" => {
+            cfg.level_compaction_dynamic_level_bytes = parse_bool(val)?
+        }
         "max_background_flushes" => {
             cfg.max_background_flushes = val
                 .parse::<usize>()
@@ -218,7 +223,12 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<BenchConfig
             apply_kv_flag(&mut cfg, k, v)?;
         } else if matches!(
             body,
-            "use_existing_db" | "sync" | "disable_wal" | "histogram" | "statistics"
+            "use_existing_db"
+                | "sync"
+                | "disable_wal"
+                | "histogram"
+                | "statistics"
+                | "level_compaction_dynamic_level_bytes"
         ) {
             apply_kv_flag(&mut cfg, body, "true")?;
         } else {
@@ -248,6 +258,7 @@ pub fn open_bench_db(cfg: &BenchConfig) -> Result<(DB, Arc<Statistics>), String>
         bloom_false_positive_rate: bloom_bits_to_fp_rate(cfg.bloom_bits),
         level0_compaction_trigger: cfg.level0_compaction_trigger,
         target_file_size_base: cfg.target_file_size_base,
+        level_compaction_dynamic_level_bytes: cfg.level_compaction_dynamic_level_bytes,
         ..ColumnFamilyOptions::default()
     };
     let bc = if cfg.cache_size > 0 {
@@ -287,6 +298,11 @@ pub fn alignment_notes(cfg: &BenchConfig) -> Vec<String> {
             "background_threads: flushes={}, compactions={}",
             cfg.max_background_flushes, cfg.max_background_compactions
         ),
+        format!(
+            "dynamic_level_bytes={}",
+            cfg.level_compaction_dynamic_level_bytes
+        ),
+        "block_cache=sharded_3list_lru".to_string(),
     ];
     if cfg!(target_os = "macos") && cfg.sync {
         notes.push("macOS sync=true uses F_FULLFSYNC via std::fs::File::sync_data".to_string());

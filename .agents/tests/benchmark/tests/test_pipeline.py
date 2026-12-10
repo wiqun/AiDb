@@ -16,6 +16,7 @@ from runner.pipeline import BenchPipeline, ScenarioSpec, is_steady_converged  # 
 class FakeExecutor:
     def __init__(self, qps_seq: list[float], fail_on: str | None = None) -> None:
         self.calls: list[tuple[str, list[str], bool]] = []
+        self.params_log: list[dict[str, Any]] = []
         self._qps_seq = list(qps_seq)
         self._fail_on = fail_on
 
@@ -28,6 +29,7 @@ class FakeExecutor:
         use_existing_db: bool,
     ) -> dict[str, Any]:
         self.calls.append((benchmarks[0], benchmarks, use_existing_db))
+        self.params_log.append(dict(params))
         if self._fail_on and benchmarks[0] == self._fail_on:
             raise RuntimeError("boom")
         qps = self._qps_seq.pop(0) if self._qps_seq else 10_000.0
@@ -36,7 +38,7 @@ class FakeExecutor:
             "alignment_notes": [],
             "workloads": [
                 {
-                    "name": benchmarks[0],
+                    "name": bm,
                     "ops": 1000,
                     "ops_per_sec": qps,
                     "micros_per_op": 1_000_000.0 / qps,
@@ -45,6 +47,7 @@ class FakeExecutor:
                     "p99_us": 100.0,
                     "p999_us": 200.0,
                 }
+                for bm in benchmarks
             ],
             "stats_snapshot": {},
         }
@@ -92,6 +95,47 @@ class TestPipeline(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 pipe_err.run_scenarios([spec], skip_seed=False, skip_warmup=True)
             self.assertFalse(db_dir.exists())
+
+    def test_seed_excludes_duration_and_merges_seed_params(self) -> None:
+        spec = ScenarioSpec(
+            id="readwhilewriting",
+            display_name="[PG] 边写边读",
+            benchmarks=["readwhilewriting"],
+            seed_benchmarks=["fillseq", "flush"],
+            warmup_mode="none",
+            params={"num": 1000, "duration": 5, "threads": 4},
+            seed_params={"threads": 1},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = FakeExecutor([1000.0, 2000.0])
+            pipe = BenchPipeline(executor=ex, db_dir=Path(tmp) / "db", cleanup="auto")
+            pipe.run_scenarios([spec], skip_seed=False, skip_warmup=True)
+        self.assertEqual(len(ex.params_log), 2)
+        self.assertNotIn("duration", ex.params_log[0])
+        self.assertEqual(ex.params_log[0]["threads"], 1)
+        self.assertEqual(ex.params_log[1]["duration"], 5)
+        self.assertEqual(ex.params_log[1]["threads"], 4)
+
+    def test_in_process_warmup_runs_single_process_and_filters_target(self) -> None:
+        spec = ScenarioSpec(
+            id="readrandom",
+            display_name="[PG] 随机读",
+            benchmarks=["readrandom"],
+            seed_benchmarks=["fillseq", "flush"],
+            warmup_mode="in_process",
+            warmup_benchmarks=["readtocache"],
+            params={"num": 1000, "reads": 1000, "threads": 4},
+            seed_params={"threads": 1},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = FakeExecutor([50000.0, 200000.0])
+            pipe = BenchPipeline(executor=ex, db_dir=Path(tmp) / "db", cleanup="auto")
+            res = pipe.run_scenarios([spec], skip_seed=False, skip_warmup=False)
+        self.assertEqual(len(ex.calls), 2)
+        self.assertEqual(ex.calls[1][1], ["readtocache", "readrandom"])
+        sc = res["scenarios"][0]
+        self.assertEqual(sc["warmup"]["mode"], "in_process")
+        self.assertEqual([w["name"] for w in sc["workloads"]], ["readrandom"])
 
 
 if __name__ == "__main__":

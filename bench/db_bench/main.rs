@@ -19,7 +19,12 @@ fn run_single_benchmark(
 ) -> Result<Option<WorkloadSummary>, String> {
     let summary = match name {
         "fillseq" => Some(workloads_std::run_write_workload(
-            db, stats, cfg, "fillseq", false, 1,
+            db,
+            stats,
+            cfg,
+            "fillseq",
+            false,
+            cfg.batch_size,
         )),
         "fillrandom" => Some(workloads_std::run_write_workload(
             db,
@@ -27,15 +32,15 @@ fn run_single_benchmark(
             cfg,
             "fillrandom",
             true,
-            1,
+            cfg.batch_size,
         )),
         "fillbatch" => Some(workloads_std::run_write_workload(
             db,
             stats,
             cfg,
             "fillbatch",
-            true,
-            cfg.batch_size.max(16),
+            false,
+            1000,
         )),
         "overwrite" => Some(workloads_std::run_write_workload(
             db,
@@ -62,6 +67,7 @@ fn run_single_benchmark(
         "seekrandom" => Some(workloads_std::run_seek_random(db, stats, cfg)),
         "readwhilewriting" => Some(workloads_std::run_read_while_writing(db, stats, cfg)),
         "readrandomwriterandom" => Some(workloads_std::run_readrandom_writerandom(db, stats, cfg)),
+        "readtocache" => Some(workloads_std::run_read_to_cache(db, stats, cfg)),
         "scanhotget" => Some(workloads_biz::run_scan_hotget(db, stats, cfg)),
         "tombstonescan" => Some(workloads_biz::run_tombstone_scan(db, stats, cfg)),
         "hotmerge" => Some(workloads_biz::run_hot_merge(cfg)?),
