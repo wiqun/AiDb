@@ -9,14 +9,18 @@ threads = 1
 value_size = 256
 compression_type = "lz4"
 cache_size = 16777216
+max_background_jobs = 6
+level_compaction_dynamic_level_bytes = true
 
 [[scenarios]]
 id = "readrandom"
 display_name = "[PG] 随机点查冒烟"
 benchmarks = ["readrandom"]
-seed_benchmarks = ["fillrandom", "flush"]
-warmup_mode = "fixed"
-warmup_window_s = 1
+seed_benchmarks = ["fillseq", "flush"]
+warmup_mode = "in_process"
+warmup_benchmarks = ["readtocache"]
+[scenarios.seed_params]
+threads = 1
 [scenarios.params]
 num = 20000
 reads = 20000
@@ -25,3 +29,5 @@ value_size = 256
 compression_type = "lz4"
 cache_size = 16777216
 bloom_bits = 10
+max_background_jobs = 6
+level_compaction_dynamic_level_bytes = true

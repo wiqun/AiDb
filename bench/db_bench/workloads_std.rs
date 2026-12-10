@@ -9,8 +9,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use crate::metrics::{
-    LatencyRecorder, WorkloadSummary, build_summary, dir_size_bytes, format_key,
-    make_compressible_value,
+    LatencyRecorder, ValuePool, WorkloadSummary, build_summary, dir_size_bytes, format_key,
 };
 use crate::options::BenchConfig;
 
@@ -80,15 +79,25 @@ pub fn run_write_workload(
         disable_wal: cfg.disable_wal,
         ..Default::default()
     };
-    let val = make_compressible_value(cfg.seed ^ 0x5752, cfg.value_size, cfg.compression_ratio);
-    let per_thread = (cfg.num / cfg.threads as u64).max(1);
+    let pool = Arc::new(ValuePool::new(
+        cfg.seed ^ 0x5752,
+        cfg.value_size,
+        cfg.compression_ratio,
+    ));
+    let per_thread = cfg.num.max(1);
     let errors = Arc::new(AtomicU64::new(0));
-    let (db_c, cfg_c, err_c) = (Arc::clone(db), cfg.clone(), Arc::clone(&errors));
+    let (db_c, cfg_c, err_c, pool_c) = (
+        Arc::clone(db),
+        cfg.clone(),
+        Arc::clone(&errors),
+        Arc::clone(&pool),
+    );
     let before = stats.snapshot();
 
     let (rec, ops, elapsed) = spawn_workers(cfg.threads, move |tid| {
         let mut rng = ChaCha8Rng::seed_from_u64(cfg_c.seed ^ ((tid as u64 + 1) * 0x9E37));
         let mut cursor = tid as u64 * per_thread;
+        let mut val_cursor = pool_c.initial_cursor(tid);
         run_timed_or_counted(per_thread, cfg_c.duration_secs, tid, |_| {
             let mut wb = WriteBatch::with_capacity(batch_size);
             for _ in 0..batch_size {
@@ -99,7 +108,10 @@ pub fn run_write_workload(
                     cursor = cursor.wrapping_add(1);
                     cur
                 };
-                wb.put(&format_key(idx, cfg_c.key_size), &val);
+                wb.put(
+                    &format_key(idx, cfg_c.key_size),
+                    pool_c.slice(&mut val_cursor),
+                );
             }
             if db_c.write(&wo, wb).is_err() {
                 err_c.fetch_add(1, Ordering::Relaxed);
@@ -141,8 +153,7 @@ pub fn run_read_workload(
     missing: bool,
 ) -> WorkloadSummary {
     let ro = ReadOptions::default();
-    let reads = cfg.reads.unwrap_or(cfg.num);
-    let per_thread = (reads / cfg.threads as u64).max(1);
+    let per_thread = cfg.reads.unwrap_or(cfg.num).max(1);
     let errors = Arc::new(AtomicU64::new(0));
     let (db_c, cfg_c, err_c) = (Arc::clone(db), cfg.clone(), Arc::clone(&errors));
     let base = if missing {
@@ -191,8 +202,7 @@ pub fn run_read_workload(
 
 pub fn run_seek_random(db: &Arc<DB>, stats: &Statistics, cfg: &BenchConfig) -> WorkloadSummary {
     let ro = ReadOptions::default();
-    let reads = cfg.reads.unwrap_or(cfg.num);
-    let per_thread = (reads / cfg.threads as u64).max(1);
+    let per_thread = cfg.reads.unwrap_or(cfg.num).max(1);
     let (db_c, cfg_c) = (Arc::clone(db), cfg.clone());
     let before = stats.snapshot();
 
@@ -249,12 +259,16 @@ pub fn run_read_while_writing(
             disable_wal: cfg_w.disable_wal,
             ..Default::default()
         };
-        let val =
-            make_compressible_value(cfg_w.seed ^ 0xAA, cfg_w.value_size, cfg_w.compression_ratio);
+        let pool = ValuePool::new(cfg_w.seed ^ 0xAA, cfg_w.value_size, cfg_w.compression_ratio);
+        let mut val_cursor = pool.initial_cursor(0);
         let mut rng = ChaCha8Rng::seed_from_u64(cfg_w.seed ^ 0x7777);
         while !stop_w.load(Ordering::Relaxed) {
             let idx = rng.random_range(0..cfg_w.num.max(1));
-            let _ = db_w.put(&wo, &format_key(idx, cfg_w.key_size), &val);
+            let _ = db_w.put(
+                &wo,
+                &format_key(idx, cfg_w.key_size),
+                pool.slice(&mut val_cursor),
+            );
             bg_c.fetch_add(1, Ordering::Relaxed);
         }
     });
@@ -284,22 +298,31 @@ pub fn run_readrandom_writerandom(
         ..Default::default()
     };
     let ro = ReadOptions::default();
-    let val = make_compressible_value(cfg.seed ^ 0xBB, cfg.value_size, cfg.compression_ratio);
-    let total_ops = cfg.reads.unwrap_or(cfg.num);
-    let per_thread = (total_ops / cfg.threads as u64).max(1);
+    let pool = Arc::new(ValuePool::new(
+        cfg.seed ^ 0xBB,
+        cfg.value_size,
+        cfg.compression_ratio,
+    ));
+    let per_thread = cfg.reads.unwrap_or(cfg.num).max(1);
     let write_cnt = Arc::new(AtomicU64::new(0));
-    let (db_c, cfg_c, wc) = (Arc::clone(db), cfg.clone(), Arc::clone(&write_cnt));
+    let (db_c, cfg_c, wc, pool_c) = (
+        Arc::clone(db),
+        cfg.clone(),
+        Arc::clone(&write_cnt),
+        Arc::clone(&pool),
+    );
     let before = stats.snapshot();
 
     let (rec, ops, elapsed) = spawn_workers(cfg.threads, move |tid| {
         let mut rng = ChaCha8Rng::seed_from_u64(cfg_c.seed ^ 0x4D58 ^ ((tid as u64 + 1) * 0x9E37));
+        let mut val_cursor = pool_c.initial_cursor(tid);
         run_timed_or_counted(per_thread, cfg_c.duration_secs, tid, |_| {
             let idx = rng.random_range(0..cfg_c.num.max(1));
             let k = format_key(idx, cfg_c.key_size);
             if rng.random_range(0..100) < cfg_c.readwritepercent {
                 let _ = db_c.get(&ro, &k);
             } else {
-                let _ = db_c.put(&wo, &k, &val);
+                let _ = db_c.put(&wo, &k, pool_c.slice(&mut val_cursor));
                 wc.fetch_add(1, Ordering::Relaxed);
             }
             1
@@ -321,5 +344,42 @@ pub fn run_readrandom_writerandom(
         &before,
         &after,
         format!("threads={} read_pct={}%", cfg.threads, cfg.readwritepercent),
+    )
+}
+
+pub fn run_read_to_cache(db: &Arc<DB>, stats: &Statistics, cfg: &BenchConfig) -> WorkloadSummary {
+    let ro = ReadOptions {
+        fill_cache: true,
+        ..Default::default()
+    };
+    let limit = cfg.num.max(1);
+    let before = stats.snapshot();
+    let mut rec = LatencyRecorder::new();
+    let start = Instant::now();
+    let mut ops = 0u64;
+    if let Ok(mut it) = db.iter(ro) {
+        it.seek_to_first();
+        while ops < limit && it.valid() {
+            let t0 = Instant::now();
+            it.next();
+            rec.record_ns(t0.elapsed().as_nanos() as u64);
+            ops += 1;
+        }
+    }
+    let elapsed = start.elapsed();
+    let after = stats.snapshot();
+    let kv = (cfg.key_size + cfg.value_size) as u64;
+    build_summary(
+        "readtocache",
+        ops,
+        elapsed,
+        ops * kv,
+        0,
+        cfg.num * kv,
+        dir_size_bytes(&cfg.db_path),
+        &rec,
+        &before,
+        &after,
+        "threads=1 warmup".to_string(),
     )
 }
