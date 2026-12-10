@@ -21,6 +21,8 @@ mod write_thread;
 mod regression_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod write_perf_tests;
 
 pub use checkpoint_ingest::Checkpoint;
 pub use db_impl::DB;

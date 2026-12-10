@@ -139,6 +139,7 @@ impl DB {
         self.inner
             .file_lifecycle
             .commit_drop_cf(&self.inner.version_set, &cf_data)?;
+        self.inner.refresh_stall_fast_flag();
         self.inner.try_gc();
         Ok(())
     }
@@ -147,14 +148,10 @@ impl DB {
 
     pub fn put(&self, opts: &WriteOptions, key: &[u8], value: &[u8]) -> Result<()> {
         let approx_bytes = key.len() + value.len() + 16;
-        self.write_single_op(
+        self.write_payload_op(
             DbOp::Put,
             opts,
-            BatchOp::Put {
-                cf_id: DEFAULT_CF_ID,
-                key: Bytes::copy_from_slice(key),
-                value: Bytes::copy_from_slice(value),
-            },
+            WritePayload::single_put(DEFAULT_CF_ID, key, value),
             approx_bytes,
         )
     }
@@ -167,14 +164,10 @@ impl DB {
         value: &[u8],
     ) -> Result<()> {
         let approx_bytes = key.len() + value.len() + 16;
-        self.write_single_op(
+        self.write_payload_op(
             DbOp::Put,
             opts,
-            BatchOp::Put {
-                cf_id: cf.id(),
-                key: Bytes::copy_from_slice(key),
-                value: Bytes::copy_from_slice(value),
-            },
+            WritePayload::single_put(cf.id(), key, value),
             approx_bytes,
         )
     }
@@ -285,14 +278,19 @@ impl DB {
         batch_op: BatchOp,
         approx_bytes: usize,
     ) -> Result<()> {
-        let idx = op as usize;
-        let sample = (self.inner.statistics.op_counts[idx].load(Ordering::Relaxed) & 63) == 0;
-        let start = sample.then(Instant::now);
-        self.write_payload(opts, WritePayload::Single(batch_op), approx_bytes)?;
-        self.inner.statistics.op_counts[idx].fetch_add(1, Ordering::Relaxed);
-        if let Some(t0) = start {
-            self.inner.statistics.op_durations[idx].record(t0.elapsed().as_micros() as u64);
-        }
+        self.write_payload_op(op, opts, WritePayload::Single(batch_op), approx_bytes)
+    }
+
+    fn write_payload_op(
+        &self,
+        op: DbOp,
+        opts: &WriteOptions,
+        payload: WritePayload,
+        approx_bytes: usize,
+    ) -> Result<()> {
+        let start = self.begin_op_sample(op);
+        self.write_payload(opts, payload, approx_bytes)?;
+        self.finish_op_sample(op, start);
         Ok(())
     }
 
@@ -300,14 +298,11 @@ impl DB {
         if batch.is_empty() {
             return Ok(());
         }
-        let started = std::time::Instant::now();
+        let start = self.begin_op_sample(DbOp::WriteBatch);
         let approx_bytes = batch.approx_bytes();
-        let res = self.write_payload(opts, WritePayload::Batch(batch.into_ops()), approx_bytes);
+        let res = self.write_payload(opts, batch.into_payload(), approx_bytes);
         if res.is_ok() {
-            let elapsed_us = started.elapsed().as_micros() as u64;
-            self.inner.statistics.op_counts[DbOp::WriteBatch as usize]
-                .fetch_add(1, Ordering::Relaxed);
-            self.inner.statistics.op_durations[DbOp::WriteBatch as usize].record(elapsed_us);
+            self.finish_op_sample(DbOp::WriteBatch, start);
         }
         res
     }
@@ -318,18 +313,17 @@ impl DB {
         payload: WritePayload,
         approx_bytes: usize,
     ) -> Result<()> {
-        if let Some(err) = self.inner.get_bg_error() {
-            return Err(err);
-        }
         if payload.is_empty() {
             return Ok(());
         }
-        self.inner.write_stall.acquire_permission(
-            approx_bytes,
-            opts.no_slowdown,
-            || self.inner.sample_stall_pressure(),
-            || self.inner.get_bg_error(),
-        )?;
+        if !self.inner.can_bypass_write_stall() {
+            self.inner.write_stall.acquire_permission(
+                approx_bytes,
+                opts.no_slowdown,
+                || self.inner.sample_stall_pressure(),
+                || self.inner.get_bg_error(),
+            )?;
+        }
 
         self.inner.write_thread.submit_adaptive(
             payload,

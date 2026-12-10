@@ -1,0 +1,246 @@
+//! 写路径性能优化与回归白盒/集成接缝测试.
+
+use std::sync::Arc;
+
+use tempfile::TempDir;
+
+use crate::common::{
+    ColumnFamilyOptions, CompressionType, DbOptions, MergeOperator, MergeOutput, ReadOptions,
+    Result, WriteOptions,
+};
+use crate::db::{ColumnFamilyDescriptor, DB};
+use crate::manifest::DEFAULT_CF_NAME;
+
+struct AppendMerge;
+
+impl MergeOperator for AppendMerge {
+    fn name(&self) -> &'static str {
+        "append-merge"
+    }
+
+    fn full_merge(
+        &self,
+        _key: &[u8],
+        existing_value: Option<&[u8]>,
+        operands: &[&[u8]],
+    ) -> Result<MergeOutput> {
+        let mut out = existing_value.map_or_else(Vec::new, |v| v.to_vec());
+        for op in operands {
+            out.extend_from_slice(op);
+        }
+        Ok(MergeOutput::Put(out))
+    }
+}
+
+#[test]
+fn flush_dedups_overwritten_keys_respecting_snapshots_and_merge() {
+    // 1. 无快照高频覆写: 20 key 各覆写 50 次 (约 500 KiB) -> Flush 后必须去重为 20 条 (< 64 KiB)
+    let dir1 = TempDir::new().expect("tempdir1");
+    let mut cf1 = ColumnFamilyOptions::for_testing();
+    cf1.write_buffer_size = 4 * 1024 * 1024;
+    cf1.compression = CompressionType::None;
+    let db1 = DB::open_cf(
+        dir1.path(),
+        DbOptions::for_testing(),
+        vec![ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf1)],
+    )
+    .expect("open db1");
+    let wo = WriteOptions::default();
+    let ro = ReadOptions::default();
+
+    for round in 0..50u32 {
+        let val = vec![b'a' + (round % 26) as u8; 512];
+        for k in 0..20u32 {
+            let key = format!("k_{k:02}");
+            db1.put(&wo, key.as_bytes(), &val).expect("put");
+        }
+    }
+    db1.flush().expect("flush db1");
+    let flush_bytes = db1.statistics().snapshot().flush_written_bytes;
+    assert!(
+        flush_bytes < 64 * 1024,
+        "expected deduped flush_written_bytes < 64 KiB, got {flush_bytes}"
+    );
+    let expected_last = vec![b'a' + (49 % 26) as u8; 512];
+    for k in 0..20u32 {
+        let key = format!("k_{k:02}");
+        assert_eq!(
+            db1.get(&ro, key.as_bytes()).expect("get"),
+            Some(expected_last.clone())
+        );
+    }
+
+    // 2. 活跃快照条带必须完整保留历史可见版本
+    let dir2 = TempDir::new().expect("tempdir2");
+    let mut cf2 = ColumnFamilyOptions::for_testing();
+    cf2.write_buffer_size = 4 * 1024 * 1024;
+    cf2.merge_operator = Some(Arc::new(AppendMerge));
+    let db2 = DB::open_cf(
+        dir2.path(),
+        DbOptions::for_testing(),
+        vec![ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf2)],
+    )
+    .expect("open db2");
+
+    db2.put(&wo, b"k1", b"v1").expect("put v1");
+    let snap1 = db2.snapshot();
+    db2.put(&wo, b"k1", b"v2").expect("put v2");
+    let snap2 = db2.snapshot();
+    db2.put(&wo, b"k1", b"v3").expect("put v3");
+    db2.put(&wo, b"k1", b"v4").expect("put v4");
+
+    // Delete 必须遮蔽下层 SST 中的旧值
+    db2.put(&wo, b"kd", b"base").expect("put kd");
+    db2.flush().expect("flush base");
+    db2.delete(&wo, b"kd").expect("delete kd");
+
+    // Merge 操作数必须在同一 MemTable Flush 中全部保留并正确折叠
+    db2.put(&wo, b"km", b"0").expect("put km");
+    db2.merge(&wo, b"km", b"1").expect("merge 1");
+    db2.merge(&wo, b"km", b"2").expect("merge 2");
+
+    db2.flush().expect("flush all");
+
+    assert_eq!(snap1.get(&ro, b"k1").expect("s1"), Some(b"v1".to_vec()));
+    assert_eq!(snap2.get(&ro, b"k1").expect("s2"), Some(b"v2".to_vec()));
+    assert_eq!(db2.get(&ro, b"k1").expect("cur"), Some(b"v4".to_vec()));
+    assert_eq!(db2.get(&ro, b"kd").expect("kd"), None);
+    assert_eq!(db2.get(&ro, b"km").expect("km"), Some(b"012".to_vec()));
+}
+
+#[test]
+fn write_batch_compact_roundtrip_and_stall_fast_path() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cf_opts = ColumnFamilyOptions::for_testing();
+    cf_opts.level0_compaction_trigger = 1;
+    cf_opts.level0_slowdown_writes_trigger = 1;
+    cf_opts.level0_stop_writes_trigger = 4;
+    cf_opts.merge_operator = Some(Arc::new(AppendMerge));
+
+    let db = DB::open_cf(
+        dir.path(),
+        DbOptions::for_testing(),
+        vec![ColumnFamilyDescriptor::new(
+            DEFAULT_CF_NAME,
+            cf_opts.clone(),
+        )],
+    )
+    .expect("open");
+    let extra = db
+        .create_column_family("extra", cf_opts.clone())
+        .expect("cf");
+    let def = db.default_cf_handle();
+    let wo = WriteOptions::default();
+    let ro = ReadOptions::default();
+
+    let mut batch = crate::db::WriteBatch::with_capacity(8);
+    batch.put(b"k1", b"v1");
+    batch.put(b"k2", b"v2");
+    batch.delete(b"k2");
+    batch.merge(b"km", b"a");
+    batch.merge(b"km", b"b");
+    batch.put_cf_bytes(
+        &extra,
+        bytes::Bytes::from_static(b"ek1"),
+        bytes::Bytes::from_static(b"ev1"),
+    );
+    batch.delete_range(b"r0", b"r9");
+    batch.put_cf(&def, b"r5", b"after");
+    db.write(&wo, batch).expect("write compact batch");
+
+    assert_eq!(db.get(&ro, b"k1").expect("k1"), Some(b"v1".to_vec()));
+    assert_eq!(db.get(&ro, b"k2").expect("k2"), None);
+    assert_eq!(db.get(&ro, b"km").expect("km"), Some(b"ab".to_vec()));
+    assert_eq!(
+        db.get_cf(&ro, &extra, b"ek1").expect("ek1"),
+        Some(b"ev1".to_vec())
+    );
+    assert_eq!(db.get(&ro, b"r5").expect("r5"), Some(b"after".to_vec()));
+
+    // Flush 产生 1 个 L0 SST 后, stall_fast_ok 必须精确失效并拦截 no_slowdown=true
+    db.flush().expect("flush l0");
+    let no_slow = WriteOptions {
+        no_slowdown: true,
+        ..Default::default()
+    };
+    let err = db
+        .put(&no_slow, b"blocked", b"val")
+        .expect_err("must reject when L0 >= trigger");
+    assert!(matches!(err, crate::common::Error::Busy(_)));
+
+    drop(db);
+    let reopened = DB::open_cf(
+        dir.path(),
+        DbOptions::for_testing(),
+        vec![
+            ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf_opts.clone()),
+            ColumnFamilyDescriptor::new("extra", cf_opts),
+        ],
+    )
+    .expect("reopen");
+    assert_eq!(reopened.get(&ro, b"km").expect("km"), Some(b"ab".to_vec()));
+    assert_eq!(
+        reopened
+            .get_cf(&ro, &reopened.cf_handle("extra").unwrap(), b"ek1")
+            .expect("ek1"),
+        Some(b"ev1".to_vec())
+    );
+}
+
+#[test]
+fn concurrent_writers_preserve_monotonic_visibility() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut opts = DbOptions::for_testing();
+    opts.group_commit_batch_us = 0;
+    let db = Arc::new(DB::open(dir.path(), opts).expect("open"));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wo = WriteOptions::default();
+
+    let mut writers = Vec::new();
+    for tid in 0..4usize {
+        let db_c = Arc::clone(&db);
+        writers.push(std::thread::spawn(move || {
+            for seq in 0..200u64 {
+                let key = format!("cw_{tid}_{seq:04}");
+                db_c.put(&wo, key.as_bytes(), &seq.to_le_bytes())
+                    .expect("put");
+            }
+        }));
+    }
+
+    let mut readers = Vec::new();
+    for _ in 0..2usize {
+        let db_c = Arc::clone(&db);
+        let stop_c = Arc::clone(&stop);
+        readers.push(std::thread::spawn(move || {
+            let ro = ReadOptions::default();
+            while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                for tid in 0..4usize {
+                    let key = format!("cw_{tid}_0050");
+                    if let Some(val) = db_c.get(&ro, key.as_bytes()).expect("get") {
+                        assert_eq!(val.len(), 8);
+                    }
+                }
+            }
+        }));
+    }
+
+    for w in writers {
+        w.join().expect("writer join");
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for r in readers {
+        r.join().expect("reader join");
+    }
+
+    let ro = ReadOptions::default();
+    for tid in 0..4usize {
+        for seq in 0..200u64 {
+            let key = format!("cw_{tid}_{seq:04}");
+            assert_eq!(
+                db.get(&ro, key.as_bytes()).expect("final get"),
+                Some(seq.to_le_bytes().to_vec())
+            );
+        }
+    }
+}

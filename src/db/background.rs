@@ -7,7 +7,10 @@ use std::thread::{self, JoinHandle};
 
 use parking_lot::{Condvar, Mutex};
 
-use crate::common::{CompactionPointReader, InternalIterator, Result};
+use crate::common::{
+    CompactionPointReader, InternalIterator, Result, SequenceNumber, ValueType, extract_sequence,
+    extract_user_key, extract_value_type,
+};
 use crate::compaction::{
     CompactionExecutionContext, CompactionJob, CompactionPicker, CompactionTask,
 };
@@ -242,6 +245,7 @@ pub(crate) fn execute_flush_one(db: &Arc<DbInner>, cf_id: u32) -> Result<bool> {
     if let Some(wbm) = &db.write_buffer_manager {
         wbm.free_mem(mem_bytes);
     }
+    db.refresh_stall_fast_flag();
     db.write_stall.notify_progress();
     db.try_gc();
     if has_more_imm && !db.is_shutting_down() {
@@ -335,13 +339,9 @@ fn write_imm_sst(
         SSTableBuilderOptions::from_cf_options(cf.id, 0, &cf.options, now),
     )?;
 
+    let snapshots = db.snapshots.active_sequences();
     let mut iter = imm.iter();
-    iter.seek_to_first();
-    while iter.valid() {
-        builder.add(iter.key(), iter.value())?;
-        iter.next();
-    }
-    iter.status()?;
+    add_deduped_imm_entries(&mut iter, &snapshots, &mut builder)?;
 
     for rt in imm.raw_range_tombstones() {
         builder.add_range_tombstone(rt)?;
@@ -349,6 +349,50 @@ fn write_imm_sst(
 
     let out = builder.finish()?;
     crate::compaction::build_file_meta(file_number, out, "empty flush SST")
+}
+
+/// 按活跃快照条带跳过同 `user_key` 已被 `Put`/`Delete` 遮蔽的旧版本; `Merge` 操作数全量保留.
+fn add_deduped_imm_entries(
+    iter: &mut crate::memtable::MemTableIterator,
+    snapshots: &[SequenceNumber],
+    builder: &mut SSTableBuilder,
+) -> Result<()> {
+    let mut last_user_key = Vec::new();
+    let mut last_stripe = 0usize;
+    let mut skip_current_stripe = false;
+
+    iter.seek_to_first();
+    while iter.valid() {
+        let raw_key = iter.key();
+        let uk = extract_user_key(raw_key);
+        let seq = extract_sequence(raw_key)?;
+        let vtype = extract_value_type(raw_key)?;
+        let stripe = if snapshots.is_empty() {
+            0
+        } else {
+            snapshots.partition_point(|&s| s < seq)
+        };
+
+        if uk != last_user_key.as_slice() {
+            last_user_key.clear();
+            last_user_key.extend_from_slice(uk);
+            last_stripe = stripe;
+            skip_current_stripe = false;
+        } else if stripe != last_stripe {
+            last_stripe = stripe;
+            skip_current_stripe = false;
+        } else if skip_current_stripe {
+            iter.next();
+            continue;
+        }
+
+        builder.add(raw_key, iter.value())?;
+        if matches!(vtype, ValueType::Put | ValueType::Delete) {
+            skip_current_stripe = true;
+        }
+        iter.next();
+    }
+    iter.status()
 }
 
 /// 单次 Compaction 调度结果.
@@ -413,6 +457,7 @@ pub(crate) fn execute_compaction_one(
     db.file_lifecycle.release_compacting(&task_files);
 
     let output = res?;
+    db.refresh_stall_fast_flag();
     db.write_stall.notify_progress();
     db.try_gc();
 

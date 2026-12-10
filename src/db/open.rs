@@ -186,6 +186,7 @@ pub(crate) fn open_db(
             opts.delayed_write_rate_bytes_per_sec,
             Some(Arc::clone(&stats)),
         ),
+        stall_fast_ok: AtomicBool::new(true),
         write_thread: WriteThread::new(opts.group_commit_batch_us),
         file_lifecycle,
         bg_error: Mutex::new(None),
@@ -195,6 +196,7 @@ pub(crate) fn open_db(
         dir_lock: Mutex::new(Some(dir_lock)),
     });
 
+    inner.refresh_stall_fast_flag();
     let sched = BackgroundScheduler::start(
         Arc::clone(&inner),
         opts.max_background_flushes,
