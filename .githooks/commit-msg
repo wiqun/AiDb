@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Git commit-msg Hook: 强制校验 Conventional Commits 提交说明格式.
+set -euo pipefail
+
+[[ $# -ge 1 ]] || exit 0
+
+pattern='^(feat|fix|refactor|test|docs|chore|perf|style|ci)(\([a-zA-Z0-9_.-]+\))?: .+'
+subject=""
+kept=()
+
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+while IFS= read -r raw || [[ -n "${raw:-}" ]]; do
+  line="$(trim "$raw")"
+  [[ -z "$line" || "$line" == \#* ]] && continue
+  kept+=("$line")
+  [[ -z "$subject" ]] && subject="$line"
+done < "$1"
+
+[[ -n "$subject" ]] || exit 0
+
+if [[ ! "$subject" =~ $pattern ]]; then
+  echo "ERROR: 提交说明不符合 Conventional Commits 规范." >&2
+  echo "格式要求: <type>(<scope>): <中文描述>" >&2
+  echo "允许的 type: feat, fix, refactor, test, docs, chore, perf, style, ci" >&2
+  echo "当前提交首行: ${subject}" >&2
+  exit 1
+fi
+
+shopt -s nocasematch
+for line in "${kept[@]}"; do
+  if [[ "$line" =~ ^co-authored-by[[:space:]]*: ]]; then
+    echo "ERROR: 提交说明禁止包含 Co-Authored-By 署名." >&2
+    exit 1
+  fi
+done
