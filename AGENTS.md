@@ -12,6 +12,9 @@ uv run python .agents/ui/build_board.py --out board.html   # 生成工程看板
 cargo build                                                # 编译库与目标产物
 cargo test <component>::                                   # 白盒: 组件白盒测试
 cargo test --lib --all-features                            # 白盒: 全量测试 (含可选 zstd 压缩)
+cargo test --test functional                               # 黑盒: 常规功能集成测试
+cargo test --test resilience                               # 黑盒: 容错稳定性集成测试
+cargo build --release --example db_bench                   # 黑盒: 编译原生 db_bench 执行器
 cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings
 ```
 
@@ -32,8 +35,8 @@ cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings
 
 ## 4. 文档门禁与协作底线
 
-- **事实与因果分离**: 架构目录与 `src/*/specs/` 仅描述当前空间事实, 决策取舍记录于 `.agents/adr/` (纯黑盒决策维护于 `.agents/tests/adr/`), 仅组件 `README.md` 可按需链接 ADR.
-- **文档自动化门禁**: 契约配对, 预算, 术语 ([GLOSSARY.md](./GLOSSARY.md) 与 [.agents/tests/GLOSSARY.md](./.agents/tests/GLOSSARY.md)), 英文标点与图表规范均由 `check_docs.py` (配置见 [.agents/manifest.json](./.agents/manifest.json)) 与 Git Hooks 自动校验.
-- **测试边界**: 白盒测试收敛在各组件 `src/<component>/` (`#[cfg(test)]`), 黑盒测试位于 `.agents/tests/` 与 `src/` 解耦, 回归用例就地并入对应盒子并标 `[Regression]`.
+- **事实与因果分离**: 架构目录与 `src/*/specs/` 仅描述当前空间事实, 决策取舍记录于 `.agents/adr/`, 仅组件 `README.md` 可按需链接 ADR.
+- **文档自动化门禁**: 契约配对, 预算, 术语 ([GLOSSARY.md](./GLOSSARY.md)), 英文标点与图表规范均由 `check_docs.py` (配置见 [.agents/manifest.json](./.agents/manifest.json)) 与 Git Hooks 自动校验.
+- **测试边界**: 白盒测试收敛在各组件 `src/<component>/` (`#[cfg(test)]`), 黑盒功能与容错位于 `.agents/tests/` (作为根仓 `[[test]]` 集成测试), 性能基准由 `bench/db_bench/` + `.agents/tests/benchmark/` Python 编排器驱动, 回归用例就地并入对应盒子并标 `[Regression]`.
 - **同步与提交**: 修改 `src/` 同步核查契约与 `GLOSSARY.md`; Commit 首行 `<type>(<scope>): <中文描述>` (本地免绑 Issue, 禁止 AI `Co-Authored-By`, `commit-msg` 自动拦截), 核心 PR 正文须绑定 Issue.
-- **外部技能适配**: 术语沿用仓根 `GLOSSARY.md` 4 列表格, ADR 写入 `.agents/adr/` (黑盒写入 `.agents/tests/adr/`), 复盘门禁落盘 `.agents/scripts/`, `.githooks/` 或 `AGENTS.md`, `code-review` 的 Spec 源指向 `src/<component>/specs/`.
+- **外部技能适配**: 术语沿用仓根 `GLOSSARY.md` 4 列表格, ADR 写入 `.agents/adr/`, 复盘门禁落盘 `.agents/scripts/`, `.githooks/` 或 `AGENTS.md`, `code-review` 的 Spec 源指向 `src/<component>/specs/`.

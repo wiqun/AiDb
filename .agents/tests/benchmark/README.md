@@ -1,49 +1,45 @@
 # 性能基准测试
 
-本目录存放面向业界通用标准 (`generic`, `[PG]`) 与业务专项 (`business`, `[PB]`) 的 `AiDb` vs `RocksDB` 同机同参数性能基准套件 (`harness = false` + `hdrhistogram`). 过程报告统一存放于本地忽略目录 `<local-reports>/<Env>-<MMDD>-<NN>.md`, 各机里程碑基线按需沉淀于同级 `BASELINE-<Env>.md` 或本地基线目录 (仅经明确确认手动更新).
+本目录提供纯 Python 六阶段可插拔性能编排器 (`Preflight -> Seed -> Warmup -> Measure -> Report -> Cleanup`), 驱动仓内 `bench/db_bench/` (`[[example]]`, 对标 RocksDB 官方 `db_bench` CLI 参数与工作负载) 或外部对照二进制 (如 `aiops/databases/rocksdb/`).
 
-## 1. 前置环境检查与公平对齐口径
+- **报告约定**: 每次运行输出至本地 `.gitignore` 忽略目录 `.agents/tests/benchmark/reports/<timestamp>-<label>.md` 与 `reports/raw/<timestamp>-<label>.json`, 支持任意多份 JSON 横向 `compare`.
 
-- **依赖检查**: 本机需具备 `libclang` (Linux 为 `libclang-dev`, macOS 可使用 CommandLineTools) 以编译 `rocksdb` 后端;
-- **载荷与公平对齐**: 全场景统一使用每 64B 半可压缩结构化载荷 (`make_compressible_value`, `Lz4` 压缩比 ~`1.8x~2.5x`, 支持 `--compression lz4|none|both`), 禁用 `RowCache`, 显式注入 `16 MiB` `BlockCache`, `block_size = 4 KiB`, `bloom_false_positive_rate = 0.01`, `write_buffer_size = 16 MiB`;
-- **macOS `sync=true` 披露**: Linux 下双引擎统一 `fdatasync` (`set_use_fsync(false)`); macOS 下 `librocksdb-sys` 未启用 `HAVE_FULLFSYNC`, 因此 `RocksDB` `sync=true` 走 `fdatasync` 而 Rust `std::fs::File::sync_data` 走 `F_FULLFSYNC`, 报告中已如实披露;
-- **分级 Profile 与预热**: 支持 `--profile quick` (1/5 规模/2s, `1` 轮冒烟), `--profile dev` (默认, 全量数据集/5s, `1` 轮快速回归) 与 `--profile full` (全量数据集/15s, `3` 轮奇偶交错取 `QPS` 中位数).
+## 1. 公平对齐与差异披露
+
+- 默认统一使用 `Lz4` 压缩, `16 MiB` `BlockCache`, `4 KiB` `block_size`, `--bloom_bits=10` (由 `AiDb` 自动换算为近似假阳性率并写入报告披露).
+- `AiDb` 的 `PosixFs` 受 `#![forbid(unsafe_code)]` 约束仅走缓冲 I/O; macOS 下 `sync=true` 使用 `F_FULLFSYNC`, 报告中自动如实披露.
 
 ## 2. 执行命令
 
 ```sh
-cargo bench --manifest-path .agents/tests/Cargo.toml --bench suite -- --profile dev
-cargo bench --manifest-path .agents/tests/Cargo.toml --bench suite -- --profile full --suite all
-cargo bench --manifest-path .agents/tests/Cargo.toml --bench suite -- --profile quick --suite all
-cargo bench --manifest-path .agents/tests/Cargo.toml --bench suite -- --profile dev --scenario read_cold --compression both
-cargo bench --manifest-path .agents/tests/Cargo.toml --bench suite -- --profile dev --scenario write_seq --engine aidb
-uv run python .agents/tests/benchmark/render_charts.py <local-reports>/<Env>-<MMDD>-<NN>.md
+# 1. 编译 Release 原生 db_bench
+cargo build --release --example db_bench
+
+# 2. 查看场景列表与执行六阶段基准 (smoke | generic | business)
+uv run --project .agents/tests/benchmark python .agents/tests/benchmark/cli.py list --profile generic
+uv run --project .agents/tests/benchmark python .agents/tests/benchmark/cli.py run --profile smoke --label dev
+uv run --project .agents/tests/benchmark python .agents/tests/benchmark/cli.py run --profile generic --scenario readrandom,seekrandom --label read-tune
+
+# 3. 复用已有底库 / 保留目录 / 对照外部 RocksDB db_bench / 对比多份报告
+uv run --project .agents/tests/benchmark python .agents/tests/benchmark/cli.py run --profile generic --db-dir /tmp/aidb_bench --cleanup none --label base
+uv run --project .agents/tests/benchmark python .agents/tests/benchmark/cli.py run --profile generic --engine rocksdb --engine-bin ../aiops/databases/rocksdb/run-db-bench.sh --label rocksdb-ref
+uv run --project .agents/tests/benchmark python .agents/tests/benchmark/cli.py compare .agents/tests/benchmark/reports/raw/<ts1>-a.json .agents/tests/benchmark/reports/raw/<ts2>-b.json
 ```
 
-## 3. 通用标准基准清单 (`--suite generic`, 11 项)
+## 3. 基准场景清单
 
-| 场景名称 | 被测引擎功能 | 对应应用场景 | 负载模型与规模 (`dev` / `full`) | 核心观测指标 |
-| :--- | :--- | :--- | :--- | :--- |
-| `[PG] 单线程顺序写` | 单线程顺序写与 `WAL`/`MemTable` 追加 | 顺序日志写入与批量初始化入库 | 单线程顺序写 `40K x 280B` (`sync=false`) | QPS, MB/s, P50/P99/P999, `WA`, `SA` |
-| `[PG] 单线程随机写` | 单线程随机写与 `MemTable` 跳表插入 | 离散主键随机更新写入 | 单线程随机写 `40K x 280B` (`sync=false`) | QPS, MB/s, P50/P99/P999, `WA`, `SA` |
-| `[PG] 并发组提交写 (异步)` | `WriteThread` 并发写组聚合吞吐 (`sync=false`) | 高并发异步批量写入管线 | `8t x 2K batches x 8 ops` (`280B/op`, `sync=false`) | QPS, MB/s, P50/P99/P999, `WA`, `SA` |
-| `[PG] 并发组提交写 (强同步)` | `WriteThread` 并发写组与 `WAL` `fsync` 落盘 | 强持久语义并发事务提交 | `8t x 250 batches x 8 ops` (`280B/op`, `sync=true`) | QPS, MB/s, P50/P99/P999, `WA`, `SA` |
-| `[PG] 1% 热点并发点查` | `BlockCache` 高并发分片热点命中 | 高频热 Key 在线点查 (`1%` 热点) | `80K x 512B`, `4t x 30K` 查询 `1%` 热点键 | QPS, MB/s, P50/P99/P999, `BlockCache` 命中率 |
-| `[PG] 全库冷键随机点查` | `SSTable` 索引二分与数据块冷读/解压 | 缓存未命中下的全库随机点查 | `80K x 512B`, `4t x 30K` 全量随机键查询 | QPS, MB/s, P50/P99/P999, `BlockCache` 命中率 |
-| `[PG] 缺失键 Bloom 过滤点查` | `BlockedBloom` 负查短路拦截 | 不存在键高频查询防缓存穿透 | `80K x 512B`, `4t x 30K` `100%` 缺失键查询 | QPS, P50/P99/P999 |
-| `[PG] 边写边读 Zipfian 并发` | 后台写/Flush/Compaction 与前台读并发隔离 | 读写混合在线服务 (`db_bench readwhilewriting`) | `100K x 512B`, `1` 持续写 + `4` Zipfian (`0.99`) 读 (`5s`/`15s`) | 读 QPS, P99/P999 尾延迟, `WA`, 后台写速率 |
-| `[PG] 4x 稳态随机覆写压实` | 多轮 Flush 与多层 Leveled Compaction 稳态吞吐 | 持续覆写更新密集型负载 (`db_bench overwrite`) | `64K x 1 KiB`, `4` 线程随机覆写 `4x` 数据集 (`256K` 次 ≈ `268 MB`) | 稳态吞吐, 尾延迟, `WA`, `SA` |
-| `[PG] YCSB-A 读写均衡混合` | Zipfian 热点分布下的读写均衡并发控制 | 典型 KV 在线事务混合负载 (YCSB Workload A) | `100K x 512B`, `4t` 按 Zipfian (`0.99`) `50%` `get` / `50%` `put` (`5s`/`15s`) | 混合 QPS, P50/P99/P999, `WA` |
-| `[PG] YCSB-E 短范围扫描` | `Iterator::seek` 定位与短范围连续迭代 | 范围查询, `ZRANGE`/`HSCAN` 扫描 (YCSB Workload E) | `100K x 512B`, `4t` `95%` Zipfian `seek` 扫 `10~50` 条 + `5%` 插入 (`5s`/`15s`) | 扫描 QPS, P99/P999 尾延迟, 命中率 |
-
-## 4. 业务专项基准清单 (`--suite business`, 7 项)
-
-| 场景名称 | 被测引擎功能 | 对应应用场景 | 负载模型与规模 | 核心观测指标 |
-| :--- | :--- | :--- | :--- | :--- |
-| `[PB] 混扫抗污染热点点查` | `BlockCache` 冷热双段抗扫描污染隔离 | 全库大块巡检/状态表扫描伴随前台热点点查 | `4K x 16 KiB`, `1` 后台全扫 (`fill_cache=true`) + `4t x 15K` `5%` 热点点查 | 热点 QPS/P99, Total/Data 命中率, 扫速 |
-| `[PB] 高墓碑自然稳态全扫` | 高墓碑密度自动触发压实与多墓碑迭代跳过 | 高频 `DEL`/`ZREM`/`LTRIM` 队列自然稳态扫描 | `60K x 256B` 删 `80%` (含 `DeleteRange`), 未手动压实执行 `15` 次全扫 | 扫描 QPS, P50/P99, `SA` |
-| `[PB] 高墓碑压实后纯扫描` | 显式 `compact_range` 彻底清理墓碑后的纯扫描 | 离线或低峰期手动全量压实后的范围扫描加速比 | 承接自然稳态执行 `compact_range` 后再执行 `15` 次全扫 | 扫描 QPS, 相对自然稳态加速比, `SA` |
-| `[PB] 热点计数器 Merge 累加` | `MergeOperator` 无锁盲写追加与读/压实期折叠 | 热点 `INCR`/`HINCRBY`/`ZINCRBY` 高并发计数 | `64` 热点 `i64` 键, `8t x 8K` 次 `merge` 盲写累加 | 吞吐 QPS, P99/P999 尾延迟, `WA` |
-| `[PB] 热点计数器互斥 RMW 对照` | 应用层互斥锁 `Read-Modify-Write` 基线对照 | 传统分键互斥锁加读改写实现计数累加对照 | `64` 热点 `i64` 键, `8t x 8K` 次 `Mutex + get + put` | 吞吐 QPS, P99/P999 尾延迟, `WA` |
-| `[PB] 离线外部 SST 零重写导入` | `SstFileWriter + ingest_external_file` 零重写挂载 | 离线数据回灌与分片迁移 (降低前台读抖动) | 导入 `80K x 1 KiB` 外部 SST + `1t` 并发热点读 (`500 x 1 KiB`) | 导入 MB/s, 耗时, 前台读 P50/P99/P999 |
-| `[PB] 在线 WriteBatch 批量导入对照` | 在线 `WriteBatch` 批量写入与前台读干扰基线 | 常规在线批量回灌写入对照 | `WriteBatch` 写入 `80K x 1 KiB` + `1t` 并发热点读 (`500 x 1 KiB`) | 导入 MB/s, 耗时, 前台读 P50/P99/P999, `WA` |
+| 场景名称 | `db_bench` 工作负载 | 说明 |
+| :--- | :--- | :--- |
+| `[PG] 单线程顺序写` | `fillseq` | 顺序日志写入与 `WAL`/`MemTable` 追加 |
+| `[PG] 单线程随机写` | `fillrandom` | 随机主键写入与多层压实 |
+| `[PG] 并发批量写` | `fillbatch` | 4 线程 `WriteBatch` 组提交吞吐 |
+| `[PG] 稳态随机覆写` | `overwrite` | 多轮 Flush 与 Leveled Compaction 稳态吞吐 |
+| `[PG] 全库随机点查` | `readrandom` | `SSTable` 索引二分, 解压与 `BlockCache` 命中 |
+| `[PG] 缺失键 Bloom 点查` | `readmissing` | `BlockedBloom` 负查短路拦截 |
+| `[PG] 随机范围扫描` | `seekrandom` | `Iterator::seek` 与短范围迭代 |
+| `[PG] 边写边读并发` | `readwhilewriting` | 1 持续后台写 + 4 线程并发点查 |
+| `[PG] 读写均衡混合` | `readrandomwriterandom` | 50% 读 / 50% 写并发混合负载 |
+| `[PB] 混扫抗污染热点点查` | `scanhotget` | 后台 16 KiB 全扫 + 前台 5% 热点点查 |
+| `[PB] 高墓碑密度扫描` | `tombstonescan` | 80% 删键/范围墓碑后的多轮全扫 |
+| `[PB] 热点 Merge 累加` | `hotmerge` | 64 热点键 8 线程 `MergeOperator` 盲写 |
+| `[PB] 外部 SST 零重写导入` | `bulkingest` | `SstFileWriter` + `ingest_external_file` 导入 |

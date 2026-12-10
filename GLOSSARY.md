@@ -50,6 +50,8 @@
 | `Checkpoint` | 目录级快照 | 独立可打开的一致性本地数据目录镜像, 与源 `DB` 互不干扰 | `BackupDir`, `CloneDir` |
 | `PrefixExtractor` | 前缀提取器 | 从 `UserKey` 中切分逻辑前缀的提取契约, 用于支撑同前缀范围扫描的过滤剪枝 | `PrefixSlicer`, `KeyPrefixer` |
 | `PrefixBloom` | 前缀布隆过滤器 | 按 `PrefixExtractor` 提取的去重前缀构建的 `SSTable` 过滤块, 用于跳过无关文件迭代 | `PrefixFilter`, `ScanBloom` |
+| `WriteAmplification` | 写放大 | `(WAL + Flush + Compaction 写入总字节) / 逻辑写入字节`, 衡量 LSM-Tree 持久化写入额外开销 | `WriteAmp`, `WaRatio` |
+| `SpaceAmplification` | 空间放大 | `数据目录物理总字节 / 逻辑有效数据集字节`, 衡量磁盘空间利用效率 | `SpaceAmp`, `SaRatio` |
 
 ## 核心状态与生命周期
 

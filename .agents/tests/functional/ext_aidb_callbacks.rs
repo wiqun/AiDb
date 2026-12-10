@@ -1,29 +1,30 @@
-//! Layer B 宿主专有扩展契约 (`AiDb`).
+//! 宿主专有扩展契约 (`filter_with_reader`, `CompactionRemovalListener`, `MergeOutput::Delete`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use aidb_blackbox_tests::adapter::AiDbAdapter;
-use aidb_blackbox_tests::contract::extensions::{
-    ExtCfSpec, ExtCompactionFilterWithReader, ExtDeleteMergeOperator, ExtPointReader,
-    ExtRemovalListener, KvEngineExtensions,
-};
-use aidb_blackbox_tests::contract::{
-    ContractFilterDecision, ContractReadOptions, ContractWriteOptions, EngineConfig, KvEngine,
+use aidb::{
+    CompactionFilter, CompactionPointReader, CompactionRemovalListener, Error, FilterDecision,
+    MergeOperator, MergeOutput, ReadOptions, WriteOptions,
 };
 use tempfile::TempDir;
 
+use super::helpers::{open_default, test_cf_opts, test_db_opts};
+
 struct OrphanSubkeyFilter;
 
-impl ExtCompactionFilterWithReader for OrphanSubkeyFilter {
+impl CompactionFilter for OrphanSubkeyFilter {
+    fn filter(&self, _level: usize, _user_key: &[u8], _value: &[u8]) -> FilterDecision {
+        FilterDecision::Keep
+    }
+
     fn filter_with_reader(
         &self,
         _level: usize,
         user_key: &[u8],
         _value: &[u8],
-        reader: &dyn ExtPointReader,
-    ) -> ContractFilterDecision {
-        // 约定: `sub:<parent>:<ver>:<field>` 仅当 `hdr:<parent>` 值等于 `<ver>` 时保留
+        reader: &dyn CompactionPointReader,
+    ) -> FilterDecision {
         if let Some(rest) = user_key.strip_prefix(b"sub:") {
             let mut parts = rest.splitn(3, |&b| b == b':');
             if let (Some(parent), Some(ver), Some(_field)) =
@@ -32,22 +33,22 @@ impl ExtCompactionFilterWithReader for OrphanSubkeyFilter {
                 let mut hdr_key = b"hdr:".to_vec();
                 hdr_key.extend_from_slice(parent);
                 return match reader.get(&hdr_key) {
-                    Ok(Some(cur_ver)) if cur_ver.as_slice() == ver => ContractFilterDecision::Keep,
-                    Ok(_) => ContractFilterDecision::Remove,
-                    Err(_) => ContractFilterDecision::Keep,
+                    Ok(Some(cur_ver)) if cur_ver.as_slice() == ver => FilterDecision::Keep,
+                    Ok(_) => FilterDecision::Remove,
+                    Err(_) => FilterDecision::Keep,
                 };
             }
         }
         if user_key.starts_with(b"expired:") {
-            return ContractFilterDecision::Remove;
+            return FilterDecision::Remove;
         }
-        ContractFilterDecision::Keep
+        FilterDecision::Keep
     }
 }
 
 struct CountingListener(Arc<AtomicUsize>);
 
-impl ExtRemovalListener for CountingListener {
+impl CompactionRemovalListener for CountingListener {
     fn on_latest_put_removed(&self, _cf_id: u32, _user_key: &[u8]) {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
@@ -55,7 +56,7 @@ impl ExtRemovalListener for CountingListener {
 
 struct ZeroDeleteMerge;
 
-impl ExtDeleteMergeOperator for ZeroDeleteMerge {
+impl MergeOperator for ZeroDeleteMerge {
     fn name(&self) -> &str {
         "zero_delete_i64"
     }
@@ -65,40 +66,37 @@ impl ExtDeleteMergeOperator for ZeroDeleteMerge {
         _key: &[u8],
         existing: Option<&[u8]>,
         operands: &[&[u8]],
-    ) -> Option<Vec<u8>> {
+    ) -> aidb::Result<MergeOutput> {
         let mut acc = existing
             .and_then(|v| v.try_into().ok().map(i64::from_le_bytes))
             .unwrap_or(0);
         for op in operands {
-            let delta = i64::from_le_bytes((*op).try_into().ok()?);
+            let delta = i64::from_le_bytes(
+                (*op)
+                    .try_into()
+                    .map_err(|_| Error::Corruption("bad i64".into()))?,
+            );
             acc = acc.wrapping_add(delta);
         }
         if acc == 0 {
-            None
+            Ok(MergeOutput::Delete)
         } else {
-            Some(acc.to_le_bytes().to_vec())
+            Ok(MergeOutput::Put(acc.to_le_bytes().to_vec()))
         }
     }
 }
 
-/// 压实期点查清理孤儿 Subkey 与后置监听器计数.
 #[test]
 fn filter_with_reader_and_removal_listener() {
     let dir = TempDir::new().expect("tempdir");
-    let cfg = EngineConfig::for_testing();
     let removed = Arc::new(AtomicUsize::new(0));
-    let wo = ContractWriteOptions::default();
-    let ro = ContractReadOptions::default();
+    let (wo, ro) = (WriteOptions::default(), ReadOptions::default());
 
-    let spec = ExtCfSpec {
-        name: "default".to_string(),
-        config: cfg.clone(),
-        filter_with_reader: Some(Arc::new(OrphanSubkeyFilter)),
-        removal_listener: Some(Arc::new(CountingListener(Arc::clone(&removed)))),
-        delete_merge_operator: None,
-    };
+    let mut cf = test_cf_opts();
+    cf.compaction_filter = Some(Arc::new(OrphanSubkeyFilter));
+    cf.compaction_removal_listener = Some(Arc::new(CountingListener(Arc::clone(&removed))));
 
-    let db = AiDbAdapter::open_with_extensions(dir.path(), &cfg, vec![spec]).expect("open");
+    let db = open_default(dir.path(), test_db_opts(), cf).expect("open");
     db.put(&wo, b"hdr:hash1", b"v2").expect("hdr1");
     db.put(&wo, b"sub:hash1:v1:f1", b"stale")
         .expect("stale sub");
@@ -123,23 +121,15 @@ fn filter_with_reader_and_removal_listener() {
     assert_eq!(removed.load(Ordering::Relaxed), 3);
 }
 
-/// `MergeOutput::Delete` 累加归零自动转逻辑删除.
 #[test]
 fn merge_output_delete() {
     let dir = TempDir::new().expect("tempdir");
-    let cfg = EngineConfig::for_testing();
-    let wo = ContractWriteOptions::default();
-    let ro = ContractReadOptions::default();
+    let (wo, ro) = (WriteOptions::default(), ReadOptions::default());
 
-    let spec = ExtCfSpec {
-        name: "default".to_string(),
-        config: cfg.clone(),
-        filter_with_reader: None,
-        removal_listener: None,
-        delete_merge_operator: Some(Arc::new(ZeroDeleteMerge)),
-    };
+    let mut cf = test_cf_opts();
+    cf.merge_operator = Some(Arc::new(ZeroDeleteMerge));
 
-    let db = AiDbAdapter::open_with_extensions(dir.path(), &cfg, vec![spec]).expect("open");
+    let db = open_default(dir.path(), test_db_opts(), cf).expect("open");
     db.put(&wo, b"stock", &5i64.to_le_bytes()).expect("put");
     db.merge(&wo, b"stock", &(-5i64).to_le_bytes())
         .expect("merge to zero");

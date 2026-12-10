@@ -3,10 +3,10 @@
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 
-use aidb_blackbox_tests::contract::{
-    ContractError, ContractReadOptions, ContractWriteOptions, EngineConfig, KvEngine, KvIterator,
-};
+use aidb::{DB, Error, ReadOptions, WriteOptions};
 use tempfile::TempDir;
+
+use super::helpers::{discover_disk_layout, open_default, test_cf_opts, test_db_opts};
 
 fn flip_byte_at(path: &std::path::Path, offset: u64) {
     let mut f = OpenOptions::new()
@@ -23,8 +23,8 @@ fn flip_byte_at(path: &std::path::Path, offset: u64) {
     f.sync_all().expect("sync corrupt");
 }
 
-fn assert_sst_corruption_detected<E: KvEngine>(db: &E) {
-    let ro = ContractReadOptions {
+fn assert_sst_corruption_detected(db: &DB) {
+    let ro = ReadOptions {
         fill_cache: false,
         verify_checksums: true,
         ..Default::default()
@@ -38,28 +38,27 @@ fn assert_sst_corruption_detected<E: KvEngine>(db: &E) {
                 "must never return dirty data"
             ),
             Ok(None) => panic!("key {k} silently vanished"),
-            Err(ContractError::Corruption(_)) => return,
+            Err(Error::Corruption(_)) => return,
             Err(e) => panic!("unexpected error instead of Corruption: {e}"),
         }
     }
-    let mut it = db.iter(&ro).expect("iter");
+    let mut it = db.iter(ro).expect("iter");
     it.seek_to_first();
     while it.valid() {
         it.next();
     }
     assert!(
-        matches!(it.status(), Err(ContractError::Corruption(_))),
+        matches!(it.status(), Err(Error::Corruption(_))),
         "expected Corruption from SST tamper"
     );
 }
 
-/// 篡改 SST 数据块字节后读取必返 `Corruption` 错误.
-pub fn corrupt_sst_block<E: KvEngine>() {
+#[test]
+fn corrupt_sst_block() {
     let dir = TempDir::new().expect("tempdir");
-    let cfg = EngineConfig::for_testing();
-    let wo = ContractWriteOptions::default();
+    let wo = WriteOptions::default();
     {
-        let db = E::open(dir.path(), &cfg).expect("open");
+        let db = open_default(dir.path(), test_db_opts(), test_cf_opts()).expect("open");
         for i in 0..300 {
             let k = format!("sst_corrupt_{i:04}");
             db.put(&wo, k.as_bytes(), &vec![(i % 251) as u8; 512])
@@ -67,27 +66,27 @@ pub fn corrupt_sst_block<E: KvEngine>() {
         }
         db.flush().expect("flush");
     }
-    let layout = E::discover_disk_layout(dir.path()).expect("layout");
+    let layout = discover_disk_layout(dir.path()).expect("layout");
     let sst = layout.sst_files.first().expect("expected at least 1 sst");
     let len = std::fs::metadata(sst).expect("meta").len();
     assert!(len > 256, "sst file too small: {len}");
     flip_byte_at(sst, len / 4);
-    let db = E::open(dir.path(), &cfg).expect("reopen after sst tamper");
+    let db = open_default(dir.path(), test_db_opts(), test_cf_opts()).expect("reopen after tamper");
     assert_sst_corruption_detected(&db);
 }
 
-/// 篡改 WAL 中间帧字节后重启必返 `Corruption`.
-pub fn corrupt_wal_middle_frame<E: KvEngine>() {
+#[test]
+fn corrupt_wal_middle_frame() {
     let dir = TempDir::new().expect("tempdir");
-    let mut cfg = EngineConfig::for_testing();
-    cfg.write_buffer_size = 4 * 1024 * 1024;
-    let wo = ContractWriteOptions {
+    let mut cf = test_cf_opts();
+    cf.write_buffer_size = 4 * 1024 * 1024;
+    let wo = WriteOptions {
         sync: true,
         ..Default::default()
     };
 
     {
-        let db = E::open(dir.path(), &cfg).expect("open");
+        let db = open_default(dir.path(), test_db_opts(), cf.clone()).expect("open");
         for i in 0..100 {
             let k = format!("wal_mid_{i:04}");
             let v = vec![0x5Au8; 512];
@@ -95,31 +94,31 @@ pub fn corrupt_wal_middle_frame<E: KvEngine>() {
         }
     }
 
-    let layout = E::discover_disk_layout(dir.path()).expect("layout");
+    let layout = discover_disk_layout(dir.path()).expect("layout");
     let wal = layout.wal_files.last().expect("expected non-empty wal");
     let len = std::fs::metadata(wal).expect("meta").len();
     assert!(len > 4096, "wal file too small: {len}");
     flip_byte_at(wal, len / 2);
 
-    let res = E::open(dir.path(), &cfg);
+    let res = open_default(dir.path(), test_db_opts(), cf);
     assert!(
-        matches!(res, Err(ContractError::Corruption(_))),
+        matches!(res, Err(Error::Corruption(_))),
         "expected Corruption on WAL middle tamper"
     );
 }
 
-/// WAL 尾部半写垃圾字节自动截断自愈, 前序已提交数据 100% 存活.
-pub fn corrupt_wal_tail_heal<E: KvEngine>() {
+#[test]
+fn corrupt_wal_tail_heal() {
     let dir = TempDir::new().expect("tempdir");
-    let mut cfg = EngineConfig::for_testing();
-    cfg.write_buffer_size = 4 * 1024 * 1024;
-    let wo = ContractWriteOptions {
+    let mut cf = test_cf_opts();
+    cf.write_buffer_size = 4 * 1024 * 1024;
+    let wo = WriteOptions {
         sync: true,
         ..Default::default()
     };
 
     {
-        let db = E::open(dir.path(), &cfg).expect("open");
+        let db = open_default(dir.path(), test_db_opts(), cf.clone()).expect("open");
         for i in 0..20 {
             let k = format!("wal_tail_{i:04}");
             let v = format!("safe_val_{i:04}");
@@ -127,7 +126,7 @@ pub fn corrupt_wal_tail_heal<E: KvEngine>() {
         }
     }
 
-    let layout = E::discover_disk_layout(dir.path()).expect("layout");
+    let layout = discover_disk_layout(dir.path()).expect("layout");
     let wal = layout.wal_files.last().expect("expected non-empty wal");
     {
         let mut f = OpenOptions::new().append(true).open(wal).expect("open wal");
@@ -136,8 +135,8 @@ pub fn corrupt_wal_tail_heal<E: KvEngine>() {
         f.sync_all().expect("sync tail");
     }
 
-    let db = E::open(dir.path(), &cfg).expect("reopen must heal torn WAL tail");
-    let ro = ContractReadOptions::default();
+    let db = open_default(dir.path(), test_db_opts(), cf).expect("reopen must heal torn WAL tail");
+    let ro = ReadOptions::default();
     for i in 0..20 {
         let k = format!("wal_tail_{i:04}");
         let expected = format!("safe_val_{i:04}").into_bytes();
@@ -145,13 +144,12 @@ pub fn corrupt_wal_tail_heal<E: KvEngine>() {
     }
 }
 
-/// 篡改 `CURRENT` 指针文件后重开必返回错误, 绝不静默打开空库.
-pub fn corrupt_current_file<E: KvEngine>() {
+#[test]
+fn corrupt_current_file() {
     let dir = TempDir::new().expect("tempdir");
-    let cfg = EngineConfig::for_testing();
-    let wo = ContractWriteOptions::default();
+    let wo = WriteOptions::default();
     {
-        let db = E::open(dir.path(), &cfg).expect("open");
+        let db = open_default(dir.path(), test_db_opts(), test_cf_opts()).expect("open");
         db.put(&wo, b"k1", b"v1").expect("put");
         db.flush().expect("flush");
     }
@@ -159,12 +157,7 @@ pub fn corrupt_current_file<E: KvEngine>() {
     assert!(current.exists(), "CURRENT must exist");
     std::fs::write(&current, b"CORRUPT-MANIFEST-000000\n").expect("corrupt CURRENT");
     assert!(
-        E::open(dir.path(), &cfg).is_err(),
+        open_default(dir.path(), test_db_opts(), test_cf_opts()).is_err(),
         "opening DB with corrupted CURRENT must fail"
     );
 }
-
-dual_resilience_test!(corrupt_sst_block);
-dual_resilience_test!(corrupt_wal_middle_frame);
-dual_resilience_test!(corrupt_wal_tail_heal);
-dual_resilience_test!(corrupt_current_file);

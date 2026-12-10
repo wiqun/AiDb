@@ -4,6 +4,8 @@ board.html
 __pycache__/
 .agents/tests/.venv/
 .agents/tests/.pytest_cache/
+.agents/tests/benchmark/.venv/
+.agents/tests/benchmark/reports/
 /issues/
 
 .claude/settings.local.json

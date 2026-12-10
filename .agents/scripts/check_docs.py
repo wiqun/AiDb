@@ -5,7 +5,7 @@
 1. 篇幅预算: 校验架构目录层与组件 README.md 是否超出 manifest.json 行数上限.
 2. 相对路径与死链: 拦截 file:// 等本地绝对路径, 校验 Markdown 相对路径链接是否存在.
 3. 契约与测试配对: 校验 src/*/specs/ 下每份 <contract>.md 是否存在对应的 <contract>-test.md 并互链.
-4. 历史决策格式: 校验 .agents/adr/ (及可选 .agents/tests/adr/) 下无 INDEX.md, 文件名符合序号格式且包含必填章节.
+4. 历史决策格式: 校验 .agents/adr/ 下无 INDEX.md, 文件名符合序号格式且包含必填章节.
 5. 标题与图表规范: 校验 Markdown 标题无括号英文翻译后缀, 且单张 Mermaid 图不超过容量上限.
 6. 外部技能越界路径: 拦截 docs/adr, docs/agents, GLOSSARY-MAP.md, CODING_STANDARDS.md 等违背目录约定的产物.
 7. 契约纯洁度: 拦截 specs/<contract>.md 中的内部容器/同步原语泄露, 可选校验 Mermaid 图存在性.
@@ -40,10 +40,12 @@ INTERNAL_CONTAINER_RE = re.compile(
     r"\b(?:Mutex|RwLock|VecDeque|Condvar|ArcSwap|RefCell|DashMap|FxHashMap|HashMap|BTreeMap)\b"
 )
 DEFAULT_FORBIDDEN_PATHS: dict[str, str] = {
-    "docs/adr": "ADR 统一归属 .agents/adr/ (黑盒归属 .agents/tests/adr/)",
+    "docs/adr": "ADR 统一归属仓根 .agents/adr/",
     "docs/agents": "Agent 门禁与工具配置统一归属 .agents/",
-    "GLOSSARY-MAP.md": "术语统一维护于仓根 GLOSSARY.md (黑盒增量见 .agents/tests/GLOSSARY.md)",
+    "GLOSSARY-MAP.md": "术语统一维护于仓根 GLOSSARY.md",
     "CODING_STANDARDS.md": "开发与评审规范统一收敛于 AGENTS.md 或确定性门禁脚本",
+    ".agents/tests/adr": "ADR 统一归属仓根 .agents/adr/, 禁止在 .agents/tests/ 下嵌套 adr/",
+    ".agents/tests/GLOSSARY.md": "术语统一维护于仓根 GLOSSARY.md, 禁止在 .agents/tests/ 下嵌套术语表",
 }
 
 
@@ -244,10 +246,10 @@ def parse_frontmatter(text: str) -> dict[str, str] | None:
 
 
 def _adr_prefixes(manifest: dict) -> tuple[str, ...]:
-    """返回配置的主 ADR 与可选黑盒测试 ADR 目录前缀元组."""
+    """返回配置的主 ADR 目录前缀元组."""
     cfg = manifest.get("adr", {})
-    raw_dirs = [cfg.get("dir", ".agents/adr"), cfg.get("test_dir", ".agents/tests/adr")]
-    return tuple(dict.fromkeys(f"{d.strip('/')}/" for d in raw_dirs if d and d.strip("/")))
+    raw = cfg.get("dir", ".agents/adr").strip("/")
+    return (f"{raw}/",) if raw else ()
 
 
 def _check_adr_dir(root: Path, adr_dir: Path, cfg: dict) -> list[str]:
@@ -288,15 +290,13 @@ def _check_adr_dir(root: Path, adr_dir: Path, cfg: dict) -> list[str]:
 
 
 def check_adrs(root: Path, manifest: dict) -> list[str]:
-    """检查主 ADR 目录与可选黑盒 ADR 目录的命名规范, 元数据状态与必填章节."""
+    """检查主 ADR 目录的命名规范, 元数据状态与必填章节."""
     cfg = manifest.get("adr", {})
-    raw_dirs = [cfg.get("dir", ".agents/adr"), cfg.get("test_dir", ".agents/tests/adr")]
-    errors: list[str] = []
-    for rel_dir in dict.fromkeys(d.strip("/") for d in raw_dirs if d and d.strip("/")):
-        adr_dir = root / rel_dir
-        if adr_dir.is_dir():
-            errors.extend(_check_adr_dir(root, adr_dir, cfg))
-    return errors
+    rel_dir = cfg.get("dir", ".agents/adr").strip("/")
+    if not rel_dir:
+        return []
+    adr_dir = root / rel_dir
+    return _check_adr_dir(root, adr_dir, cfg) if adr_dir.is_dir() else []
 
 
 def _check_test_doc_hygiene(rel: str, text: str) -> list[str]:
@@ -417,14 +417,16 @@ def _scan_forbidden_in_files(root: Path, md_files: list[Path], pairs: list[tuple
 
 
 def check_glossary_synonyms(root: Path, manifest: dict) -> list[str]:
-    """校验仓根与可选黑盒 GLOSSARY.md 禁用同义词及双词典重名冲突."""
+    """校验仓根 GLOSSARY.md 禁用同义词."""
     cfg = manifest.get("glossary", {})
     if not cfg.get("check_forbidden_synonyms", True):
         return []
     glossary_path = root / cfg.get("file", "GLOSSARY.md")
     if not glossary_path.is_file():
         return []
-    root_terms, root_pairs = _parse_glossary(glossary_path)
+    _, root_pairs = _parse_glossary(glossary_path)
+    if not root_pairs:
+        return []
     ignore_dirs = set(manifest.get("ignore_dirs", []))
     skip_dirs = {".git", "node_modules", "target", ".venv"}
     adr_prefixes = _adr_prefixes(manifest)
@@ -435,22 +437,7 @@ def check_glossary_synonyms(root: Path, manifest: dict) -> list[str]:
         and not _is_ignored(p.relative_to(root), ignore_dirs)
         and not p.relative_to(root).as_posix().startswith(adr_prefixes)
     )
-    errors = _scan_forbidden_in_files(root, md_files, root_pairs) if root_pairs else []
-    test_rel = cfg.get("test_file", ".agents/tests/GLOSSARY.md")
-    test_path = root / test_rel
-    if test_path.is_file():
-        test_terms, test_pairs = _parse_glossary(test_path)
-        for dup in sorted(root_terms & test_terms):
-            errors.append(f"黑盒术语表重定义冲突: {test_rel} 不得重复定义仓根 GLOSSARY.md 已有术语 `{dup}`")
-        if test_pairs:
-            test_mds = sorted(
-                p for p in test_path.parent.rglob("*.md")
-                if p != test_path
-                and not (skip_dirs & set(p.relative_to(root).parts))
-                and not p.relative_to(root).as_posix().startswith(adr_prefixes)
-            )
-            errors.extend(_scan_forbidden_in_files(root, test_mds, test_pairs))
-    return errors
+    return _scan_forbidden_in_files(root, md_files, root_pairs)
 
 
 def check_architecture_adr_list(root: Path, manifest: dict) -> list[str]:

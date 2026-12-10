@@ -1,19 +1,18 @@
 # 常规功能黑盒测试
 
-本目录存放**正常工况下在线安全, 可重复执行**的第 1 级常规功能黑盒测试, 包含 `Core` 双后端同码契约 (`[FC]`, `AiDb` 与 `RocksDB`) 及面向业务的 `Extension` 专属功能契约 (`[FB]`, 仅 `AiDb`).
+本目录存放**正常工况下在线安全, 可重复执行**的第 1 级常规功能黑盒测试, 包含核心存储契约 (`[FC]`) 及宿主扩展功能 (`[FB]`), 直接作为根仓 `[[test]]` 集成测试通过 `aidb::*` 公开 API 驱动.
 
 ## 1. 前置环境检查与数据预热
 
-- **环境检查**: 若启用默认 `rocksdb-backend`, 需本机具备 `libclang` (Linux 为 `libclang-dev`, macOS 可使用 CommandLineTools); 所有用例使用独立 `TempDir` 隔离.
-- **数据预热**: 采用 `EngineConfig::for_testing()` (`write_buffer_size = 64 KiB`, `block_size = 512 B`), 写入 `200~600` 条记录触发真实 Flush, 多 L0 与 L1+ Compaction.
+- **环境检查**: 无外部 C++ 或 `libclang` 依赖, 所有用例使用独立 `TempDir` 隔离.
+- **数据预热**: 采用小容量测试预设 (`write_buffer_size = 64 KiB`, `block_size = 512 B`), 写入 `200~600` 条记录触发真实 Flush, 多 L0 与 L1+ Compaction.
 
 ## 2. 按模块靶向执行命令
 
 ```sh
-cargo test --manifest-path .agents/tests/Cargo.toml --test functional
-cargo test --manifest-path .agents/tests/Cargo.toml --test functional -- aidb
-cargo test --manifest-path .agents/tests/Cargo.toml --test functional -- rocksdb
-cargo test --manifest-path .agents/tests/Cargo.toml --test functional -- merge_across_levels
+cargo test --test functional
+cargo test --test functional -- merge_across_levels
+cargo test --test functional -- filter_with_reader
 ```
 
 ## 3. 常规功能测试场景清单 (`16` `[FC]` + `2` `[FB]`)

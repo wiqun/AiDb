@@ -1,0 +1,6 @@
+[project]
+name = "aidb-benchmark"
+version = "0.1.0"
+description = "Six-stage blackbox benchmark orchestrator for AiDb and RocksDB db_bench"
+requires-python = ">=3.12"
+dependencies = []
