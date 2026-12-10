@@ -1,0 +1,2 @@
+# 统一文本文件使用 LF, 二进制由 Git 自行判定
+* text=auto eol=lf

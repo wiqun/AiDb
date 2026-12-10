@@ -5,7 +5,7 @@
 ## 1. 常用命令
 
 ```sh
-bash .agents/scripts/install-hooks.sh                      # 首次初始化挂载本地 Git Hooks
+bash .githooks/install-hooks.sh                      # 首次初始化, core.hooksPath 指向 .githooks
 uv run python .agents/scripts/check_docs.py                # 运行 DocAsCode 文档门禁
 uv run python .agents/scripts/check_docs.py --list         # 查看受控文档行数预算
 uv run python .agents/ui/build_board.py --out board.html   # 生成工程看板
@@ -36,4 +36,4 @@ cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings
 - **文档自动化门禁**: 契约配对, 预算, 术语 ([GLOSSARY.md](./GLOSSARY.md) 与 [.agents/tests/GLOSSARY.md](./.agents/tests/GLOSSARY.md)), 英文标点与图表规范均由 `check_docs.py` (配置见 [.agents/manifest.json](./.agents/manifest.json)) 与 Git Hooks 自动校验.
 - **测试边界**: 白盒测试收敛在各组件 `src/<component>/` (`#[cfg(test)]`), 黑盒测试位于 `.agents/tests/` 与 `src/` 解耦, 回归用例就地并入对应盒子并标 `[Regression]`.
 - **同步与提交**: 修改 `src/` 同步核查契约与 `GLOSSARY.md`; Commit 首行 `<type>(<scope>): <中文描述>` (本地免绑 Issue, 禁止 AI `Co-Authored-By`, `commit-msg` 自动拦截), 核心 PR 正文须绑定 Issue.
-- **外部技能适配**: 术语沿用仓根 `GLOSSARY.md` 4 列表格, ADR 写入 `.agents/adr/` (黑盒写入 `.agents/tests/adr/`), 复盘门禁落盘 `.agents/scripts/` 或 `AGENTS.md`, `code-review` 的 Spec 源指向 `src/<component>/specs/`.
+- **外部技能适配**: 术语沿用仓根 `GLOSSARY.md` 4 列表格, ADR 写入 `.agents/adr/` (黑盒写入 `.agents/tests/adr/`), 复盘门禁落盘 `.agents/scripts/`, `.githooks/` 或 `AGENTS.md`, `code-review` 的 Spec 源指向 `src/<component>/specs/`.
