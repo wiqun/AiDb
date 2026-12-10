@@ -15,18 +15,16 @@ use crate::db::background::BackgroundScheduler;
 use crate::db::cf_registry::ColumnFamilyRegistry;
 use crate::db::file_lifecycle::{FileDeletionGuard, FileLifecycle};
 use crate::db::iterator::DBIterator;
-use crate::db::open::op_cf_id;
 use crate::db::options::ColumnFamilyHandle;
 use crate::db::snapshot::SnapshotList;
 use crate::db::super_version::{ColumnFamilyData, SstReadEnv, lookup_in_super_version};
 use crate::db::write_batch::WritePayload;
-use crate::db::write_group::as_mem_op;
-use crate::db::write_stall::{StallPressure, WriteStallController};
+use crate::db::write_stall::{StallDecision, StallPressure, WriteStallController};
 use crate::db::write_thread::WriteThread;
 use crate::manifest::{DEFAULT_CF_ID, DEFAULT_CF_NAME, VersionSet};
 use crate::memtable::MemTable;
 use crate::sstable::SstReaderCache;
-use crate::wal::{BatchOp, WALManager, WalMetricsHandle};
+use crate::wal::{WALManager, WalMetricsHandle};
 
 pub(super) const PARALLEL_MEMTABLE_MIN_OPS: usize = 16;
 
@@ -65,6 +63,7 @@ pub(crate) struct DbInner {
     pub next_seq: AtomicU64,
     pub snapshots: SnapshotList,
     pub write_stall: WriteStallController,
+    pub stall_fast_ok: AtomicBool,
     pub write_thread: WriteThread<WritePayload, ParallelMemTask>,
     pub(crate) file_lifecycle: FileLifecycle,
     pub bg_error: Mutex<Option<Error>>,
@@ -218,20 +217,23 @@ impl DbInner {
         if let Some(err) = self.get_bg_error() {
             return Err(err);
         }
-        let ops = payload.as_slice();
-        if ops.iter().all(|op| op_cf_id(op) == DEFAULT_CF_ID) {
-            let total_ops = ops.len() as u64;
+        if payload.all_default_cf() {
+            let total_ops = payload.len() as u64;
             if total_ops == 0 {
                 return Ok(());
             }
             let first_seq = self.next_seq.fetch_add(total_ops, Ordering::Relaxed);
             let last_seq = first_seq + total_ops - 1;
             if self.db_options.use_wal && !disable_wal {
-                self.write_wal_iter(first_seq, ops.len(), ops.iter().map(BatchOp::as_ref), sync)?;
+                self.write_wal_iter(first_seq, payload.len(), payload.iter_wal_refs(), sync)?;
             }
             let default_cf = self.cf_registry.default_cf();
             let active_mem = Arc::clone(&default_cf.super_version.load().active_mem);
-            let delta = active_mem.apply_batch(first_seq, ops.len(), ops.iter().map(as_mem_op))?;
+            let delta = active_mem.apply_batch(
+                first_seq,
+                payload.len(),
+                payload.iter_mem_ops().map(|(_, op)| op),
+            )?;
             return self.finish_single_cf_commit(last_seq, delta, default_cf, &active_mem, sync);
         }
 
@@ -273,26 +275,24 @@ impl DbInner {
         sync: bool,
         disable_wal: bool,
     ) -> Result<()> {
-        let ops = payload.as_slice();
         let cfs_guard = self.cf_registry.read_cfs();
-        for op in ops {
-            let cid = op_cf_id(op);
+        for (cid, _) in payload.iter_mem_ops() {
             if !cfs_guard.get(&cid).is_some_and(|c| !c.is_dropped()) {
                 return Err(Error::ColumnFamilyDropped(cid));
             }
         }
-        let total_ops = ops.len() as u64;
+        let total_ops = payload.len() as u64;
         if total_ops == 0 {
             return Ok(());
         }
         let first_seq = self.next_seq.fetch_add(total_ops, Ordering::Relaxed);
         let last_seq = first_seq + total_ops - 1;
         if self.db_options.use_wal && !disable_wal {
-            self.write_wal_iter(first_seq, ops.len(), ops.iter().map(BatchOp::as_ref), sync)?;
+            self.write_wal_iter(first_seq, payload.len(), payload.iter_wal_refs(), sync)?;
         }
         let mut cf_mems = Vec::new();
         let total_delta =
-            self.apply_ops_to_cf_mems(first_seq, ops.iter(), &cfs_guard, &mut cf_mems)?;
+            self.apply_ops_to_cf_mems(first_seq, payload.iter_mem_ops(), &cfs_guard, &mut cf_mems)?;
         self.finish_mem_commit(last_seq, total_delta, &cf_mems, sync)
     }
 
@@ -400,6 +400,7 @@ impl DbInner {
             (frozen_id, imm_bytes)
         };
 
+        self.refresh_stall_fast_flag();
         if let Some(wbm) = &self.write_buffer_manager {
             wbm.schedule_free_mem(imm_bytes);
         }
@@ -407,6 +408,24 @@ impl DbInner {
             self.schedule_flush(cf.id);
         }
         Ok(frozen_id)
+    }
+
+    #[inline]
+    pub fn can_bypass_write_stall(&self) -> bool {
+        self.stall_fast_ok.load(Ordering::Acquire)
+            && !self.has_bg_error()
+            && self
+                .write_buffer_manager
+                .as_ref()
+                .is_none_or(|w| !w.should_stall())
+    }
+
+    pub fn refresh_stall_fast_flag(&self) {
+        let ok = matches!(
+            WriteStallController::evaluate(&self.sample_stall_pressure()),
+            StallDecision::None
+        );
+        self.stall_fast_ok.store(ok, Ordering::Release);
     }
 
     #[inline]

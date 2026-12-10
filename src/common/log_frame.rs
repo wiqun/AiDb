@@ -188,6 +188,31 @@ impl<W: LogSink> LogFrameWriter<W> {
         Ok((self.total_written - start_written) as usize)
     }
 
+    /// 原地填帧头写入 (`buf_with_header` 前 `LOG_HEADER_SIZE` 字节为预留帧头), 单帧容下时零拷贝写出.
+    pub fn add_record_in_place(&mut self, buf_with_header: &mut [u8]) -> Result<usize> {
+        if buf_with_header.len() < LOG_HEADER_SIZE {
+            return Err(Error::InvalidArgument(
+                "buf_with_header shorter than LOG_HEADER_SIZE".into(),
+            ));
+        }
+        let payload_len = buf_with_header.len() - LOG_HEADER_SIZE;
+        let leftover = LOG_BLOCK_SIZE - self.block_offset;
+        if leftover >= LOG_HEADER_SIZE && payload_len <= leftover - LOG_HEADER_SIZE {
+            let len_u16 = u16::try_from(payload_len)
+                .map_err(|_| Error::InvalidArgument("log fragment exceeds u16::MAX".into()))?;
+            buf_with_header[4..6].copy_from_slice(&len_u16.to_le_bytes());
+            buf_with_header[6] = RecordType::Full as u8;
+            let crc = mask_crc(crc32c(&buf_with_header[6..]));
+            buf_with_header[..4].copy_from_slice(&crc.to_le_bytes());
+            self.sink.write_all(buf_with_header)?;
+            let written = buf_with_header.len();
+            self.block_offset += written;
+            self.total_written += written as u64;
+            return Ok(written);
+        }
+        self.add_record(&buf_with_header[LOG_HEADER_SIZE..])
+    }
+
     fn emit_physical_record(&mut self, rec_type: RecordType, data: &[u8]) -> Result<()> {
         const STACK_BUF_SIZE: usize = 4096;
         let len_u16 = u16::try_from(data.len())
@@ -556,5 +581,42 @@ mod tests {
 
         let mut r2 = LogFrameReader::new(bad_order.as_slice());
         assert!(matches!(r2.read_record(), Err(Error::Corruption(_))));
+    }
+
+    #[test]
+    fn add_record_in_place_matches_add_record_byte_for_byte() {
+        let payloads = [
+            vec![],
+            b"short-wal-batch".to_vec(),
+            vec![0x5A; LOG_BLOCK_SIZE - LOG_HEADER_SIZE - 16],
+            b"cross-block-boundary-payload".to_vec(),
+            vec![0x7E; LOG_BLOCK_SIZE * 2 + 123],
+        ];
+
+        let mut expected_buf = Vec::new();
+        let mut expected_writer = LogFrameWriter::new(&mut expected_buf);
+        for p in &payloads {
+            expected_writer.add_record(p).expect("add_record");
+        }
+
+        let mut actual_buf = Vec::new();
+        let mut actual_writer = LogFrameWriter::new(&mut actual_buf);
+        for p in &payloads {
+            let mut framed = vec![0u8; LOG_HEADER_SIZE + p.len()];
+            framed[LOG_HEADER_SIZE..].copy_from_slice(p);
+            actual_writer
+                .add_record_in_place(&mut framed)
+                .expect("add_record_in_place");
+        }
+
+        assert_eq!(actual_buf, expected_buf);
+        let mut reader = LogFrameReader::new(actual_buf.as_slice());
+        for p in &payloads {
+            assert_eq!(
+                reader.read_record().expect("read"),
+                ReadFrameOutcome::Record(p.clone())
+            );
+        }
+        assert_eq!(reader.read_record().expect("eof"), ReadFrameOutcome::Eof);
     }
 }

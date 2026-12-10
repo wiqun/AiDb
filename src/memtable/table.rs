@@ -10,8 +10,8 @@ use parking_lot::RwLock;
 
 use crate::common::{
     Error, FragmentedRangeTombstones, RangeTombstone, Result, SequenceNumber, ValueType,
-    check_sequence, encode_internal_key, encode_internal_key_buffered, extract_sequence,
-    extract_user_key, extract_value_type, range_covers,
+    check_sequence, encode_internal_key_buffered, extract_sequence, extract_user_key,
+    extract_value_type, range_covers,
 };
 use crate::memtable::iterator::MemTableIterator;
 use crate::memtable::mem_key::{MemKey, MemKeyLike, MemKeyLookup};
@@ -427,9 +427,10 @@ impl MemTable {
         seq: SequenceNumber,
         vtype: ValueType,
     ) -> usize {
-        let encoded = encode_internal_key(key, seq, vtype);
-        let delta = encoded.len() + value.len() + SKIPLIST_NODE_OVERHEAD;
-        self.core.map.insert(MemKey::from_vec(encoded), value);
+        let delta = key.len() + 8 + value.len() + SKIPLIST_NODE_OVERHEAD;
+        self.core
+            .map
+            .insert(MemKey::encode_internal(key, seq, vtype), value);
         delta
     }
 

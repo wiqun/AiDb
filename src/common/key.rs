@@ -136,6 +136,14 @@ pub fn decode_internal_key(encoded: &[u8]) -> Result<(Vec<u8>, SequenceNumber, V
 /// 比较两段 `InternalKey`: `(user_key ASC, sequence DESC, value_type ASC)`.
 #[inline]
 pub fn compare_internal_key(a: &[u8], b: &[u8]) -> Ordering {
+    if a.len() >= 8 && b.len() >= 8 {
+        let au = &a[..a.len() - 8];
+        let bu = &b[..b.len() - 8];
+        return match au.cmp(bu) {
+            Ordering::Equal => a[a.len() - 8..].cmp(&b[b.len() - 8..]),
+            other => other,
+        };
+    }
     match extract_user_key(a).cmp(extract_user_key(b)) {
         Ordering::Equal => {
             let ta = a.get(a.len().saturating_sub(8)..).unwrap_or(a);

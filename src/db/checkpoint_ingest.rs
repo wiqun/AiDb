@@ -199,6 +199,7 @@ pub(crate) fn ingest_external_files(
             Vec::new(),
             |_, _| (),
         )?;
+        inner.refresh_stall_fast_flag();
         advance_committed_seq(inner, seq);
         Ok(())
     });
@@ -337,6 +338,7 @@ pub(crate) fn delete_files_in_range(
         begin_key,
         end_key,
     )?;
+    inner.refresh_stall_fast_flag();
     inner.try_gc();
     Ok(deleted_files)
 }

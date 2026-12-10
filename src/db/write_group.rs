@@ -6,13 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::common::{Error, Result, SequenceNumber};
 use crate::db::inner::{DbInner, PARALLEL_MEMTABLE_MIN_OPS, ParallelMemGroup, ParallelMemTask};
-use crate::db::open::op_cf_id;
 use crate::db::super_version::ColumnFamilyData;
 use crate::db::write_batch::WritePayload;
 use crate::db::write_thread::{GroupPlan, WriteSlot};
 use crate::manifest::DEFAULT_CF_ID;
 use crate::memtable::{MemBatchOp, MemTable};
-use crate::wal::BatchOp;
 
 #[derive(Clone, Copy)]
 struct CfStatsAcc {
@@ -67,11 +65,10 @@ impl DbInner {
         cf_mems: &mut Vec<(u32, Arc<ColumnFamilyData>, Arc<MemTable>)>,
     ) -> Result<usize>
     where
-        I: IntoIterator<Item = &'a BatchOp>,
+        I: IntoIterator<Item = (u32, MemBatchOp<'a>)>,
     {
         let mut accs: Vec<CfStatsAcc> = Vec::with_capacity(4);
-        for (cur_seq, op) in (first_seq..).zip(ops) {
-            let cid = op_cf_id(op);
+        for (cur_seq, (cid, mem_op)) in (first_seq..).zip(ops) {
             let pos = if let Some(p) = cf_mems.iter().position(|(id, _, _)| *id == cid) {
                 p
             } else if let Some(cf) = cfs_guard.get(&cid) {
@@ -86,7 +83,7 @@ impl DbInner {
                 accs.push(CfStatsAcc::new());
             }
             cf_mems[pos].2.ensure_writable_range(cur_seq, cur_seq)?;
-            let (p, r, d) = cf_mems[pos].2.insert_unchecked_op(cur_seq, as_mem_op(op));
+            let (p, r, d) = cf_mems[pos].2.insert_unchecked_op(cur_seq, mem_op);
             accs[pos].record(cur_seq, p, r, d);
         }
         Ok(commit_cf_accs(cf_mems, &accs))
@@ -99,11 +96,9 @@ impl DbInner {
         if let Some(err) = self.get_bg_error() {
             return GroupPlan::Serial(Err(err));
         }
-        let all_default = slots.iter().all(|s| {
-            s.payload
-                .as_ref()
-                .is_none_or(|p| p.as_slice().iter().all(|op| op_cf_id(op) == DEFAULT_CF_ID))
-        });
+        let all_default = slots
+            .iter()
+            .all(|s| s.payload.as_ref().is_none_or(WritePayload::all_default_cf));
         if all_default {
             return self.execute_default_cf_group_adaptive(slots);
         }
@@ -123,14 +118,13 @@ impl DbInner {
 
         for s in slots {
             any_sync |= s.sync;
-            let Some(ops) = s.payload.as_ref().map(WritePayload::as_slice) else {
+            let Some(payload) = s.payload.as_ref() else {
                 results.push(Ok(()));
                 valid_slots.push(false);
                 continue;
             };
             let mut bad: Option<Error> = None;
-            for op in ops {
-                let cid = op_cf_id(op);
+            for (cid, _) in payload.iter_mem_ops() {
                 if !cfs_guard.get(&cid).is_some_and(|c| !c.is_dropped()) {
                     bad = Some(Error::ColumnFamilyDropped(cid));
                     break;
@@ -140,9 +134,9 @@ impl DbInner {
                 results.push(Err(err));
                 valid_slots.push(false);
             } else {
-                total_ops += ops.len() as u64;
+                total_ops += payload.len() as u64;
                 if !s.disable_wal {
-                    wal_count += ops.len();
+                    wal_count += payload.len();
                 }
                 results.push(Ok(()));
                 valid_slots.push(true);
@@ -160,7 +154,7 @@ impl DbInner {
                 .iter()
                 .enumerate()
                 .filter(|&(i, s)| valid_slots[i] && !s.disable_wal)
-                .flat_map(|(_, s)| slot_ops(s).iter().map(BatchOp::as_ref));
+                .flat_map(|(_, s)| slot_payload_iter_wal(s));
             self.write_wal_iter(first_seq, wal_count, iter, any_sync)?;
         }
 
@@ -169,7 +163,7 @@ impl DbInner {
             .iter()
             .enumerate()
             .filter(|&(i, _)| valid_slots[i])
-            .flat_map(|(_, s)| slot_ops(s).iter());
+            .flat_map(|(_, s)| slot_payload_iter_mem(s));
         let total_delta = self.apply_ops_to_cf_mems(first_seq, ops, &cfs_guard, &mut cf_mems)?;
         self.finish_mem_commit(last_seq, total_delta, &cf_mems, any_sync)?;
         Ok(results)
@@ -201,7 +195,7 @@ impl DbInner {
             let iter = slots
                 .iter()
                 .filter(|s| !s.disable_wal)
-                .flat_map(|s| slot_ops(s).iter().map(BatchOp::as_ref));
+                .flat_map(slot_payload_iter_wal);
             if let Err(e) = self.write_wal_iter(first_seq, wal_count, iter, any_sync) {
                 return GroupPlan::Serial(Err(e));
             }
@@ -214,7 +208,10 @@ impl DbInner {
             return build_parallel_plan(slots, cf_mems, first_seq, last_seq, any_sync);
         }
 
-        let ops_iter = slots.iter().flat_map(|s| slot_ops(s).iter().map(as_mem_op));
+        let ops_iter = slots
+            .iter()
+            .flat_map(slot_payload_iter_mem)
+            .map(|(_, op)| op);
         let total_delta = match active_mem.apply_batch(first_seq, total_ops as usize, ops_iter) {
             Ok(d) => d,
             Err(e) => return GroupPlan::Serial(Err(e)),
@@ -238,11 +235,10 @@ impl DbInner {
         let cfs_guard = self.cf_registry.read_cfs();
         for s in slots {
             any_sync |= s.sync;
-            let Some(ops) = s.payload.as_ref().map(WritePayload::as_slice) else {
+            let Some(payload) = s.payload.as_ref() else {
                 continue;
             };
-            for op in ops {
-                let cid = op_cf_id(op);
+            for (cid, _) in payload.iter_mem_ops() {
                 if !cf_mems.iter().any(|(id, _, _)| *id == cid) {
                     let Some(cf) = cfs_guard.get(&cid).filter(|c| !c.is_dropped()) else {
                         drop(cfs_guard);
@@ -252,9 +248,9 @@ impl DbInner {
                     cf_mems.push((cid, Arc::clone(cf), mem));
                 }
             }
-            total_ops += ops.len() as u64;
+            total_ops += payload.len() as u64;
             if !s.disable_wal {
-                wal_count += ops.len();
+                wal_count += payload.len();
             }
         }
         if total_ops == 0 {
@@ -270,7 +266,7 @@ impl DbInner {
             let iter = slots
                 .iter()
                 .filter(|s| !s.disable_wal)
-                .flat_map(|s| slot_ops(s).iter().map(BatchOp::as_ref));
+                .flat_map(slot_payload_iter_wal);
             if let Err(e) = self.write_wal_iter(first_seq, wal_count, iter, any_sync) {
                 return GroupPlan::Serial(Err(e));
             }
@@ -287,15 +283,14 @@ impl DbInner {
         let Some(p) = slot.payload.as_ref() else {
             return Ok(());
         };
-        let ops = p.as_slice();
         let delta = if task.group.cf_mems.len() == 1 {
             task.group.cf_mems[0].2.apply_batch(
                 task.start_seq,
-                ops.len(),
-                ops.iter().map(as_mem_op),
+                p.len(),
+                p.iter_mem_ops().map(|(_, op)| op),
             )?
         } else {
-            apply_slot_multi_cf(&task.group.cf_mems, task.start_seq, ops)?
+            apply_slot_multi_cf(&task.group.cf_mems, task.start_seq, p)?
         };
         if delta > 0 {
             task.group.total_delta.fetch_add(delta, Ordering::Relaxed);
@@ -330,7 +325,7 @@ fn build_parallel_plan(
     let mut tasks = Vec::with_capacity(slots.len());
     let mut cur_seq = first_seq;
     for s in slots {
-        let len = slot_ops(s).len() as u64;
+        let len = s.payload.as_ref().map_or(0, WritePayload::len) as u64;
         tasks.push(ParallelMemTask {
             group: Arc::clone(&group),
             start_seq: cur_seq,
@@ -343,32 +338,31 @@ fn build_parallel_plan(
 fn apply_slot_multi_cf(
     cf_mems: &[(u32, Arc<ColumnFamilyData>, Arc<MemTable>)],
     start_seq: SequenceNumber,
-    ops: &[BatchOp],
+    payload: &WritePayload,
 ) -> Result<usize> {
     let mut accs = vec![CfStatsAcc::new(); cf_mems.len()];
-    for (idx, op) in ops.iter().enumerate() {
+    for (idx, (cid, mem_op)) in payload.iter_mem_ops().enumerate() {
         let cur_seq = start_seq + idx as u64;
-        let cid = op_cf_id(op);
         let Some(pos) = cf_mems.iter().position(|(id, _, _)| *id == cid) else {
             continue;
         };
         cf_mems[pos].2.ensure_writable_range(cur_seq, cur_seq)?;
-        let (p, r, d) = cf_mems[pos].2.insert_unchecked_op(cur_seq, as_mem_op(op));
+        let (p, r, d) = cf_mems[pos].2.insert_unchecked_op(cur_seq, mem_op);
         accs[pos].record(cur_seq, p, r, d);
     }
     Ok(commit_cf_accs(cf_mems, &accs))
 }
 
-pub(super) fn as_mem_op(op: &BatchOp) -> MemBatchOp<'_> {
-    match op {
-        BatchOp::Put { key, value, .. } => MemBatchOp::Put(key, value.clone()),
-        BatchOp::Delete { key, .. } => MemBatchOp::Delete(key),
-        BatchOp::Merge { key, operand, .. } => MemBatchOp::Merge(key, operand.clone()),
-        BatchOp::DeleteRange { start, end, .. } => MemBatchOp::DeleteRange(start, end),
-    }
+#[inline]
+fn slot_payload_iter_wal(
+    slot: &Arc<WriteSlot<WritePayload, ParallelMemTask>>,
+) -> impl Iterator<Item = crate::wal::BatchOpRef<'_>> {
+    slot.payload.iter().flat_map(WritePayload::iter_wal_refs)
 }
 
 #[inline]
-fn slot_ops(slot: &WriteSlot<WritePayload, ParallelMemTask>) -> &[BatchOp] {
-    slot.payload.as_ref().map_or(&[], WritePayload::as_slice)
+fn slot_payload_iter_mem(
+    slot: &Arc<WriteSlot<WritePayload, ParallelMemTask>>,
+) -> impl Iterator<Item = (u32, MemBatchOp<'_>)> {
+    slot.payload.iter().flat_map(WritePayload::iter_mem_ops)
 }

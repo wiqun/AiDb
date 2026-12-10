@@ -1,43 +1,225 @@
-//! 跨 `ColumnFamily` 原子写批 (`WriteBatch`).
+//! 跨 `ColumnFamily` 原子写批 (`WriteBatch`) 与紧凑连续缓冲载荷 (`WritePayload`).
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 
+use crate::db::open::op_cf_id;
 use crate::db::options::ColumnFamilyHandle;
 use crate::manifest::DEFAULT_CF_ID;
-use crate::wal::BatchOp;
+use crate::memtable::MemBatchOp;
+use crate::wal::{BatchOp, BatchOpRef, BatchOpTag};
 
-/// 写管线内部载荷: 单条操作免 `Vec` 堆分配, 多条复用 `WriteBatch` 切片.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpMeta {
+    pub tag: BatchOpTag,
+    pub cf_id: u32,
+    pub start: usize,
+    pub split: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompactBatch {
+    pub data: Bytes,
+    pub metas: Vec<OpMeta>,
+    pub all_default_cf: bool,
+}
+
+impl CompactBatch {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.metas.len()
+    }
+}
+
+/// 写管线内部载荷: 单条 `Put` 合并一次堆分配, 多条复用连续 `Bytes` 零拷贝切分.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WritePayload {
+    SinglePut {
+        cf_id: u32,
+        key_len: usize,
+        buf: Bytes,
+    },
     Single(BatchOp),
-    Batch(Vec<BatchOp>),
+    Compact(CompactBatch),
 }
 
 impl WritePayload {
     #[inline]
-    pub(crate) fn as_slice(&self) -> &[BatchOp] {
-        match self {
-            Self::Single(op) => std::slice::from_ref(op),
-            Self::Batch(ops) => ops.as_slice(),
+    pub(crate) fn single_put(cf_id: u32, key: &[u8], value: &[u8]) -> Self {
+        let mut buf = BytesMut::with_capacity(key.len() + value.len());
+        buf.put_slice(key);
+        buf.put_slice(value);
+        Self::SinglePut {
+            cf_id,
+            key_len: key.len(),
+            buf: buf.freeze(),
         }
     }
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.as_slice().len()
+        match self {
+            Self::SinglePut { .. } | Self::Single(_) => 1,
+            Self::Compact(c) => c.len(),
+        }
     }
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
+        match self {
+            Self::SinglePut { .. } | Self::Single(_) => false,
+            Self::Compact(c) => c.metas.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn all_default_cf(&self) -> bool {
+        match self {
+            Self::SinglePut { cf_id, .. } => *cf_id == DEFAULT_CF_ID,
+            Self::Single(op) => op_cf_id(op) == DEFAULT_CF_ID,
+            Self::Compact(c) => c.all_default_cf,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn iter_wal_refs(&self) -> WriteWalIter<'_> {
+        match self {
+            Self::SinglePut {
+                cf_id,
+                key_len,
+                buf,
+            } => WriteWalIter::Single(Some(BatchOpRef::Put {
+                cf_id: *cf_id,
+                key: &buf[..*key_len],
+                value: &buf[*key_len..],
+            })),
+            Self::Single(op) => WriteWalIter::Single(Some(op.as_ref())),
+            Self::Compact(c) => WriteWalIter::Compact(c.data.as_ref(), c.metas.iter()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn iter_mem_ops(&self) -> WriteMemIter<'_> {
+        match self {
+            Self::SinglePut {
+                cf_id,
+                key_len,
+                buf,
+            } => WriteMemIter::SinglePut(Some((*cf_id, *key_len, buf))),
+            Self::Single(op) => WriteMemIter::Single(Some(op)),
+            Self::Compact(c) => WriteMemIter::Compact(&c.data, c.metas.iter()),
+        }
     }
 }
 
-/// 原子批量写操作集合 (支持跨 `ColumnFamily` 混合写入).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum WriteWalIter<'a> {
+    Single(Option<BatchOpRef<'a>>),
+    Compact(&'a [u8], std::slice::Iter<'a, OpMeta>),
+}
+
+impl<'a> Iterator for WriteWalIter<'a> {
+    type Item = BatchOpRef<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(opt) => opt.take(),
+            Self::Compact(base, iter) => iter.next().map(|m| match m.tag {
+                BatchOpTag::Put => BatchOpRef::Put {
+                    cf_id: m.cf_id,
+                    key: &base[m.start..m.split],
+                    value: &base[m.split..m.end],
+                },
+                BatchOpTag::Delete => BatchOpRef::Delete {
+                    cf_id: m.cf_id,
+                    key: &base[m.start..m.end],
+                },
+                BatchOpTag::Merge => BatchOpRef::Merge {
+                    cf_id: m.cf_id,
+                    key: &base[m.start..m.split],
+                    operand: &base[m.split..m.end],
+                },
+                BatchOpTag::DeleteRange => BatchOpRef::DeleteRange {
+                    cf_id: m.cf_id,
+                    start: &base[m.start..m.split],
+                    end: &base[m.split..m.end],
+                },
+            }),
+        }
+    }
+}
+
+pub(crate) enum WriteMemIter<'a> {
+    SinglePut(Option<(u32, usize, &'a Bytes)>),
+    Single(Option<&'a BatchOp>),
+    Compact(&'a Bytes, std::slice::Iter<'a, OpMeta>),
+}
+
+impl<'a> Iterator for WriteMemIter<'a> {
+    type Item = (u32, MemBatchOp<'a>);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::SinglePut(opt) => opt.take().map(|(cf_id, key_len, buf)| {
+                (
+                    cf_id,
+                    MemBatchOp::Put(&buf[..key_len], buf.slice(key_len..)),
+                )
+            }),
+            Self::Single(opt) => opt.take().map(|op| (op_cf_id(op), batch_op_as_mem(op))),
+            Self::Compact(data, iter) => {
+                let data_ref: &'a Bytes = data;
+                iter.next().map(|m| {
+                    let base = data_ref.as_ref();
+                    let mem_op = match m.tag {
+                        BatchOpTag::Put => {
+                            MemBatchOp::Put(&base[m.start..m.split], data_ref.slice(m.split..m.end))
+                        }
+                        BatchOpTag::Delete => MemBatchOp::Delete(&base[m.start..m.end]),
+                        BatchOpTag::Merge => MemBatchOp::Merge(
+                            &base[m.start..m.split],
+                            data_ref.slice(m.split..m.end),
+                        ),
+                        BatchOpTag::DeleteRange => {
+                            MemBatchOp::DeleteRange(&base[m.start..m.split], &base[m.split..m.end])
+                        }
+                    };
+                    (m.cf_id, mem_op)
+                })
+            }
+        }
+    }
+}
+
+#[inline]
+fn batch_op_as_mem(op: &BatchOp) -> MemBatchOp<'_> {
+    match op {
+        BatchOp::Put { key, value, .. } => MemBatchOp::Put(key, value.clone()),
+        BatchOp::Delete { key, .. } => MemBatchOp::Delete(key),
+        BatchOp::Merge { key, operand, .. } => MemBatchOp::Merge(key, operand.clone()),
+        BatchOp::DeleteRange { start, end, .. } => MemBatchOp::DeleteRange(start, end),
+    }
+}
+
+/// 原子批量写操作集合 (支持跨 `ColumnFamily` 混合写入, 内部紧凑连续缓冲).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteBatch {
-    ops: Vec<BatchOp>,
+    data: BytesMut,
+    metas: Vec<OpMeta>,
+    all_default_cf: bool,
     approx_bytes: usize,
+}
+
+impl Default for WriteBatch {
+    fn default() -> Self {
+        Self {
+            data: BytesMut::new(),
+            metas: Vec::new(),
+            all_default_cf: true,
+            approx_bytes: 0,
+        }
+    }
 }
 
 impl WriteBatch {
@@ -47,139 +229,127 @@ impl WriteBatch {
 
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            ops: Vec::with_capacity(capacity),
+            data: BytesMut::with_capacity(capacity.saturating_mul(128).min(256 * 1024)),
+            metas: Vec::with_capacity(capacity),
+            all_default_cf: true,
             approx_bytes: 0,
         }
     }
 
     pub fn put(&mut self, key: &[u8], value: &[u8]) {
-        self.put_cf_id(DEFAULT_CF_ID, key, value);
+        self.push_pair(BatchOpTag::Put, DEFAULT_CF_ID, key, value, 16);
     }
 
     pub fn put_cf(&mut self, cf: &ColumnFamilyHandle, key: &[u8], value: &[u8]) {
-        self.put_cf_id(cf.id(), key, value);
+        self.push_pair(BatchOpTag::Put, cf.id(), key, value, 16);
     }
 
     pub fn delete(&mut self, key: &[u8]) {
-        self.delete_cf_id(DEFAULT_CF_ID, key);
+        self.push_single(BatchOpTag::Delete, DEFAULT_CF_ID, key, 12);
     }
 
     pub fn delete_cf(&mut self, cf: &ColumnFamilyHandle, key: &[u8]) {
-        self.delete_cf_id(cf.id(), key);
+        self.push_single(BatchOpTag::Delete, cf.id(), key, 12);
     }
 
     pub fn merge(&mut self, key: &[u8], operand: &[u8]) {
-        self.merge_cf_id(DEFAULT_CF_ID, key, operand);
+        self.push_pair(BatchOpTag::Merge, DEFAULT_CF_ID, key, operand, 16);
     }
 
     pub fn merge_cf(&mut self, cf: &ColumnFamilyHandle, key: &[u8], operand: &[u8]) {
-        self.merge_cf_id(cf.id(), key, operand);
+        self.push_pair(BatchOpTag::Merge, cf.id(), key, operand, 16);
     }
 
     pub fn delete_range(&mut self, start: &[u8], end: &[u8]) {
-        self.delete_range_cf_id(DEFAULT_CF_ID, start, end);
+        self.push_pair(BatchOpTag::DeleteRange, DEFAULT_CF_ID, start, end, 16);
     }
 
     pub fn delete_range_cf(&mut self, cf: &ColumnFamilyHandle, start: &[u8], end: &[u8]) {
-        self.delete_range_cf_id(cf.id(), start, end);
+        self.push_pair(BatchOpTag::DeleteRange, cf.id(), start, end, 16);
     }
 
-    /// 零拷贝追加 `Put`, 直接接管 `Bytes` 所有权.
+    /// 零拷贝语义入口: 追加 `Put` 至紧凑批缓冲.
     pub fn put_cf_bytes(&mut self, cf: &ColumnFamilyHandle, key: Bytes, value: Bytes) {
-        self.approx_bytes += key.len() + value.len() + 16;
-        self.ops.push(BatchOp::Put {
-            cf_id: cf.id(),
-            key,
-            value,
-        });
+        self.push_pair(BatchOpTag::Put, cf.id(), &key, &value, 16);
     }
 
-    /// 零拷贝追加 `Delete`, 直接接管 `Bytes` 所有权.
+    /// 零拷贝语义入口: 追加 `Delete` 至紧凑批缓冲.
     pub fn delete_cf_bytes(&mut self, cf: &ColumnFamilyHandle, key: Bytes) {
-        self.approx_bytes += key.len() + 12;
-        self.ops.push(BatchOp::Delete {
-            cf_id: cf.id(),
-            key,
-        });
+        self.push_single(BatchOpTag::Delete, cf.id(), &key, 12);
     }
 
-    /// 零拷贝追加 `Merge`, 直接接管 `Bytes` 所有权.
+    /// 零拷贝语义入口: 追加 `Merge` 至紧凑批缓冲.
     pub fn merge_cf_bytes(&mut self, cf: &ColumnFamilyHandle, key: Bytes, operand: Bytes) {
-        self.approx_bytes += key.len() + operand.len() + 16;
-        self.ops.push(BatchOp::Merge {
-            cf_id: cf.id(),
-            key,
-            operand,
-        });
+        self.push_pair(BatchOpTag::Merge, cf.id(), &key, &operand, 16);
     }
 
-    /// 零拷贝追加 `DeleteRange`, 直接接管 `Bytes` 所有权.
+    /// 零拷贝语义入口: 追加 `DeleteRange` 至紧凑批缓冲.
     pub fn delete_range_cf_bytes(&mut self, cf: &ColumnFamilyHandle, start: Bytes, end: Bytes) {
-        self.approx_bytes += start.len() + end.len() + 16;
-        self.ops.push(BatchOp::DeleteRange {
-            cf_id: cf.id(),
-            start,
-            end,
-        });
+        self.push_pair(BatchOpTag::DeleteRange, cf.id(), &start, &end, 16);
     }
 
     pub fn len(&self) -> usize {
-        self.ops.len()
+        self.metas.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ops.is_empty()
+        self.metas.is_empty()
     }
 
     pub fn clear(&mut self) {
-        self.ops.clear();
+        self.data.clear();
+        self.metas.clear();
+        self.all_default_cf = true;
         self.approx_bytes = 0;
-    }
-
-    pub fn ops(&self) -> &[BatchOp] {
-        &self.ops
     }
 
     pub fn approx_bytes(&self) -> usize {
         self.approx_bytes
     }
 
-    pub(crate) fn into_ops(self) -> Vec<BatchOp> {
-        self.ops
+    pub(crate) fn into_payload(self) -> WritePayload {
+        WritePayload::Compact(CompactBatch {
+            data: self.data.freeze(),
+            metas: self.metas,
+            all_default_cf: self.all_default_cf,
+        })
     }
 
-    fn put_cf_id(&mut self, cf_id: u32, key: &[u8], value: &[u8]) {
-        self.approx_bytes += key.len() + value.len() + 16;
-        self.ops.push(BatchOp::Put {
+    #[inline]
+    fn push_pair(&mut self, tag: BatchOpTag, cf_id: u32, a: &[u8], b: &[u8], overhead: usize) {
+        if cf_id != DEFAULT_CF_ID {
+            self.all_default_cf = false;
+        }
+        let start = self.data.len();
+        self.data.put_slice(a);
+        let split = self.data.len();
+        self.data.put_slice(b);
+        let end = self.data.len();
+        self.approx_bytes += a.len() + b.len() + overhead;
+        self.metas.push(OpMeta {
+            tag,
             cf_id,
-            key: Bytes::copy_from_slice(key),
-            value: Bytes::copy_from_slice(value),
+            start,
+            split,
+            end,
         });
     }
 
-    fn delete_cf_id(&mut self, cf_id: u32, key: &[u8]) {
-        self.approx_bytes += key.len() + 12;
-        self.ops.push(BatchOp::Delete {
+    #[inline]
+    fn push_single(&mut self, tag: BatchOpTag, cf_id: u32, a: &[u8], overhead: usize) {
+        if cf_id != DEFAULT_CF_ID {
+            self.all_default_cf = false;
+        }
+        let start = self.data.len();
+        self.data.put_slice(a);
+        let end = self.data.len();
+        self.approx_bytes += a.len() + overhead;
+        self.metas.push(OpMeta {
+            tag,
             cf_id,
-            key: Bytes::copy_from_slice(key),
-        });
-    }
-
-    fn merge_cf_id(&mut self, cf_id: u32, key: &[u8], operand: &[u8]) {
-        self.approx_bytes += key.len() + operand.len() + 16;
-        self.ops.push(BatchOp::Merge {
-            cf_id,
-            key: Bytes::copy_from_slice(key),
-            operand: Bytes::copy_from_slice(operand),
-        });
-    }
-
-    fn delete_range_cf_id(&mut self, cf_id: u32, start: &[u8], end: &[u8]) {
-        self.approx_bytes += start.len() + end.len() + 16;
-        self.ops.push(BatchOp::DeleteRange {
-            cf_id,
-            start: Bytes::copy_from_slice(start),
-            end: Bytes::copy_from_slice(end),
+            start,
+            split: end,
+            end,
         });
     }
 }
