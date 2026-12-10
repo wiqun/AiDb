@@ -26,8 +26,23 @@ thiserror = "2"
 zstd = { version = "0.13", optional = true }
 
 [dev-dependencies]
+hdrhistogram = "7"
+rand = "0.9"
+rand_chacha = "0.9"
 serde_json = "1"
 tempfile = "3"
+
+[[test]]
+name = "functional"
+path = ".agents/tests/functional/mod.rs"
+
+[[test]]
+name = "resilience"
+path = ".agents/tests/resilience/mod.rs"
+
+[[example]]
+name = "db_bench"
+path = "bench/db_bench/main.rs"
 
 [lints.clippy]
 all = "warn"

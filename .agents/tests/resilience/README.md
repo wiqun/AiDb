@@ -5,14 +5,14 @@
 ## 1. 前置安全与环境检查
 
 - **隔离环境确认**: 所有测试均在独立 `tempfile::TempDir` 内运行, 严禁指向生产或共享目录;
-- **辅助工作进程**: `sigkill_recovery` 自动拉起独立工作子进程并发送真实 `SIGKILL`.
+- **辅助工作进程**: `sigkill_recovery` 自动通过 `current_exe()` 拉起 `#[ignore]` 工作子进程并发送真实 `SIGKILL`.
 
 ## 2. 环境变量与执行命令
 
 ```sh
-cargo test --manifest-path .agents/tests/Cargo.toml --test resilience
+cargo test --test resilience
 AIDB_ORACLE_SEED=0xA1DB20261126 AIDB_ORACLE_OPS=1500 \
-  cargo test --manifest-path .agents/tests/Cargo.toml --test resilience -- concurrent_oracle
+  cargo test --test resilience -- concurrent_oracle
 ```
 
 ## 3. 容错与稳定性测试场景清单 (`5` `[RF]` + `1` `[RS]`)

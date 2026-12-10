@@ -16,11 +16,12 @@
     "docs/adr",
     "docs/agents",
     "GLOSSARY-MAP.md",
-    "CODING_STANDARDS.md"
+    "CODING_STANDARDS.md",
+    ".agents/tests/adr",
+    ".agents/tests/GLOSSARY.md"
   ],
   "adr": {
     "dir": ".agents/adr",
-    "test_dir": ".agents/tests/adr",
     "filename_pattern": "^[0-9]{4}-[a-z0-9-]+\\.md$",
     "allowed_statuses": [
       "Proposed",
@@ -44,7 +45,6 @@
   },
   "glossary": {
     "file": "GLOSSARY.md",
-    "test_file": ".agents/tests/GLOSSARY.md",
     "check_forbidden_synonyms": true
   },
   "architecture": {

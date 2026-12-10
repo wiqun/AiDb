@@ -140,8 +140,8 @@ def extract_section(md: str, heading: str) -> str:
     return m.group(1).strip() if m else ""
 
 
-def _collect_adrs_in_dir(adr_dir: Path, scope: str) -> list[dict]:
-    """扫描单个 ADR 目录并收集历史决策与否决方案."""
+def _collect_adrs_in_dir(adr_dir: Path) -> list[dict]:
+    """扫描 ADR 目录并收集历史决策与否决方案."""
     adrs: list[dict] = []
     for p in sorted(adr_dir.glob("*.md")):
         if p.name.upper() == "INDEX.MD":
@@ -151,8 +151,6 @@ def _collect_adrs_in_dir(adr_dir: Path, scope: str) -> list[dict]:
         h1 = extract_h1(raw, p.stem)
         adr_id_raw, title = (h1.split(":", 1) + [""])[:2]
         adr_id = adr_id_raw.strip()
-        if scope == "tests" and not adr_id.startswith("TEST-"):
-            adr_id = f"TEST-{adr_id}"
         status_m = re.search(r"-\s*\*\*状态\*\*:\s*(.+)", raw)
         comp_m = re.search(r"-\s*\*\*关联组件\*\*:\s*(.+)", raw)
         fm_comps = meta.get("components", "").strip("[] ")
@@ -165,7 +163,7 @@ def _collect_adrs_in_dir(adr_dir: Path, scope: str) -> list[dict]:
         status = meta.get("status") or (status_m.group(1).strip() if status_m else "Accepted")
         adrs.append({
             "id": adr_id,
-            "scope": scope,
+            "scope": "main",
             "title": (title or adr_id_raw).strip(),
             "status": status,
             "components": comps,
@@ -177,16 +175,12 @@ def _collect_adrs_in_dir(adr_dir: Path, scope: str) -> list[dict]:
 
 
 def collect_adrs(root: Path, manifest: dict | None = None) -> list[dict]:
-    """扫描主 ADR 目录与可选黑盒测试 ADR 目录."""
+    """扫描主 ADR 目录."""
     cfg = (manifest or {}).get("adr", {})
     main_rel = cfg.get("dir", ".agents/adr").strip("/")
-    test_rel = cfg.get("test_dir", ".agents/tests/adr").strip("/")
-    adrs: list[dict] = []
     if main_rel and (root / main_rel).is_dir():
-        adrs.extend(_collect_adrs_in_dir(root / main_rel, "main"))
-    if test_rel and test_rel != main_rel and (root / test_rel).is_dir():
-        adrs.extend(_collect_adrs_in_dir(root / test_rel, "tests"))
-    return adrs
+        return _collect_adrs_in_dir(root / main_rel)
+    return []
 
 
 def collect_tests(root: Path, components: list[dict]) -> list[dict]:

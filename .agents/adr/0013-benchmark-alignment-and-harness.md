@@ -1,10 +1,10 @@
 ---
-status: Accepted
+status: Superseded
 date: 2026-11-26
 components: [tests]
-related: [0001-user-storage-contract]
+related: [0012-user-storage-contract]
 supersedes:
-superseded_by:
+superseded_by: 0015-blackbox-db-bench-and-python-orchestrator
 reason:
 ---
 

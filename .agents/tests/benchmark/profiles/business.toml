@@ -1,0 +1,48 @@
+[[scenarios]]
+id = "scanhotget"
+display_name = "[PB] 混扫抗污染热点点查"
+benchmarks = ["scanhotget"]
+seed_benchmarks = ["fillseq", "compact"]
+warmup_mode = "fixed"
+warmup_window_s = 1
+[scenarios.params]
+num = 4000
+reads = 60000
+threads = 4
+value_size = 16384
+compression_type = "lz4"
+cache_size = 16777216
+
+[[scenarios]]
+id = "tombstonescan"
+display_name = "[PB] 高墓碑密度扫描"
+benchmarks = ["tombstonescan"]
+seed_benchmarks = ["fillrandom"]
+warmup_mode = "none"
+[scenarios.params]
+num = 60000
+threads = 1
+value_size = 256
+compression_type = "lz4"
+cache_size = 16777216
+
+[[scenarios]]
+id = "hotmerge"
+display_name = "[PB] 热点 Merge 累加"
+benchmarks = ["hotmerge"]
+warmup_mode = "none"
+[scenarios.params]
+num = 64000
+threads = 8
+compression_type = "lz4"
+
+[[scenarios]]
+id = "bulkingest"
+display_name = "[PB] 外部 SST 零重写导入"
+benchmarks = ["bulkingest"]
+warmup_mode = "none"
+[scenarios.params]
+num = 80000
+threads = 1
+value_size = 1024
+compression_type = "lz4"
