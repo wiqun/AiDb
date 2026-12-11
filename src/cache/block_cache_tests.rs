@@ -258,3 +258,62 @@ fn block_cache_concurrent_parsed_hits_and_second_chance_eviction() {
     }
     assert!(cache.get_parsed::<u64>(&k0, BlockPriority::Data).is_ok());
 }
+
+#[test]
+fn block_cache_with_parsed_borrows_hot_entry_and_promotes_cold() {
+    let cfg = BlockCacheConfig {
+        capacity: 1024,
+        num_shards: 1,
+        high_pri_pool_ratio: 0.25,
+        hot_data_ratio: 0.5,
+    };
+    let cache = BlockCache::new(cfg, None).unwrap();
+    let k_data = key(1, 1, 0);
+    let k_raw = key(1, 1, 128);
+    let k_miss = key(1, 1, 256);
+
+    cache.insert_parsed(
+        k_data,
+        Bytes::from(vec![1u8; 64]),
+        Arc::new(42u64),
+        BlockPriority::Data,
+    );
+    cache.insert(k_raw, Bytes::from(vec![2u8; 64]), BlockPriority::Data);
+
+    // 1. 冷块晋升热段并通过闭包借用
+    let v1 = cache
+        .with_parsed::<u64, _>(&k_data, BlockPriority::Data, |v| *v + 1)
+        .unwrap();
+    assert_eq!(v1, 43);
+
+    // 2. 热块并发读借用命中
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let c = Arc::clone(&cache);
+        handles.push(thread::spawn(move || {
+            for _ in 0..200 {
+                let res = c
+                    .with_parsed::<u64, _>(&k_data, BlockPriority::Data, |v| *v * 2)
+                    .unwrap();
+                assert_eq!(res, 84);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // 3. 未命中与类型不匹配回退
+    assert!(matches!(
+        cache.with_parsed::<u64, _>(&k_miss, BlockPriority::Data, |v| *v),
+        Err(None)
+    ));
+    assert!(matches!(
+        cache.with_parsed::<u64, _>(&k_raw, BlockPriority::Data, |v| *v),
+        Err(Some(_))
+    ));
+    assert!(matches!(
+        cache.with_parsed::<String, _>(&k_data, BlockPriority::Data, |s| s.len()),
+        Err(Some(_))
+    ));
+}
