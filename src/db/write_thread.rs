@@ -2,7 +2,9 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -29,13 +31,13 @@ const YIELD_SAMPLING_MASK: u32 = 63;
 
 struct ParallelJoin<T, P> {
     slots: Vec<Arc<WriteSlot<T, P>>>,
+    shared: P,
     remaining: AtomicUsize,
     first_err: Mutex<Option<Error>>,
 }
 
 struct ParallelDispatch<T, P> {
     join: Arc<ParallelJoin<T, P>>,
-    arg: P,
     slot_idx: usize,
 }
 
@@ -44,6 +46,7 @@ pub struct WriteSlot<T, P = ()> {
     pub payload: Option<T>,
     pub sync: bool,
     pub disable_wal: bool,
+    pub parallel_seq: AtomicU64,
     exclusive: bool,
     state: AtomicU8,
     parallel_dispatch: Mutex<Option<ParallelDispatch<T, P>>>,
@@ -58,6 +61,7 @@ impl<T, P> WriteSlot<T, P> {
             payload,
             sync,
             disable_wal,
+            parallel_seq: AtomicU64::new(0),
             exclusive,
             state: AtomicU8::new(STATE_QUEUED),
             parallel_dispatch: Mutex::new(None),
@@ -79,6 +83,7 @@ impl<T, P> WriteSlot<T, P> {
             slot.payload = Some(payload);
             slot.sync = sync;
             slot.disable_wal = disable_wal;
+            *slot.parallel_seq.get_mut() = 0;
             slot.exclusive = false;
             *slot.state.get_mut() = STATE_QUEUED;
             *slot.parallel_dispatch.get_mut() = None;
@@ -91,11 +96,11 @@ impl<T, P> WriteSlot<T, P> {
     }
 }
 
-/// 组提交执行计划: 全组共享结果, 逐槽串行结果, 或由 `WriteThread` 内部扇出并聚合的并行任务列表.
+/// 组提交执行计划: 全组共享结果, 逐槽串行结果, 或由 `WriteThread` 内部扇出并聚合的共享并行上下文.
 pub enum GroupPlan<P> {
     SerialAll(Result<()>),
     Serial(Result<Vec<Result<()>>>),
-    Parallel { tasks: Vec<P> },
+    Parallel { shared: P },
 }
 
 struct LeaderGuard<'a, T, P> {
@@ -321,30 +326,22 @@ impl<T, P> WriteThread<T, P> {
         let mut batch = self.drain_leader_batch();
         let mut lg = LeaderGuard::new(self);
         match group_fn(&batch) {
-            GroupPlan::Parallel { tasks } => {
-                if tasks.len() != batch.len() {
+            GroupPlan::Parallel { shared } => {
+                let n = batch.len();
+                if n == 0 {
                     drop(lg);
-                    let err = Error::InvalidState("parallel task count mismatch".into());
-                    for s in batch.iter().skip(1) {
-                        Self::complete_slot_err(s, err.clone_error());
-                    }
-                    return Err(err);
+                    return Ok(());
                 }
                 let join = Arc::new(ParallelJoin {
                     slots: batch,
-                    remaining: AtomicUsize::new(tasks.len()),
+                    shared,
+                    remaining: AtomicUsize::new(n),
                     first_err: Mutex::new(None),
                 });
                 lg.disarm();
-                let mut iter = tasks.into_iter().enumerate();
-                let Some((_, leader_arg)) = iter.next() else {
-                    self.release_leadership();
-                    return Ok(());
-                };
-                for (idx, arg) in iter {
+                for idx in 1..n {
                     *join.slots[idx].parallel_dispatch.lock() = Some(ParallelDispatch {
                         join: Arc::clone(&join),
-                        arg,
                         slot_idx: idx,
                     });
                     set_slot_state(&join.slots[idx], STATE_PARALLEL_WORK);
@@ -352,11 +349,7 @@ impl<T, P> WriteThread<T, P> {
                 let leader_slot = Arc::clone(&join.slots[0]);
                 self.run_parallel_slot(
                     &leader_slot,
-                    ParallelDispatch {
-                        join,
-                        arg: leader_arg,
-                        slot_idx: 0,
-                    },
+                    ParallelDispatch { join, slot_idx: 0 },
                     parallel_fn,
                     finalize_fn,
                 )
@@ -417,7 +410,7 @@ impl<T, P> WriteThread<T, P> {
         FP: FnOnce(&WriteSlot<T, P>, &P) -> Result<()>,
         FF: FnOnce(&P) -> Result<()>,
     {
-        if let Err(e) = parallel_fn(slot, &dispatch.arg) {
+        if let Err(e) = parallel_fn(slot, &dispatch.join.shared) {
             let mut g = dispatch.join.first_err.lock();
             if g.is_none() {
                 *g = Some(e);
@@ -429,7 +422,7 @@ impl<T, P> WriteThread<T, P> {
             let group_err = dispatch.join.first_err.lock().take();
             let final_res = match group_err {
                 Some(e) => Err(e),
-                None => finalize_fn(&dispatch.arg),
+                None => finalize_fn(&dispatch.join.shared),
             };
             self.release_leadership();
             match &final_res {
@@ -518,23 +511,29 @@ impl<T, P> WriteThread<T, P> {
                 let spin_begin = Instant::now();
                 let mut iter_begin = spin_begin;
                 let mut slow_yields = 0usize;
-                while iter_begin.duration_since(spin_begin).as_micros() <= u128::from(MAX_YIELD_US)
-                {
+                let mut yields = 0u32;
+                loop {
                     std::thread::yield_now();
                     st = slot.state.load(Ordering::Acquire);
                     if state_in_mask(st, goal_mask) {
                         would_spin_again = true;
                         break;
                     }
-                    let now = Instant::now();
-                    if now.duration_since(iter_begin).as_micros() >= u128::from(SLOW_YIELD_US) {
-                        slow_yields += 1;
-                        if slow_yields >= MAX_SLOW_YIELDS {
-                            update_ctx = true;
+                    yields = yields.wrapping_add(1);
+                    if (yields & 3) == 0 {
+                        let now = Instant::now();
+                        if now.duration_since(spin_begin).as_micros() > u128::from(MAX_YIELD_US) {
                             break;
                         }
+                        if now.duration_since(iter_begin).as_micros() >= u128::from(SLOW_YIELD_US) {
+                            slow_yields += 1;
+                            if slow_yields >= MAX_SLOW_YIELDS {
+                                update_ctx = true;
+                                break;
+                            }
+                        }
+                        iter_begin = now;
                     }
-                    iter_begin = now;
                 }
             }
         }

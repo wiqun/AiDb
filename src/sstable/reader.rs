@@ -365,41 +365,66 @@ impl SSTableReader {
             return Ok(range_del_fallback(range_del_seq));
         }
 
-        let Some(handle) = self.find_index_block_handle(user_key, read_seq)? else {
+        let target_packed = (!(read_seq << 8) & !0xff) | u64::from(ValueType::Put as u8);
+        let Some(handle) = self
+            .index_block
+            .find_index_handle_parts(user_key, target_packed)?
+        else {
             return Ok(range_del_fallback(range_del_seq));
         };
-
-        let data_block = self.read_data_block(handle, read_opts)?;
-        if !data_block.hash_may_contain_user_key(user_key) {
-            self.record_bloom_fp();
-            return Ok(range_del_fallback(range_del_seq));
-        }
 
         enum PointHit {
             Done(SstLookup),
             Merge,
         }
 
-        let mut hit: Option<PointHit> = None;
-        encode_internal_key_buffered(user_key, read_seq, ValueType::Put, |target| {
-            hit = data_block.seek_internal_point(target, self.global_seqno, |k, v| {
-                if extract_user_key(k) != user_key {
-                    return Ok(PointHit::Done(range_del_fallback(range_del_seq)));
-                }
-                let point_seq = extract_sequence(k)?;
-                if range_del_seq.is_some_and(|rseq| point_seq < rseq) {
-                    return Ok(PointHit::Done(SstLookup::Deleted));
-                }
-                match extract_value_type(k)? {
-                    ValueType::Put => Ok(PointHit::Done(SstLookup::Found(v))),
-                    ValueType::Delete | ValueType::RangeDelete => {
-                        Ok(PointHit::Done(SstLookup::Deleted))
+        let cache_key = CacheKey {
+            namespace_id: self.block_cache_namespace,
+            file_number: self.file_number,
+            block_offset: handle.offset,
+        };
+        let mut cached_res: Option<Result<Option<PointHit>>> = None;
+        let lookup_block = |data_block: &Block| -> Result<Option<PointHit>> {
+            data_block.seek_internal_point_parts(
+                user_key,
+                target_packed,
+                self.global_seqno,
+                |k, v| {
+                    if extract_user_key(k) != user_key {
+                        return Ok(PointHit::Done(range_del_fallback(range_del_seq)));
                     }
-                    ValueType::Merge => Ok(PointHit::Merge),
+                    let point_seq = extract_sequence(k)?;
+                    if range_del_seq.is_some_and(|rseq| point_seq < rseq) {
+                        return Ok(PointHit::Done(SstLookup::Deleted));
+                    }
+                    match extract_value_type(k)? {
+                        ValueType::Put => Ok(PointHit::Done(SstLookup::Found(v))),
+                        ValueType::Delete | ValueType::RangeDelete => {
+                            Ok(PointHit::Done(SstLookup::Deleted))
+                        }
+                        ValueType::Merge => Ok(PointHit::Merge),
+                    }
+                },
+            )
+        };
+
+        if let Some(cache) = &self.block_cache {
+            match cache.with_parsed::<Block, _>(&cache_key, BlockPriority::Data, lookup_block) {
+                Ok(res) => cached_res = Some(res),
+                Err(Some(raw)) => {
+                    let block = Block::from_bytes(raw)?;
+                    cached_res = Some(lookup_block(&block));
                 }
-            })?;
-            Ok::<_, Error>(())
-        })?;
+                Err(None) => {}
+            }
+        }
+        let hit = match cached_res {
+            Some(res) => res?,
+            None => {
+                let data_block = self.read_data_block(handle, read_opts)?;
+                lookup_block(&data_block)?
+            }
+        };
 
         match hit {
             Some(PointHit::Done(res)) => {
@@ -483,22 +508,6 @@ impl SSTableReader {
 
         operands.reverse();
         Ok(finish_merge_without_base(operands, range_del_seq))
-    }
-
-    fn find_index_block_handle(
-        &self,
-        user_key: &[u8],
-        read_seq: SequenceNumber,
-    ) -> Result<Option<BlockHandle>> {
-        let mut handle = None;
-        encode_internal_key_buffered(user_key, read_seq, ValueType::Put, |target| {
-            handle = self.index_block.seek_internal_point(target, None, |_, v| {
-                let (h, _) = BlockHandle::decode_from(&v)?;
-                Ok(h)
-            })?;
-            Ok::<_, Error>(())
-        })?;
-        Ok(handle)
     }
 
     fn record_bloom_fp(&self) {

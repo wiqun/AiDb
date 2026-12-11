@@ -565,6 +565,39 @@ impl BlockCache {
         Err(Some(raw))
     }
 
+    /// 只读借用已解析视图执行闭包 (热段读锁内零 `Arc::clone`, 冷段升级写锁晋升).
+    pub fn with_parsed<T: Any + Send + Sync + 'static, R>(
+        &self,
+        key: &CacheKey,
+        priority: BlockPriority,
+        f: impl FnOnce(&T) -> R,
+    ) -> std::result::Result<R, Option<Bytes>> {
+        if self.capacity == 0 {
+            return Err(None);
+        }
+        let shard = &self.shards[self.shard_index(key)];
+        {
+            let guard = shard.inner.read();
+            let Some(idx) = guard.arena.get_index(key) else {
+                self.record_miss(shard, priority);
+                return Err(None);
+            };
+            if guard.arena.list_id_of(idx) != Some(LIST_COLD)
+                && let Some(entry) = guard.arena.get(idx)
+            {
+                if !entry.accessed.load(Ordering::Relaxed) {
+                    entry.accessed.store(true, Ordering::Relaxed);
+                }
+                self.record_hit(shard, priority);
+                if let Some(p) = entry.parsed.as_ref().and_then(|v| v.downcast_ref::<T>()) {
+                    return Ok(f(p));
+                }
+                return Err(Some(entry.value.clone()));
+            }
+        }
+        self.get_parsed::<T>(key, priority).map(|arc| f(&arc))
+    }
+
     /// 缓存原始字节及其已解析的 `Arc<T>` 视图.
     pub fn insert_parsed<T: Send + Sync + 'static>(
         &self,

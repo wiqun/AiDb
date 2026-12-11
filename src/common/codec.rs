@@ -14,7 +14,13 @@ pub fn encode_varint32(buf: &mut Vec<u8>, mut val: u32) {
 }
 
 /// 从 `input` 起始位置解码 LEB128 `u32`, 返回 `(值, 消耗字节数)`.
+#[inline(always)]
 pub fn decode_varint32(input: &[u8]) -> Result<(u32, usize)> {
+    if let Some(&b) = input.first()
+        && b < 0x80
+    {
+        return Ok((u32::from(b), 1));
+    }
     let mut result = 0u32;
     let mut shift = 0u32;
     for (idx, &byte) in input.iter().take(5).enumerate() {
@@ -44,7 +50,13 @@ pub fn encode_varint64(buf: &mut Vec<u8>, mut val: u64) {
 }
 
 /// 从 `input` 起始位置解码 LEB128 `u64`, 返回 `(值, 消耗字节数)`.
+#[inline(always)]
 pub fn decode_varint64(input: &[u8]) -> Result<(u64, usize)> {
+    if let Some(&b) = input.first()
+        && b < 0x80
+    {
+        return Ok((u64::from(b), 1));
+    }
     let mut result = 0u64;
     let mut shift = 0u32;
     for (idx, &byte) in input.iter().take(10).enumerate() {

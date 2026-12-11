@@ -45,12 +45,6 @@ pub(crate) struct ParallelMemGroup {
     pub total_delta: AtomicUsize,
 }
 
-/// 单个并行 `MemTable` 写入槽位任务描述符.
-pub(crate) struct ParallelMemTask {
-    pub group: Arc<ParallelMemGroup>,
-    pub start_seq: SequenceNumber,
-}
-
 /// `DB` 共享内核状态 (由 `DB` 与 `Snapshot` 共同持有).
 pub(crate) struct DbInner {
     pub db_dir: PathBuf,
@@ -73,7 +67,7 @@ pub(crate) struct DbInner {
     pub snapshots: SnapshotList,
     pub write_stall: WriteStallController,
     pub stall_fast_ok: AtomicBool,
-    pub write_thread: WriteThread<WritePayload, ParallelMemTask>,
+    pub write_thread: WriteThread<WritePayload, ParallelMemGroup>,
     pub(crate) file_lifecycle: FileLifecycle,
     pub bg_error: Mutex<Option<Error>>,
     pub has_bg_error: AtomicBool,

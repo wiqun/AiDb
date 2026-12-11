@@ -1,6 +1,11 @@
 //! 零分配复用缓冲的 `BlockBuilder` 与块内 Hash Index 构建器.
 
-use crate::common::{encode_varint32, extract_user_key};
+use std::cmp::Ordering;
+
+use crate::common::{
+    MAX_SEQUENCE, ValueType, compare_internal_key, encode_internal_key, encode_varint32,
+    extract_user_key,
+};
 
 pub(crate) const HASH_INDEX_BIT: u32 = 1 << 31;
 pub(crate) const EMPTY_BUCKET: u8 = 254;
@@ -245,6 +250,54 @@ pub(crate) fn hash_user_key_bucket(user_key: &[u8], num_buckets: usize) -> usize
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     (h as usize) % num_buckets
+}
+
+/// 构造满足 `start <= sep < limit` 的最短 `InternalKey` 分隔键并写入复用缓冲 `out`.
+pub(crate) fn find_shortest_separator_into(start: &[u8], limit: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    let start_user = extract_user_key(start);
+    let limit_user = extract_user_key(limit);
+    let min_len = start_user.len().min(limit_user.len());
+    let mut diff_idx = 0usize;
+    while diff_idx < min_len && start_user[diff_idx] == limit_user[diff_idx] {
+        diff_idx += 1;
+    }
+    if diff_idx < min_len {
+        let diff_byte = start_user[diff_idx];
+        if diff_byte < u8::MAX && diff_byte + 1 < limit_user[diff_idx] {
+            out.extend_from_slice(&start_user[..=diff_idx]);
+            out[diff_idx] += 1;
+            let packed = (!(MAX_SEQUENCE << 8) & !0xff) | u64::from(ValueType::Put as u8);
+            out.extend_from_slice(&packed.to_be_bytes());
+            if compare_internal_key(start, out) != Ordering::Greater
+                && compare_internal_key(out, limit) == Ordering::Less
+            {
+                return;
+            }
+            out.clear();
+        }
+    }
+    out.extend_from_slice(start);
+}
+
+/// 构造满足 `start <= sep < limit` 的最短 `InternalKey` 分隔键.
+pub fn find_shortest_separator(start: &[u8], limit: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    find_shortest_separator_into(start, limit, &mut out);
+    out
+}
+
+/// 构造不小于 `key` 的最短后继 `InternalKey` (用于最后一块索引).
+pub fn find_short_successor(key: &[u8]) -> Vec<u8> {
+    let user = extract_user_key(key);
+    for (idx, &b) in user.iter().enumerate() {
+        if b < u8::MAX {
+            let mut succ = user[..=idx].to_vec();
+            succ[idx] += 1;
+            return encode_internal_key(&succ, MAX_SEQUENCE, ValueType::Put);
+        }
+    }
+    key.to_vec()
 }
 
 #[cfg(test)]

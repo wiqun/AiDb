@@ -329,7 +329,7 @@ impl DB {
             static WRITE_SLOT_CACHE: std::cell::RefCell<
                 Option<Arc<crate::db::write_thread::WriteSlot<
                     crate::db::write_batch::WritePayload,
-                    crate::db::inner::ParallelMemTask,
+                    crate::db::inner::ParallelMemGroup,
                 >>>,
             > = const { std::cell::RefCell::new(None) };
         }

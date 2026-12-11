@@ -68,7 +68,12 @@ impl SSTableIterator {
         ) {
             Ok(block) => {
                 self.current_handle = Some(handle);
-                self.data_iter = Some(block.iter(true, self.reader.global_seqno()));
+                let gseq = self.reader.global_seqno();
+                if let Some(di) = &mut self.data_iter {
+                    di.reset((*block).clone(), true, gseq);
+                } else {
+                    self.data_iter = Some(block.iter(true, gseq));
+                }
                 true
             }
             Err(e) => {
@@ -436,5 +441,55 @@ mod tests {
         }
         assert!(ok_before_err > 50 && ok_before_err < 300);
         assert!(matches!(iter2.status(), Err(Error::Corruption(_))));
+    }
+
+    #[test]
+    fn sstable_iterator_reuses_block_iter_across_seek_and_direction_switches() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("reuse_iter.sst");
+        let fs = PosixFs;
+        let writer = fs.create_writable(&path).expect("create");
+        let mut builder = SSTableBuilder::new(
+            writer,
+            SSTableBuilderOptions {
+                block_size: 256,
+                compression: crate::common::CompressionType::None,
+                ..SSTableBuilderOptions::default()
+            },
+        )
+        .expect("builder");
+
+        let mut expected = Vec::new();
+        for i in 0..80u32 {
+            let k = encode_internal_key(format!("rk_{i:04}").as_bytes(), 10, ValueType::Put);
+            let v = format!("rv_{i:04}_payload_padding").into_bytes();
+            builder.add(&k, &v).expect("add");
+            expected.push((k, v));
+        }
+        builder.finish().expect("finish");
+
+        let reader = SSTableReader::open(&fs, &path, SSTableOpenOptions::default()).expect("open");
+        let mut it = reader.iter(ReadOptions::default());
+
+        // 跨块 seek + next + seek_for_prev + prev + 越界再回跳
+        it.seek(&encode_internal_key(b"rk_0035", 10, ValueType::Put));
+        assert!(it.valid());
+        assert_eq!(it.key(), expected[35].0.as_slice());
+        it.next();
+        assert_eq!(it.key(), expected[36].0.as_slice());
+
+        it.seek_for_prev(&encode_internal_key(b"rk_0010", 5, ValueType::Put));
+        assert!(it.valid());
+        assert_eq!(it.key(), expected[10].0.as_slice());
+        it.prev();
+        assert_eq!(it.key(), expected[9].0.as_slice());
+
+        it.seek(&encode_internal_key(b"rk_9999", 10, ValueType::Put));
+        assert!(!it.valid());
+
+        it.seek(&encode_internal_key(b"rk_0060", 10, ValueType::Put));
+        assert!(it.valid());
+        assert_eq!(it.key(), expected[60].0.as_slice());
+        assert!(it.status().is_ok());
     }
 }

@@ -153,11 +153,15 @@ fn write_thread_uncontended_and_parallel_dispatch() {
                     Ok(())
                 },
                 |slots| {
-                    let tasks = slots.iter().map(|s| s.payload.unwrap_or(0)).collect();
-                    GroupPlan::Parallel { tasks }
+                    for s in slots {
+                        s.parallel_seq
+                            .store(s.payload.unwrap_or(0) as u64, Ordering::Relaxed);
+                    }
+                    GroupPlan::Parallel { shared: 0 }
                 },
-                |_slot, val| {
-                    sum_c.fetch_add(*val, Ordering::Relaxed);
+                |slot, _| {
+                    let v = slot.parallel_seq.load(Ordering::Relaxed) as usize;
+                    sum_c.fetch_add(v, Ordering::Relaxed);
                     Ok(())
                 },
                 |_| {
@@ -180,18 +184,17 @@ fn parallel_arg_cycle_breaks_on_take() {
     let s2 = WriteSlot::<u32, ()>::new(Some(2), false, false, false);
     let join = Arc::new(ParallelJoin {
         slots: vec![Arc::clone(&s1), Arc::clone(&s2)],
+        shared: (),
         remaining: AtomicUsize::new(2),
         first_err: Mutex::new(None),
     });
     let weak = Arc::downgrade(&join);
     *s1.parallel_dispatch.lock() = Some(ParallelDispatch {
         join: Arc::clone(&join),
-        arg: (),
         slot_idx: 0,
     });
     *s2.parallel_dispatch.lock() = Some(ParallelDispatch {
         join: Arc::clone(&join),
-        arg: (),
         slot_idx: 1,
     });
     drop(join);
@@ -253,9 +256,7 @@ fn write_thread_reusable_slot_clears_state_and_errors_across_reuses() {
             false,
             false,
             |_, _, _| Ok(()),
-            |slots| GroupPlan::Parallel {
-                tasks: (0..slots.len()).collect(),
-            },
+            |_| GroupPlan::Parallel { shared: 0 },
             |slot, _| {
                 assert!(slot.payload.is_some());
                 Ok(())
@@ -270,9 +271,7 @@ fn write_thread_reusable_slot_clears_state_and_errors_across_reuses() {
             false,
             false,
             |_, _, _| Ok(()),
-            |slots| GroupPlan::Parallel {
-                tasks: (0..slots.len()).collect(),
-            },
+            |_| GroupPlan::Parallel { shared: 0 },
             |slot, _| {
                 assert!(slot.payload.is_some());
                 Ok(())
@@ -328,9 +327,7 @@ fn write_thread_small_batch_parallel_fanout_and_exclusive_barrier() {
                     },
                     |slots| {
                         if slots.len() >= 2 {
-                            GroupPlan::Parallel {
-                                tasks: (0..slots.len()).collect(),
-                            }
+                            GroupPlan::Parallel { shared: 0 }
                         } else {
                             for _ in slots {
                                 app_c.fetch_add(1, Ordering::Relaxed);
