@@ -1,6 +1,38 @@
 //! 实例级无锁原子统计 (`Statistics`) 与微秒级直方图 (`AtomicHistogram`).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+const COUNTER_SHARDS: usize = 16;
+const COUNTER_MASK: usize = COUNTER_SHARDS - 1;
+static NEXT_THREAD_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_COUNTER_SLOT: usize =
+        NEXT_THREAD_SLOT.fetch_add(1, Ordering::Relaxed) & COUNTER_MASK;
+}
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct PaddedU64(AtomicU64);
+
+/// 16 分片缓存行对齐无锁计数器, 消除多核热路径 `fetch_add` False Sharing.
+#[derive(Debug, Default)]
+pub struct ShardedCounter {
+    shards: [PaddedU64; COUNTER_SHARDS],
+}
+
+impl ShardedCounter {
+    #[inline]
+    pub fn fetch_add(&self, val: u64, order: Ordering) -> u64 {
+        let slot = THREAD_COUNTER_SLOT.with(|&s| s);
+        self.shards[slot].0.fetch_add(val, order)
+    }
+
+    #[inline]
+    pub fn load(&self, order: Ordering) -> u64 {
+        self.shards.iter().map(|s| s.0.load(order)).sum()
+    }
+}
 
 /// 数据库操作类型索引.
 #[repr(usize)]
@@ -166,15 +198,15 @@ pub struct StatsSnapshot {
 /// 实例级无锁原子指标集合 (零外部依赖).
 #[derive(Debug, Default)]
 pub struct Statistics {
-    pub op_counts: [AtomicU64; NUM_DB_OPS],
+    pub op_counts: [ShardedCounter; NUM_DB_OPS],
     pub op_durations: [AtomicHistogram; NUM_DB_OPS],
-    pub block_cache_high_pri_hits: AtomicU64,
-    pub block_cache_high_pri_misses: AtomicU64,
-    pub block_cache_data_hits: AtomicU64,
-    pub block_cache_data_misses: AtomicU64,
-    pub block_cache_evictions: AtomicU64,
-    pub bloom_useful: AtomicU64,
-    pub bloom_false_positive: AtomicU64,
+    pub block_cache_high_pri_hits: ShardedCounter,
+    pub block_cache_high_pri_misses: ShardedCounter,
+    pub block_cache_data_hits: ShardedCounter,
+    pub block_cache_data_misses: ShardedCounter,
+    pub block_cache_evictions: ShardedCounter,
+    pub bloom_useful: ShardedCounter,
+    pub bloom_false_positive: ShardedCounter,
     pub logical_write_bytes: AtomicU64,
     pub wal_written_bytes: AtomicU64,
     pub flush_written_bytes: AtomicU64,
@@ -311,5 +343,27 @@ mod tests {
             snap2.write_stall_counts[WriteStallKind::L0Files as usize],
             0
         );
+    }
+
+    #[test]
+    fn sharded_statistics_concurrent_counts_exact() {
+        let stats = Arc::new(Statistics::new());
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let s = Arc::clone(&stats);
+                thread::spawn(move || {
+                    for _ in 0..1000 {
+                        let _ = s.begin_op_sample(DbOp::Get);
+                        s.block_cache_data_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let snap = stats.snapshot();
+        assert_eq!(snap.op_counts[DbOp::Get as usize], 8000);
+        assert_eq!(snap.block_cache_data_hits, 8000);
     }
 }

@@ -202,12 +202,17 @@ impl DbInner {
         }
 
         let default_cf = self.cf_registry.default_cf();
-        let active_mem = Arc::clone(&default_cf.super_version.load().active_mem);
+        let sv = default_cf.super_version.load();
         if slots.len() >= 2 && total_ops >= PARALLEL_MEMTABLE_MIN_OPS as u64 {
-            let cf_mems = vec![(DEFAULT_CF_ID, Arc::clone(default_cf), active_mem)];
+            let cf_mems = vec![(
+                DEFAULT_CF_ID,
+                Arc::clone(default_cf),
+                Arc::clone(&sv.active_mem),
+            )];
             return build_parallel_plan(slots, cf_mems, first_seq, last_seq, any_sync);
         }
 
+        let active_mem = &sv.active_mem;
         let ops_iter = slots
             .iter()
             .flat_map(slot_payload_iter_mem)
@@ -217,7 +222,7 @@ impl DbInner {
             Err(e) => return GroupPlan::Serial(Err(e)),
         };
         if let Err(e) =
-            self.finish_single_cf_commit(last_seq, total_delta, default_cf, &active_mem, any_sync)
+            self.finish_single_cf_commit(last_seq, total_delta, default_cf, active_mem, any_sync)
         {
             return GroupPlan::Serial(Err(e));
         }
