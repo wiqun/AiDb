@@ -28,9 +28,18 @@ use crate::wal::{WALManager, WalMetricsHandle};
 
 pub(super) const PARALLEL_MEMTABLE_MIN_OPS: usize = 16;
 
+/// 并行 `MemTable` 写组目标列族与内存表集合.
+pub(crate) enum ParallelTargets {
+    Single {
+        cf: Arc<ColumnFamilyData>,
+        mem: Arc<MemTable>,
+    },
+    Multi(Vec<(u32, Arc<ColumnFamilyData>, Arc<MemTable>)>),
+}
+
 /// 并行 `MemTable` 写组共享上下文.
 pub(crate) struct ParallelMemGroup {
-    pub cf_mems: Vec<(u32, Arc<ColumnFamilyData>, Arc<MemTable>)>,
+    pub targets: ParallelTargets,
     pub last_seq: SequenceNumber,
     pub any_sync: bool,
     pub total_delta: AtomicUsize,
@@ -322,18 +331,30 @@ impl DbInner {
                 if self.cf_registry.has_extra_cfs() {
                     if let Some((cold_cf, _)) = self.version_set.lock().coldest_cf_for_wal()
                         && let Ok(cf) = self.cf_registry.get_live(cold_cf)
+                        && Self::should_freeze_for_wal_limit(&cf, true)
                         && let Err(e) = self.freeze_cf_data(&cf, true, sync)
                     {
                         self.set_background_error(e);
                     }
-                } else if let Err(e) =
-                    self.freeze_cf_data(self.cf_registry.default_cf(), true, sync)
-                {
-                    self.set_background_error(e);
+                } else {
+                    let default_cf = self.cf_registry.default_cf();
+                    if Self::should_freeze_for_wal_limit(default_cf, false)
+                        && let Err(e) = self.freeze_cf_data(default_cf, true, sync)
+                    {
+                        self.set_background_error(e);
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    fn should_freeze_for_wal_limit(cf: &ColumnFamilyData, is_extra_cf_cold: bool) -> bool {
+        let sv = cf.super_version.load();
+        if sv.active_mem.is_empty() || !sv.imm_mems.is_empty() {
+            return false;
+        }
+        is_extra_cf_cold || sv.active_mem.approximate_memory_usage() >= 4096
     }
 
     pub(super) fn maybe_freeze_cf(
@@ -479,5 +500,47 @@ impl DbInner {
             p.hard_pending_limit = cf.options.hard_pending_compaction_bytes_limit;
         });
         p
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use crate::{
+        ColumnFamilyDescriptor, ColumnFamilyOptions, DB, DEFAULT_CF_NAME, DbOptions, WriteOptions,
+    };
+
+    #[test]
+    fn wal_total_limit_does_not_thrash_freeze_when_imm_already_pending() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut db_opts = DbOptions::for_testing();
+        db_opts.max_wal_size = 2048;
+        db_opts.max_total_wal_size = 4096;
+
+        let mut cf_opts = ColumnFamilyOptions::for_testing();
+        cf_opts.write_buffer_size = 64 * 1024 * 1024;
+        cf_opts.max_write_buffer_number = 8;
+
+        let db = DB::open_cf(
+            dir.path(),
+            db_opts,
+            vec![ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf_opts)],
+        )
+        .expect("open db");
+        let wo = WriteOptions::default();
+        let val = [b'w'; 512];
+        for i in 0..30u32 {
+            db.put(&wo, format!("wal_lim_{i:03}").as_bytes(), &val)
+                .expect("put");
+        }
+
+        let default_cf = db.inner().cf_registry.default_cf();
+        let sv = default_cf.super_version.load();
+        assert!(
+            sv.imm_mems.len() <= 1,
+            "pending imm_mems should prevent repeated WAL-limit freeze thrashing, got {}",
+            sv.imm_mems.len()
+        );
     }
 }

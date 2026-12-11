@@ -151,24 +151,30 @@ impl<W: LogSink> LogFrameWriter<W> {
         self.sink
     }
 
-    /// 写入一条完整逻辑记录, 必要时按 `32 KiB` 块边界自动分片.
+    /// 写入一条完整逻辑记录, 必要时按 `32 KiB` 块边界自动分片并合并为单次底层写出.
     pub fn add_record(&mut self, payload: &[u8]) -> Result<usize> {
-        let start_written = self.total_written;
+        let leftover = LOG_BLOCK_SIZE - self.block_offset;
+        if leftover >= LOG_HEADER_SIZE && payload.len() <= leftover - LOG_HEADER_SIZE {
+            let start_written = self.total_written;
+            self.emit_physical_record(RecordType::Full, payload)?;
+            return Ok((self.total_written - start_written) as usize);
+        }
+
+        self.scratch.clear();
+        let mut cur_offset = self.block_offset;
         let mut left = payload;
         let mut is_first = true;
 
         loop {
-            let leftover = LOG_BLOCK_SIZE - self.block_offset;
-            if leftover < LOG_HEADER_SIZE {
-                if leftover > 0 {
-                    let zeros = [0u8; LOG_HEADER_SIZE - 1];
-                    self.sink.write_all(&zeros[..leftover])?;
-                    self.total_written += leftover as u64;
+            let cur_leftover = LOG_BLOCK_SIZE - cur_offset;
+            if cur_leftover < LOG_HEADER_SIZE {
+                if cur_leftover > 0 {
+                    self.scratch.resize(self.scratch.len() + cur_leftover, 0);
                 }
-                self.block_offset = 0;
+                cur_offset = 0;
             }
 
-            let avail = LOG_BLOCK_SIZE - self.block_offset - LOG_HEADER_SIZE;
+            let avail = LOG_BLOCK_SIZE - cur_offset - LOG_HEADER_SIZE;
             let frag_len = left.len().min(avail);
             let is_end = frag_len == left.len();
             let rec_type = match (is_first, is_end) {
@@ -178,14 +184,30 @@ impl<W: LogSink> LogFrameWriter<W> {
                 (false, false) => RecordType::Middle,
             };
 
-            self.emit_physical_record(rec_type, &left[..frag_len])?;
+            let len_u16 = u16::try_from(frag_len)
+                .map_err(|_| Error::InvalidArgument("log fragment exceeds u16::MAX".into()))?;
+            let frag = &left[..frag_len];
+            let frag_start = self.scratch.len();
+            self.scratch.resize(frag_start + 4, 0);
+            self.scratch.extend_from_slice(&len_u16.to_le_bytes());
+            self.scratch.push(rec_type as u8);
+            self.scratch.extend_from_slice(frag);
+            let crc = mask_crc(crc32c(&self.scratch[frag_start + 6..]));
+            self.scratch[frag_start..frag_start + 4].copy_from_slice(&crc.to_le_bytes());
+
+            cur_offset += LOG_HEADER_SIZE + frag_len;
             left = &left[frag_len..];
             is_first = false;
             if left.is_empty() {
                 break;
             }
         }
-        Ok((self.total_written - start_written) as usize)
+
+        self.sink.write_all(&self.scratch)?;
+        let total = self.scratch.len();
+        self.block_offset = cur_offset;
+        self.total_written += total as u64;
+        Ok(total)
     }
 
     /// 原地填帧头写入 (`buf_with_header` 前 `LOG_HEADER_SIZE` 字节为预留帧头), 单帧容下时零拷贝写出.
@@ -618,5 +640,70 @@ mod tests {
             );
         }
         assert_eq!(reader.read_record().expect("eof"), ReadFrameOutcome::Eof);
+    }
+
+    #[test]
+    fn add_record_across_32k_boundary_issues_single_write_and_roundtrips() {
+        struct CountingSink {
+            buf: Vec<u8>,
+            writes: usize,
+        }
+        impl LogSink for CountingSink {
+            fn write_all(&mut self, data: &[u8]) -> Result<()> {
+                self.writes += 1;
+                self.buf.extend_from_slice(data);
+                Ok(())
+            }
+        }
+
+        // 1. 剩余 < 7B 触发零填充并跨块写入 (LOG_BLOCK_SIZE - 5)
+        let sink = CountingSink {
+            buf: vec![0u8; LOG_BLOCK_SIZE - 5],
+            writes: 0,
+        };
+        let mut writer = LogFrameWriter::with_offset(sink, (LOG_BLOCK_SIZE - 5) as u64);
+        writer.add_record(b"after-zero-pad").expect("zero pad");
+        assert_eq!(writer.inner().writes, 1);
+
+        // 2. 剩余 ~100B 触发 First + Last 跨块分片与 > 64 KiB 记录 First + Middle + Last
+        let sink2 = CountingSink {
+            buf: vec![0u8; LOG_BLOCK_SIZE - 100],
+            writes: 0,
+        };
+        let mut writer2 = LogFrameWriter::with_offset(sink2, (LOG_BLOCK_SIZE - 100) as u64);
+        let cross_payload = vec![0xA5u8; 300];
+        writer2.add_record(&cross_payload).expect("first+last");
+        assert_eq!(writer2.inner().writes, 1);
+
+        let big_payload = vec![0x3Cu8; LOG_BLOCK_SIZE * 2 + 500];
+        writer2.add_record(&big_payload).expect("first+middle+last");
+        assert_eq!(writer2.inner().writes, 2);
+
+        // 3. 完整块校验 LogFrameReader 无损还原
+        let mut full_buf = Vec::new();
+        let mut fw = LogFrameWriter::new(&mut full_buf);
+        let filler = vec![0x11u8; LOG_BLOCK_SIZE - 100 - LOG_HEADER_SIZE];
+        fw.add_record(&filler).expect("filler");
+        let cs = CountingSink {
+            buf: full_buf,
+            writes: 0,
+        };
+        let mut fw2 = LogFrameWriter::with_offset(cs, (LOG_BLOCK_SIZE - 100) as u64);
+        fw2.add_record(&cross_payload).expect("cross");
+        fw2.add_record(&big_payload).expect("big");
+        assert_eq!(fw2.inner().writes, 2);
+
+        let cs_done = fw2.into_inner();
+        let mut rd = LogFrameReader::new(cs_done.buf.as_slice());
+        assert_eq!(rd.read_record().unwrap(), ReadFrameOutcome::Record(filler));
+        assert_eq!(
+            rd.read_record().unwrap(),
+            ReadFrameOutcome::Record(cross_payload)
+        );
+        assert_eq!(
+            rd.read_record().unwrap(),
+            ReadFrameOutcome::Record(big_payload)
+        );
+        assert_eq!(rd.read_record().unwrap(), ReadFrameOutcome::Eof);
     }
 }

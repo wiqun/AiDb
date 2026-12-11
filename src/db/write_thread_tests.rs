@@ -204,3 +204,174 @@ fn parallel_arg_cycle_breaks_on_take() {
         "Arc cycle leaked after parallel_dispatch take"
     );
 }
+
+#[test]
+fn write_thread_reusable_slot_clears_state_and_errors_across_reuses() {
+    let wt = WriteThread::<usize, usize>::new(0);
+    let mut cached = None;
+
+    // 1. 先经竞争态失败 (先阻塞一次让其进入 slot 路径; 单线程直接走 single_fn 也应清理)
+    let err = wt
+        .submit_adaptive_with_slot(
+            &mut cached,
+            1,
+            false,
+            false,
+            |_, _, _| Err(Error::Io(std::io::Error::other("first fail"))),
+            |_| GroupPlan::SerialAll(Err(Error::Io(std::io::Error::other("group fail")))),
+            |_, _| Ok(()),
+            |_| Ok(()),
+        )
+        .expect_err("first must fail");
+    assert!(matches!(err, Error::Io(_)));
+
+    // 2. 再次复用 cached 槽位成功 (含 group 路径)
+    wt.submit_adaptive_with_slot(
+        &mut cached,
+        2,
+        false,
+        false,
+        |v, _, _| {
+            assert_eq!(v, 2);
+            Ok(())
+        },
+        |_| GroupPlan::SerialAll(Ok(())),
+        |_, _| Ok(()),
+        |_| Ok(()),
+    )
+    .expect("second must succeed");
+
+    // 3. 第三次复用走并行扇出
+    let wt_arc = Arc::new(WriteThread::<usize, usize>::new(100));
+    let mut cached2 = None;
+    let wt_bg = Arc::clone(&wt_arc);
+    let h = thread::spawn(move || {
+        let mut bg_slot = None;
+        wt_bg.submit_adaptive_with_slot(
+            &mut bg_slot,
+            10,
+            false,
+            false,
+            |_, _, _| Ok(()),
+            |slots| GroupPlan::Parallel {
+                tasks: (0..slots.len()).collect(),
+            },
+            |slot, _| {
+                assert!(slot.payload.is_some());
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+    });
+    wt_arc
+        .submit_adaptive_with_slot(
+            &mut cached2,
+            20,
+            false,
+            false,
+            |_, _, _| Ok(()),
+            |slots| GroupPlan::Parallel {
+                tasks: (0..slots.len()).collect(),
+            },
+            |slot, _| {
+                assert!(slot.payload.is_some());
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .expect("parallel reuse ok");
+    h.join().expect("join").expect("bg parallel ok");
+
+    // 复用同一 cached2 再走串行路径, 确保无 parallel_dispatch 残留
+    wt_arc
+        .submit_adaptive_with_slot(
+            &mut cached2,
+            30,
+            false,
+            false,
+            |v, _, _| {
+                assert_eq!(v, 30);
+                Ok(())
+            },
+            |_| GroupPlan::SerialAll(Ok(())),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        )
+        .expect("serial after parallel reuse ok");
+}
+
+#[test]
+fn write_thread_small_batch_parallel_fanout_and_exclusive_barrier() {
+    let wt = Arc::new(WriteThread::<usize, usize>::new(0));
+    let total_applied = Arc::new(AtomicUsize::new(0));
+    let in_exclusive = Arc::new(AtomicUsize::new(0));
+    let in_parallel = Arc::new(AtomicUsize::new(0));
+
+    let mut handles = Vec::new();
+    for tid in 0..4usize {
+        let wt_c = Arc::clone(&wt);
+        let app_c = Arc::clone(&total_applied);
+        let ex_c = Arc::clone(&in_exclusive);
+        let par_c = Arc::clone(&in_parallel);
+        handles.push(thread::spawn(move || {
+            let mut slot_cache = None;
+            for j in 0..80usize {
+                wt_c.submit_adaptive_with_slot(
+                    &mut slot_cache,
+                    tid * 1000 + j,
+                    false,
+                    false,
+                    |_, _, _| {
+                        assert_eq!(ex_c.load(Ordering::Acquire), 0);
+                        app_c.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    },
+                    |slots| {
+                        if slots.len() >= 2 {
+                            GroupPlan::Parallel {
+                                tasks: (0..slots.len()).collect(),
+                            }
+                        } else {
+                            for _ in slots {
+                                app_c.fetch_add(1, Ordering::Relaxed);
+                            }
+                            GroupPlan::SerialAll(Ok(()))
+                        }
+                    },
+                    |_, _| {
+                        assert_eq!(ex_c.load(Ordering::Acquire), 0);
+                        par_c.fetch_add(1, Ordering::AcqRel);
+                        app_c.fetch_add(1, Ordering::Relaxed);
+                        par_c.fetch_sub(1, Ordering::AcqRel);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .expect("write ok");
+            }
+        }));
+    }
+
+    for _ in 0..2 {
+        let wt_c = Arc::clone(&wt);
+        let ex_c = Arc::clone(&in_exclusive);
+        let par_c = Arc::clone(&in_parallel);
+        handles.push(thread::spawn(move || {
+            for _ in 0..15 {
+                wt_c.run_exclusive(|| {
+                    assert_eq!(par_c.load(Ordering::Acquire), 0);
+                    assert_eq!(ex_c.fetch_add(1, Ordering::AcqRel), 0);
+                    thread::yield_now();
+                    ex_c.fetch_sub(1, Ordering::AcqRel);
+                    Ok(())
+                })
+                .expect("exclusive ok");
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("join");
+    }
+    assert_eq!(total_applied.load(Ordering::Relaxed), 320);
+}

@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::common::{Error, Result, SequenceNumber};
-use crate::db::inner::{DbInner, PARALLEL_MEMTABLE_MIN_OPS, ParallelMemGroup, ParallelMemTask};
+use crate::db::inner::{
+    DbInner, PARALLEL_MEMTABLE_MIN_OPS, ParallelMemGroup, ParallelMemTask, ParallelTargets,
+};
 use crate::db::super_version::ColumnFamilyData;
 use crate::db::write_batch::WritePayload;
 use crate::db::write_thread::{GroupPlan, WriteSlot};
-use crate::manifest::DEFAULT_CF_ID;
 use crate::memtable::{MemBatchOp, MemTable};
 
 #[derive(Clone, Copy)]
@@ -94,7 +95,7 @@ impl DbInner {
         slots: &[Arc<WriteSlot<WritePayload, ParallelMemTask>>],
     ) -> GroupPlan<ParallelMemTask> {
         if let Some(err) = self.get_bg_error() {
-            return GroupPlan::Serial(Err(err));
+            return GroupPlan::SerialAll(Err(err));
         }
         let all_default = slots
             .iter()
@@ -186,7 +187,7 @@ impl DbInner {
             }
         }
         if total_ops == 0 {
-            return GroupPlan::Serial(Ok((0..slots.len()).map(|_| Ok(())).collect()));
+            return GroupPlan::SerialAll(Ok(()));
         }
 
         let first_seq = self.next_seq.fetch_add(total_ops, Ordering::Relaxed);
@@ -197,19 +198,18 @@ impl DbInner {
                 .filter(|s| !s.disable_wal)
                 .flat_map(slot_payload_iter_wal);
             if let Err(e) = self.write_wal_iter(first_seq, wal_count, iter, any_sync) {
-                return GroupPlan::Serial(Err(e));
+                return GroupPlan::SerialAll(Err(e));
             }
         }
 
         let default_cf = self.cf_registry.default_cf();
         let sv = default_cf.super_version.load();
         if slots.len() >= 2 && total_ops >= PARALLEL_MEMTABLE_MIN_OPS as u64 {
-            let cf_mems = vec![(
-                DEFAULT_CF_ID,
-                Arc::clone(default_cf),
-                Arc::clone(&sv.active_mem),
-            )];
-            return build_parallel_plan(slots, cf_mems, first_seq, last_seq, any_sync);
+            let targets = ParallelTargets::Single {
+                cf: Arc::clone(default_cf),
+                mem: Arc::clone(&sv.active_mem),
+            };
+            return build_parallel_plan(slots, targets, first_seq, last_seq, any_sync);
         }
 
         let active_mem = &sv.active_mem;
@@ -219,14 +219,14 @@ impl DbInner {
             .map(|(_, op)| op);
         let total_delta = match active_mem.apply_batch(first_seq, total_ops as usize, ops_iter) {
             Ok(d) => d,
-            Err(e) => return GroupPlan::Serial(Err(e)),
+            Err(e) => return GroupPlan::SerialAll(Err(e)),
         };
         if let Err(e) =
             self.finish_single_cf_commit(last_seq, total_delta, default_cf, active_mem, any_sync)
         {
-            return GroupPlan::Serial(Err(e));
+            return GroupPlan::SerialAll(Err(e));
         }
-        GroupPlan::Serial(Ok((0..slots.len()).map(|_| Ok(())).collect()))
+        GroupPlan::SerialAll(Ok(()))
     }
 
     fn execute_multi_cf_group_adaptive(
@@ -277,7 +277,13 @@ impl DbInner {
             }
         }
         drop(cfs_guard);
-        build_parallel_plan(slots, cf_mems, first_seq, last_seq, any_sync)
+        build_parallel_plan(
+            slots,
+            ParallelTargets::Multi(cf_mems),
+            first_seq,
+            last_seq,
+            any_sync,
+        )
     }
 
     pub fn run_parallel_mem_task(
@@ -288,14 +294,16 @@ impl DbInner {
         let Some(p) = slot.payload.as_ref() else {
             return Ok(());
         };
-        let delta = if task.group.cf_mems.len() == 1 {
-            task.group.cf_mems[0].2.apply_batch(
+        let delta = match &task.group.targets {
+            ParallelTargets::Single { mem, .. } => {
+                mem.apply_batch(task.start_seq, p.len(), p.iter_mem_ops().map(|(_, op)| op))?
+            }
+            ParallelTargets::Multi(cf_mems) if cf_mems.len() == 1 => cf_mems[0].2.apply_batch(
                 task.start_seq,
                 p.len(),
                 p.iter_mem_ops().map(|(_, op)| op),
-            )?
-        } else {
-            apply_slot_multi_cf(&task.group.cf_mems, task.start_seq, p)?
+            )?,
+            ParallelTargets::Multi(cf_mems) => apply_slot_multi_cf(cf_mems, task.start_seq, p)?,
         };
         if delta > 0 {
             task.group.total_delta.fetch_add(delta, Ordering::Relaxed);
@@ -305,24 +313,33 @@ impl DbInner {
 
     pub fn finalize_parallel_mem_task(&self, task: &ParallelMemTask) -> Result<()> {
         let total_delta = task.group.total_delta.load(Ordering::Relaxed);
-        self.finish_mem_commit(
-            task.group.last_seq,
-            total_delta,
-            &task.group.cf_mems,
-            task.group.any_sync,
-        )
+        match &task.group.targets {
+            ParallelTargets::Single { cf, mem } => self.finish_single_cf_commit(
+                task.group.last_seq,
+                total_delta,
+                cf,
+                mem,
+                task.group.any_sync,
+            ),
+            ParallelTargets::Multi(cf_mems) => self.finish_mem_commit(
+                task.group.last_seq,
+                total_delta,
+                cf_mems,
+                task.group.any_sync,
+            ),
+        }
     }
 }
 
 fn build_parallel_plan(
     slots: &[Arc<WriteSlot<WritePayload, ParallelMemTask>>],
-    cf_mems: Vec<(u32, Arc<ColumnFamilyData>, Arc<MemTable>)>,
+    targets: ParallelTargets,
     first_seq: SequenceNumber,
     last_seq: SequenceNumber,
     any_sync: bool,
 ) -> GroupPlan<ParallelMemTask> {
     let group = Arc::new(ParallelMemGroup {
-        cf_mems,
+        targets,
         last_seq,
         any_sync,
         total_delta: AtomicUsize::new(0),

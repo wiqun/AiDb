@@ -161,7 +161,7 @@ impl WALManager {
             archived_bytes,
             unsynced_archived: VecDeque::new(),
             dir_needs_sync: true,
-            encode_buf: Vec::with_capacity(4096),
+            encode_buf: Vec::with_capacity(64 * 1024),
             stats,
             live_metrics: Arc::new(WalLiveMetrics::default()),
         };
