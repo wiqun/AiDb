@@ -503,10 +503,14 @@ fn multicf_apply_ops_prevalidates_all_cfs_without_partial_uncommitted_state() {
 
     let cfs_guard = db.inner().cf_registry.read_cfs();
     let mut cf_mems = Vec::new();
-    let err = db
-        .inner()
-        .apply_ops_to_cf_mems(1, 2, payload.iter_mem_ops(), &cfs_guard, &mut cf_mems)
-        .expect_err("frozen second CF must reject batch");
+    let err = crate::db::write_batch_apply::apply_ops_to_cf_mems(
+        1,
+        2,
+        payload.iter_mem_ops(),
+        &cfs_guard,
+        &mut cf_mems,
+    )
+    .expect_err("frozen second CF must reject batch");
     assert!(matches!(err, crate::common::Error::InvalidState(_)));
 
     let def_mem = &db
@@ -537,4 +541,94 @@ fn logical_write_bytes_counts_user_kv_even_when_wal_disabled() {
     batch.delete(b"cc");
     db.write(&wo_no_wal, batch).expect("batch");
     assert_eq!(db.statistics().snapshot().logical_write_bytes, 17);
+}
+
+#[test]
+fn parallel_write_group_crossing_buffer_limit_freezes_without_followup_write() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut db_opts = DbOptions::for_testing();
+    db_opts.group_commit_batch_us = 20_000;
+    db_opts.max_background_flushes = 1;
+    let mut cf_opts = ColumnFamilyOptions::for_testing();
+    cf_opts.write_buffer_size = 64 * 1024;
+    cf_opts.max_write_buffer_number = 4;
+
+    let db = Arc::new(
+        DB::open_cf(
+            dir.path(),
+            db_opts,
+            vec![ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf_opts)],
+        )
+        .expect("open"),
+    );
+
+    // 4 线程 * 4 ops/batch = 16 ops (>= PARALLEL_MEMTABLE_MIN_OPS), 总载荷 > 32 KiB
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for tid in 0..4usize {
+        let db_c = Arc::clone(&db);
+        let bar_c = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let mut batch = WriteBatch::new();
+            let val = vec![b'x'; 4500];
+            for j in 0..4usize {
+                batch.put(format!("pf_{tid}_{j}").as_bytes(), &val);
+            }
+            bar_c.wait();
+            db_c.write(&WriteOptions::default(), batch).expect("write");
+        }));
+    }
+    for h in handles {
+        h.join().expect("join");
+    }
+
+    // 组返回后无任何后续写入, 必须已触发冻结或已完成后台 Flush
+    let m = db.storage_metrics();
+    let has_imm = !db
+        .inner()
+        .cf_registry
+        .default_cf()
+        .super_version
+        .load()
+        .imm_mems
+        .is_empty();
+    assert!(
+        has_imm || m.flush_count >= 1,
+        "parallel write group crossing write_buffer_size must freeze without follow-up writes"
+    );
+
+    // 连续两波并行写组突发后, 所有键均可读且冻结/刷盘不丢失
+    for wave in 0..2usize {
+        let wave_bar = Arc::new(std::sync::Barrier::new(4));
+        let mut wave_handles = Vec::new();
+        for tid in 0..4usize {
+            let db_c = Arc::clone(&db);
+            let bar_c = Arc::clone(&wave_bar);
+            wave_handles.push(std::thread::spawn(move || {
+                let mut batch = WriteBatch::new();
+                let val = vec![b'w'; 4500];
+                for j in 0..4usize {
+                    batch.put(format!("pf_w{wave}_{tid}_{j}").as_bytes(), &val);
+                }
+                bar_c.wait();
+                db_c.write(&WriteOptions::default(), batch)
+                    .expect("wave write");
+            }));
+        }
+        for h in wave_handles {
+            h.join().expect("wave join");
+        }
+    }
+    let ro = ReadOptions::default();
+    for wave in 0..2usize {
+        for tid in 0..4usize {
+            for j in 0..4usize {
+                let k = format!("pf_w{wave}_{tid}_{j}");
+                assert!(
+                    db.get(&ro, k.as_bytes()).expect("get wave").is_some(),
+                    "missing key {k} after two-wave parallel burst"
+                );
+            }
+        }
+    }
 }

@@ -4,7 +4,7 @@
 
 ## 1. 测试代码位置与运行命令
 
-- **代码位置**: `src/db/write_stall.rs`, `src/db/write_thread_tests.rs`, `src/db/write_perf_tests.rs`, `src/db/tests.rs` 及 `src/db/multicf_regression_tests.rs`.
+- **代码位置**: `src/db/write_stall.rs`, `src/db/write_waiter.rs`, `src/db/write_pipeline.rs`, `src/db/write_batch_apply.rs`, `src/db/write_thread_tests.rs`, `src/db/write_perf_tests.rs`, `src/db/tests.rs` 及 `src/db/multicf_regression_tests.rs`.
 - **按需执行命令**:
 
 ```sh
@@ -25,3 +25,4 @@ cargo test db::
 | `[W] 多 CF `WriteStall::Stop` 严厉度不被宽松 CF 掩盖` `[Regression]` | `default` 设低 `L0` 停写阈值, `loose` 设高阈值, 先积累两 CF 文件再向 `loose` 发 `no_slowdown` 写 | 严格 CF 触发 `Stop` 时对同 DB 写入返回 `Error::Busy` |
 | `[W] TLS `WRITE_SLOT_CACHE` 提交后释放 `payload`` `[Regression]` | 通过 `submit_queued_slot` 提交大载荷槽位并检查槽位缓存与外置 `Arc` 引用 | 槽位复用前清空 `payload` 或在共享时分离缓存, 避免滞留批量内存 |
 | `[W] 多 CF Pre-WAL 冻结, 预校验与 `logical_write_bytes` 统计` `[Regression]` | 触发写前超限冻结, 含无效 CF 的多 CF 批以及带 WAL 写批的统计校验 | 写前完成冻结, 无效 CF 整批拒绝无半写入, `logical_write_bytes` 精确等于键值净长 |
+| `[W] Stage 2 唤醒与 `mem_active_hint` 空闲冻结时序` `[Regression]` | 无后继与有后继两波并行写组, 以及跨 `write_buffer_size` 的并行写组 (无后续写入) | 无后继时唤醒线程立即可见空闲并触发冻结; 有后继时 `mem_active_hint` 保持活跃直至后继完成 |

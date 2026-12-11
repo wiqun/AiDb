@@ -307,60 +307,9 @@ impl DB {
         payload: WritePayload,
         approx_bytes: usize,
     ) -> Result<()> {
-        if payload.is_empty() {
-            return Ok(());
-        }
-        if !self.inner.can_bypass_write_stall() {
-            self.inner.write_stall.acquire_permission_with_decision(
-                approx_bytes,
-                opts.no_slowdown,
-                || self.inner.sample_stall_decision(),
-                || self.inner.get_bg_error(),
-            )?;
-        }
-
-        thread_local! {
-            static WRITE_SLOT_CACHE: std::cell::RefCell<
-                Option<Arc<crate::db::write_thread::WriteSlot<
-                    crate::db::write_batch::WritePayload,
-                    crate::db::inner::ParallelMemGroup,
-                >>>,
-            > = const { std::cell::RefCell::new(None) };
-        }
-
-        let res = WRITE_SLOT_CACHE.try_with(|cell| {
-            if let Ok(mut cached) = cell.try_borrow_mut() {
-                return self.inner.write_thread.submit_adaptive_with_slot(
-                    &mut cached,
-                    payload,
-                    opts.sync,
-                    opts.disable_wal,
-                    |p, sync, disable_wal| self.inner.execute_single_write(p, sync, disable_wal),
-                    |slots| self.inner.execute_write_group_adaptive(slots),
-                    |slot, task| self.inner.run_parallel_mem_task(slot, task),
-                    |task| self.inner.finalize_parallel_mem_task(task),
-                );
-            }
-            self.inner.write_thread.submit_adaptive(
-                payload,
-                opts.sync,
-                opts.disable_wal,
-                |p, sync, disable_wal| self.inner.execute_single_write(p, sync, disable_wal),
-                |slots| self.inner.execute_write_group_adaptive(slots),
-                |slot, task| self.inner.run_parallel_mem_task(slot, task),
-                |task| self.inner.finalize_parallel_mem_task(task),
-            )
-        });
-        match res {
-            Ok(Ok(())) => {
-                self.inner.maybe_freeze_when_idle(opts.sync)?;
-                Ok(())
-            }
-            Ok(Err(err)) => Err(err),
-            Err(_) => Err(Error::InvalidState(
-                "thread-local write slot cache access error".into(),
-            )),
-        }
+        self.inner
+            .write_pipeline
+            .submit(&self.inner, opts, payload, approx_bytes)
     }
 
     // ---- 读取与快照原语 ----
@@ -547,7 +496,7 @@ impl DB {
 
         let target_mem_id = self
             .inner
-            .write_thread
+            .write_pipeline
             .run_exclusive(|| self.inner.freeze_cf_data(&cf_data, false, false))?;
         if target_mem_id == 0 {
             return Ok(());
@@ -659,7 +608,7 @@ impl DB {
 impl Drop for DB {
     fn drop(&mut self) {
         self.inner.shutting_down.store(true, Ordering::Release);
-        self.inner.write_stall.notify_progress();
+        self.inner.write_pipeline.notify_progress();
         self.inner.cf_registry.for_each_all(|cf| {
             let _st = cf.state.lock();
             cf.flush_cv.notify_all();
