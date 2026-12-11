@@ -50,9 +50,26 @@ def is_steady_converged(samples: list[float], window: int = 3, threshold: float 
     return (max(tail) - min(tail)) / mean <= threshold
 
 
+def _dir_size_bytes(path: Path) -> int:
+    if not path.is_dir():
+        return 0
+    total = 0
+    for p in path.rglob("*"):
+        if p.is_file():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
 class SubprocessExecutor:
     def __init__(self, adapter: DbBenchAdapter) -> None:
         self._adapter = adapter
+
+    @property
+    def engine(self) -> str:
+        return self._adapter.engine
 
     def run(
         self,
@@ -155,8 +172,9 @@ class BenchPipeline:
                 if not skip_warmup and spec.warmup_mode == "in_process":
                     warm_bms = spec.warmup_benchmarks or ["readtocache"]
                     warmup_info = {"mode": "in_process", "windows": len(warm_bms), "converged": True}
+                    mid = ["resetstats"] if getattr(self._exec, "engine", "aidb") == "rocksdb" else []
                     measured = self._exec.run(
-                        benchmarks=[*warm_bms, *spec.benchmarks],
+                        benchmarks=[*warm_bms, *mid, *spec.benchmarks],
                         db_dir=self._db_dir,
                         params=spec.params,
                         use_existing_db=use_existing or bool(spec.seed_benchmarks),
@@ -174,6 +192,21 @@ class BenchPipeline:
                         use_existing_db=use_existing or bool(spec.seed_benchmarks),
                     )
                     workloads = measured.get("workloads", [])
+
+                disk_bytes = _dir_size_bytes(self._db_dir)
+                num = int(spec.params.get("num", 0))
+                key_size = int(spec.params.get("key_size", 16))
+                value_size = int(spec.params.get("value_size", 100))
+                logical_dataset_bytes = num * (key_size + value_size)
+                if logical_dataset_bytes > 0 and disk_bytes > 0:
+                    sa = disk_bytes / logical_dataset_bytes
+                    for w in workloads:
+                        if w.get("space_amplification") is None:
+                            w["space_amplification"] = sa
+                stats_snap = dict(measured.get("stats_snapshot", {}))
+                if disk_bytes > 0 and "disk_bytes" not in stats_snap:
+                    stats_snap["disk_bytes"] = disk_bytes
+
                 if measured.get("alignment_notes") and not notes:
                     notes = list(measured["alignment_notes"])
                 results.append({
@@ -181,7 +214,7 @@ class BenchPipeline:
                     "display_name": spec.display_name,
                     "warmup": warmup_info,
                     "workloads": workloads,
-                    "stats_snapshot": measured.get("stats_snapshot", {}),
+                    "stats_snapshot": stats_snap,
                 })
         finally:
             if self._cleanup == "auto" and self._db_dir.exists():
