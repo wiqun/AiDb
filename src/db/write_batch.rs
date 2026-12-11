@@ -1,12 +1,14 @@
 //! 跨 `ColumnFamily` 原子写批 (`WriteBatch`) 与紧凑连续缓冲载荷 (`WritePayload`).
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 
 use crate::db::open::op_cf_id;
 use crate::db::options::ColumnFamilyHandle;
 use crate::manifest::DEFAULT_CF_ID;
 use crate::memtable::MemBatchOp;
-use crate::wal::{BatchOp, BatchOpRef, BatchOpTag, encode_op_bytes_mut, encode_op_into};
+#[cfg(test)]
+use crate::wal::BatchOpRef;
+use crate::wal::{BatchOp, BatchOpTag, encode_op_bytes_mut, encode_op_into};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OpMeta {
@@ -32,12 +34,14 @@ impl CompactBatch {
     }
 }
 
-/// 写管线内部载荷: 单条 `Put` 合并一次堆分配, 多条复用连续 `Bytes` 零拷贝切分.
+/// 写管线内部载荷: 单条 `Put` 合并一次堆分配并预编码 WAL 线格式, 多条复用连续 `Bytes` 零拷贝切分.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WritePayload {
     SinglePut {
         cf_id: u32,
-        key_len: usize,
+        k_start: usize,
+        k_end: usize,
+        v_start: usize,
         buf: Bytes,
     },
     Single(BatchOp),
@@ -49,36 +53,40 @@ impl WritePayload {
     pub(crate) fn single_put(cf_id: u32, key: &[u8], value: &[u8]) -> Self {
         const SLAB_CAP: usize = 64 * 1024;
         const SLAB_MAX_ENTRY: usize = 8 * 1024;
-        let total = key.len() + value.len();
-        if total <= SLAB_MAX_ENTRY {
+        let needed = key.len().saturating_add(value.len()).saturating_add(16);
+        if needed <= SLAB_MAX_ENTRY {
             thread_local! {
                 static VALUE_SLAB: std::cell::RefCell<BytesMut> =
                     std::cell::RefCell::new(BytesMut::with_capacity(SLAB_CAP));
             }
-            if let Ok(Some(buf)) = VALUE_SLAB.try_with(|cell| {
+            if let Ok(Some((k_start, k_end, v_start, buf))) = VALUE_SLAB.try_with(|cell| {
                 let Ok(mut slab) = cell.try_borrow_mut() else {
                     return None;
                 };
-                if slab.capacity() < total {
+                if slab.capacity() < needed {
                     *slab = BytesMut::with_capacity(SLAB_CAP);
                 }
-                slab.put_slice(key);
-                slab.put_slice(value);
-                Some(slab.split().freeze())
+                let (ks, ke, vs, _) =
+                    encode_op_bytes_mut(BatchOpTag::Put, cf_id, key, Some(value), &mut slab);
+                Some((ks, ke, vs, slab.split().freeze()))
             }) {
                 return Self::SinglePut {
                     cf_id,
-                    key_len: key.len(),
+                    k_start,
+                    k_end,
+                    v_start,
                     buf,
                 };
             }
         }
-        let mut buf = BytesMut::with_capacity(total);
-        buf.put_slice(key);
-        buf.put_slice(value);
+        let mut buf = BytesMut::with_capacity(needed);
+        let (k_start, k_end, v_start, _) =
+            encode_op_bytes_mut(BatchOpTag::Put, cf_id, key, Some(value), &mut buf);
         Self::SinglePut {
             cf_id,
-            key_len: key.len(),
+            k_start,
+            k_end,
+            v_start,
             buf: buf.freeze(),
         }
     }
@@ -111,26 +119,19 @@ impl WritePayload {
     #[inline]
     pub(crate) fn wal_preencoded_body(&self) -> Option<&[u8]> {
         match self {
+            Self::SinglePut { buf, .. } => Some(buf.as_ref()),
             Self::Compact(c) => Some(c.data.as_ref()),
-            Self::SinglePut { .. } | Self::Single(_) => None,
+            Self::Single(_) => None,
         }
     }
 
     #[inline]
     pub(crate) fn encode_wal_body_to(&self, buf: &mut Vec<u8>) -> crate::common::Result<()> {
         match self {
-            Self::SinglePut {
-                cf_id,
-                key_len,
-                buf: kv,
-            } => encode_op_into(
-                &BatchOpRef::Put {
-                    cf_id: *cf_id,
-                    key: &kv[..*key_len],
-                    value: &kv[*key_len..],
-                },
-                buf,
-            ),
+            Self::SinglePut { buf: raw, .. } => {
+                buf.extend_from_slice(raw);
+                Ok(())
+            }
             Self::Single(op) => encode_op_into(&op.as_ref(), buf),
             Self::Compact(c) => {
                 buf.extend_from_slice(&c.data);
@@ -145,12 +146,14 @@ impl WritePayload {
         match self {
             Self::SinglePut {
                 cf_id,
-                key_len,
+                k_start,
+                k_end,
+                v_start,
                 buf,
             } => WriteWalIter::Single(Some(BatchOpRef::Put {
                 cf_id: *cf_id,
-                key: &buf[..*key_len],
-                value: &buf[*key_len..],
+                key: &buf[*k_start..*k_end],
+                value: &buf[*v_start..],
             })),
             Self::Single(op) => WriteWalIter::Single(Some(op.as_ref())),
             Self::Compact(c) => WriteWalIter::Compact(c.data.as_ref(), c.metas.iter()),
@@ -162,9 +165,11 @@ impl WritePayload {
         match self {
             Self::SinglePut {
                 cf_id,
-                key_len,
+                k_start,
+                k_end,
+                v_start,
                 buf,
-            } => WriteMemIter::SinglePut(Some((*cf_id, *key_len, buf))),
+            } => WriteMemIter::SinglePut(Some((*cf_id, *k_start, *k_end, *v_start, buf))),
             Self::Single(op) => WriteMemIter::Single(Some(op)),
             Self::Compact(c) => WriteMemIter::Compact(&c.data, c.metas.iter()),
         }
@@ -211,7 +216,7 @@ impl<'a> Iterator for WriteWalIter<'a> {
 }
 
 pub(crate) enum WriteMemIter<'a> {
-    SinglePut(Option<(u32, usize, &'a Bytes)>),
+    SinglePut(Option<(u32, usize, usize, usize, &'a Bytes)>),
     Single(Option<&'a BatchOp>),
     Compact(&'a Bytes, std::slice::Iter<'a, OpMeta>),
 }
@@ -222,10 +227,10 @@ impl<'a> Iterator for WriteMemIter<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::SinglePut(opt) => opt.take().map(|(cf_id, key_len, buf)| {
+            Self::SinglePut(opt) => opt.take().map(|(cf_id, k_start, k_end, v_start, buf)| {
                 (
                     cf_id,
-                    MemBatchOp::Put(&buf[..key_len], buf.slice(key_len..)),
+                    MemBatchOp::Put(&buf[k_start..k_end], buf.slice(v_start..)),
                 )
             }),
             Self::Single(opt) => opt.take().map(|op| (op_cf_id(op), batch_op_as_mem(op))),
@@ -489,5 +494,50 @@ mod tests {
             &decoded.ops[4],
             BatchOp::Put { cf_id: 0, key, value } if key.as_ref() == big_k.as_slice() && value.as_ref() == big_v.as_slice()
         ));
+    }
+
+    #[test]
+    fn single_put_preencoded_body_matches_write_batch_and_decodes_in_wal() {
+        let big_val = vec![0xCDu8; 16 * 1024];
+        let cases: &[(u32, &[u8], &[u8])] = &[
+            (0, b"k_small", b"v_small"),
+            (0, b"", b""),
+            (7, b"cf_key", b"cf_val"),
+            (3, b"big_key", &big_val),
+        ];
+
+        for &(cf_id, key, val) in cases {
+            let payload = WritePayload::single_put(cf_id, key, val);
+            let body = payload
+                .wal_preencoded_body()
+                .expect("SinglePut must expose preencoded WAL body");
+
+            let mut wb = WriteBatch::new();
+            let cf = ColumnFamilyHandle::new(cf_id, format!("cf_{cf_id}"));
+            wb.put_cf(&cf, key, val);
+            let wb_payload = wb.into_payload();
+            assert_eq!(body, wb_payload.wal_preencoded_body().expect("wb body"));
+
+            let hdr = crate::wal::encode_batch_header(10, 1).expect("hdr");
+            let mut raw = Vec::with_capacity(hdr.len() + body.len());
+            raw.extend_from_slice(&hdr);
+            raw.extend_from_slice(body);
+            let decoded = crate::wal::BatchRecord::decode(&raw).expect("decode");
+            assert_eq!(decoded.first_seq, 10);
+            assert_eq!(decoded.ops.len(), 1);
+            assert!(matches!(
+                &decoded.ops[0],
+                BatchOp::Put { cf_id: cid, key: k, value: v }
+                    if *cid == cf_id && k.as_ref() == key && v.as_ref() == val
+            ));
+
+            let mem_ops: Vec<_> = payload.iter_mem_ops().collect();
+            assert_eq!(mem_ops.len(), 1);
+            assert!(matches!(
+                &mem_ops[0],
+                (cid, MemBatchOp::Put(k, v))
+                    if *cid == cf_id && *k == key && v.as_ref() == val
+            ));
+        }
     }
 }

@@ -331,3 +331,86 @@ fn pipelined_concurrent_overwrite_with_frequent_flushes() {
         );
     }
 }
+
+#[test]
+fn single_write_after_full_active_mem_rotates_wal_before_appending() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut db_opts = DbOptions::for_testing();
+    db_opts.max_background_flushes = 1;
+    let mut cf_opts = ColumnFamilyOptions::for_testing();
+    cf_opts.write_buffer_size = 64 * 1024;
+    cf_opts.max_write_buffer_number = 4;
+
+    let db = DB::open_cf(
+        dir.path(),
+        db_opts.clone(),
+        vec![ColumnFamilyDescriptor::new(
+            DEFAULT_CF_NAME,
+            cf_opts.clone(),
+        )],
+    )
+    .expect("open");
+    let wo = WriteOptions::default();
+    let ro = ReadOptions::default();
+
+    db.put(&wo, b"seed", &[b's'; 64]).expect("seed put");
+    let active_mem = Arc::clone(
+        &db.inner()
+            .cf_registry
+            .default_cf()
+            .super_version
+            .load()
+            .active_mem,
+    );
+    active_mem
+        .put(b"fill_active", &[b'f'; 64 * 1024], 100)
+        .expect("fill active");
+    db.inner()
+        .next_seq
+        .fetch_max(101, std::sync::atomic::Ordering::Relaxed);
+    db.inner()
+        .committed_seq
+        .fetch_max(100, std::sync::atomic::Ordering::Release);
+
+    let sync_wo = WriteOptions {
+        sync: true,
+        ..Default::default()
+    };
+    db.put(&sync_wo, b"after_full", b"must_survive")
+        .expect("put after full");
+
+    // 等待后台 Flush 刷盘并回收旧 WAL
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let m = db.storage_metrics();
+        let imm_empty = db
+            .inner()
+            .cf_registry
+            .default_cf()
+            .super_version
+            .load()
+            .imm_mems
+            .is_empty();
+        if m.flush_count >= 1 && imm_empty {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for background flush"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    drop(db);
+
+    let reopened = DB::open_cf(
+        dir.path(),
+        db_opts,
+        vec![ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf_opts)],
+    )
+    .expect("reopen");
+    assert_eq!(
+        reopened.get(&ro, b"after_full").expect("get after reopen"),
+        Some(b"must_survive".to_vec())
+    );
+}

@@ -239,11 +239,25 @@ impl SSTableReader {
             }
         }
 
+        self.read_data_block_from_file(handle, read_opts)
+    }
+
+    /// 跳过 `BlockCache` 查找直接读盘解析 `DataBlock`, 按需回填缓存 (避免 Miss 二次探测).
+    fn read_data_block_from_file(
+        &self,
+        handle: BlockHandle,
+        read_opts: &ReadOptions,
+    ) -> Result<Arc<Block>> {
         let raw = read_block(self.file.as_ref(), handle, read_opts.verify_checksums)?;
         let block = Arc::new(Block::from_bytes(raw.clone())?);
         if read_opts.fill_cache
             && let Some(cache) = &self.block_cache
         {
+            let key = CacheKey {
+                namespace_id: self.block_cache_namespace,
+                file_number: self.file_number,
+                block_offset: handle.offset,
+            };
             cache.insert_parsed(key, raw, Arc::clone(&block), BlockPriority::Data);
         }
         Ok(block)
@@ -421,7 +435,7 @@ impl SSTableReader {
         let hit = match cached_res {
             Some(res) => res?,
             None => {
-                let data_block = self.read_data_block(handle, read_opts)?;
+                let data_block = self.read_data_block_from_file(handle, read_opts)?;
                 lookup_block(&data_block)?
             }
         };

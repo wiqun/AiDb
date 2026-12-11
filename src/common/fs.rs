@@ -123,8 +123,28 @@ impl WritableFile for PosixWritableFile {
         if idx >= bufs.len() {
             return Ok(());
         }
-        let mut owned: Vec<IoSlice<'_>> = bufs[idx..].to_vec();
+        let slice = &bufs[idx..];
+        let total: usize = slice.iter().map(|b| b.len()).sum();
+        if total == 0 {
+            return Ok(());
+        }
+        let written = loop {
+            match self.file.write_vectored(slice) {
+                Ok(n) if n == total => return Ok(()),
+                Ok(0) => {
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole vectored buffer",
+                    )));
+                }
+                Ok(n) => break n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(Error::Io(e)),
+            }
+        };
+        let mut owned: Vec<IoSlice<'_>> = slice.to_vec();
         let mut cur: &mut [IoSlice<'_>] = &mut owned;
+        IoSlice::advance_slices(&mut cur, written);
         while !cur.is_empty() {
             match self.file.write_vectored(cur) {
                 Ok(0) => {
@@ -327,5 +347,35 @@ mod tests {
         let mut buf = vec![0u8; 16];
         raf.read_exact_at(0, &mut buf).unwrap();
         assert_eq!(&buf, b"MANIFEST-000001\n");
+    }
+
+    #[test]
+    fn posix_write_all_vectored_handles_empty_leading_and_multi_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = PosixFs::new();
+        let path = dir.path().join("vectored.bin");
+
+        let s1 = vec![0x11u8; 1024];
+        let s2 = vec![0x22u8; 32 * 1024];
+        let s3 = vec![0x33u8; 9000];
+        let iov = [
+            IoSlice::new(&[]),
+            IoSlice::new(&s1),
+            IoSlice::new(&[]),
+            IoSlice::new(&s2),
+            IoSlice::new(&s3),
+        ];
+
+        let mut wf = fs.create_writable(&path).unwrap();
+        wf.write_all_vectored(&iov).unwrap();
+        wf.flush().unwrap();
+        drop(wf);
+
+        let actual = std::fs::read(&path).unwrap();
+        let mut expected = Vec::with_capacity(s1.len() + s2.len() + s3.len());
+        expected.extend_from_slice(&s1);
+        expected.extend_from_slice(&s2);
+        expected.extend_from_slice(&s3);
+        assert_eq!(actual, expected);
     }
 }

@@ -26,7 +26,7 @@ use crate::memtable::MemTable;
 use crate::sstable::SstReaderCache;
 use crate::wal::{WALManager, WalMetricsHandle};
 
-pub(super) const PARALLEL_MEMTABLE_MIN_OPS: usize = 2;
+pub(super) const PARALLEL_MEMTABLE_MIN_OPS: usize = 16;
 
 /// 并行 `MemTable` 写组目标列族与内存表集合.
 pub(crate) enum ParallelTargets {
@@ -63,6 +63,7 @@ pub(crate) struct DbInner {
     pub snapshots: SnapshotList,
     pub write_stall: WriteStallController,
     pub stall_fast_ok: AtomicBool,
+    pub freeze_needed: AtomicBool,
     pub write_thread: WriteThread<WritePayload, ParallelMemGroup>,
     pub(crate) file_lifecycle: FileLifecycle,
     pub bg_error: Mutex<Option<Error>>,
@@ -221,19 +222,20 @@ impl DbInner {
             if total_ops == 0 {
                 return Ok(());
             }
+            let default_cf = self.cf_registry.default_cf();
+            let _ = self.ensure_active_mem_ready_for_wal(default_cf, sync)?;
             let first_seq = self.next_seq.fetch_add(total_ops, Ordering::Relaxed);
             let last_seq = first_seq + total_ops - 1;
             if self.db_options.use_wal && !disable_wal {
                 self.write_wal_payload(first_seq, &payload, sync)?;
             }
-            let default_cf = self.cf_registry.default_cf();
-            let active_mem = self.ensure_active_mem_ready_for_wal(default_cf, sync)?;
-            let delta = active_mem.apply_batch(
+            let sv = default_cf.super_version.load();
+            let delta = sv.active_mem.apply_batch(
                 first_seq,
                 payload.len(),
                 payload.iter_mem_ops().map(|(_, op)| op),
             )?;
-            return self.finish_single_cf_commit(last_seq, delta, default_cf, &active_mem, sync);
+            return self.finish_single_cf_commit(last_seq, delta, default_cf, &sv.active_mem, sync);
         }
 
         // 存在额外列族或跨列族写时走标准多 CF 路径
@@ -317,6 +319,29 @@ impl DbInner {
         valid_slots: Option<&[bool]>,
         sync: bool,
     ) -> Result<()> {
+        if slots.len() <= 16 {
+            let mut stack: [&[u8]; 16] = [&[]; 16];
+            let mut n = 0usize;
+            let mut all_preencoded = true;
+            for (i, s) in slots.iter().enumerate() {
+                if valid_slots.is_some_and(|v| !v[i]) || s.disable_wal {
+                    continue;
+                }
+                let Some(p) = s.payload.as_ref() else {
+                    continue;
+                };
+                if let Some(body) = p.wal_preencoded_body() {
+                    stack[n] = body;
+                    n += 1;
+                } else {
+                    all_preencoded = false;
+                    break;
+                }
+            }
+            if all_preencoded {
+                return self.write_wal_slices(first_seq, wal_count, &stack[..n], sync);
+            }
+        }
         enum Seg {
             Direct(usize),
             Scratch(usize, usize),
@@ -502,6 +527,9 @@ impl DbInner {
         };
 
         self.refresh_stall_fast_flag();
+        if !self.cf_registry.has_extra_cfs() {
+            self.freeze_needed.store(false, Ordering::Release);
+        }
         if let Some(wbm) = &self.write_buffer_manager {
             wbm.schedule_free_mem(imm_bytes);
         }
@@ -582,21 +610,32 @@ impl DbInner {
     }
 
     pub(crate) fn maybe_freeze_when_idle(&self, sync_wal: bool) -> Result<()> {
+        if !self.freeze_needed.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if !self.cf_registry.has_extra_cfs() {
             let default_cf = self.cf_registry.default_cf();
-            let active_mem = Arc::clone(&default_cf.super_version.load().active_mem);
-            if self.should_freeze_mem(default_cf, &active_mem) {
+            let needs = {
+                let sv = default_cf.super_version.load();
+                self.should_freeze_mem(default_cf, &sv.active_mem)
+            };
+            if needs {
                 let _ = self.write_thread.try_run_when_idle(|| {
-                    self.maybe_freeze_cf(default_cf, &active_mem, sync_wal)
+                    let active_mem = Arc::clone(&default_cf.super_version.load().active_mem);
+                    self.maybe_freeze_cf(default_cf, &active_mem, sync_wal)?;
+                    self.freeze_needed.store(false, Ordering::Release);
+                    Ok(())
                 })?;
+            } else {
+                self.freeze_needed.store(false, Ordering::Release);
             }
             return Ok(());
         }
         let mut any_full = false;
         self.cf_registry.for_each_live(|cf| {
             if !any_full {
-                let active_mem = &cf.super_version.load().active_mem;
-                if self.should_freeze_mem(cf, active_mem) {
+                let sv = cf.super_version.load();
+                if self.should_freeze_mem(cf, &sv.active_mem) {
                     any_full = true;
                 }
             }
@@ -610,8 +649,13 @@ impl DbInner {
                         res = self.maybe_freeze_cf(cf, &active_mem, sync_wal);
                     }
                 });
+                if res.is_ok() {
+                    self.freeze_needed.store(false, Ordering::Release);
+                }
                 res
             })?;
+        } else {
+            self.freeze_needed.store(false, Ordering::Release);
         }
         Ok(())
     }

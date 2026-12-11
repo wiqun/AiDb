@@ -121,12 +121,21 @@ impl LogSource for &mut dyn SequentialFile {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FragSeg {
+    Hdr(usize),
+    Pad(usize),
+    Data(usize, usize, usize),
+}
+
 /// `32 KiB` 分块物理帧写入器.
 pub struct LogFrameWriter<W: LogSink> {
     sink: W,
     block_offset: usize,
     total_written: u64,
     scratch: Vec<u8>,
+    frag_hdrs: Vec<[u8; LOG_HEADER_SIZE]>,
+    frag_segs: Vec<FragSeg>,
 }
 
 impl<W: LogSink> LogFrameWriter<W> {
@@ -136,6 +145,8 @@ impl<W: LogSink> LogFrameWriter<W> {
             block_offset: 0,
             total_written: 0,
             scratch: Vec::new(),
+            frag_hdrs: Vec::new(),
+            frag_segs: Vec::new(),
         }
     }
 
@@ -146,6 +157,8 @@ impl<W: LogSink> LogFrameWriter<W> {
             block_offset,
             total_written: initial_offset,
             scratch: Vec::new(),
+            frag_hdrs: Vec::new(),
+            frag_segs: Vec::new(),
         }
     }
 
@@ -264,22 +277,22 @@ impl<W: LogSink> LogFrameWriter<W> {
     }
 
     fn emit_single_full_slices(&mut self, slices: &[&[u8]], total_len: usize) -> Result<usize> {
-        const STACK_BUF_SIZE: usize = 4096;
+        const COALESCE_LIMIT: usize = 16 * 1024;
         let len_u16 = u16::try_from(total_len)
             .map_err(|_| Error::InvalidArgument("log fragment exceeds u16::MAX".into()))?;
         let written = LOG_HEADER_SIZE + total_len;
-        if written <= STACK_BUF_SIZE {
-            let mut buf = [0u8; STACK_BUF_SIZE];
-            buf[4..6].copy_from_slice(&len_u16.to_le_bytes());
-            buf[6] = RecordType::Full as u8;
-            let mut pos = LOG_HEADER_SIZE;
+        if written <= COALESCE_LIMIT {
+            self.scratch.clear();
+            self.scratch.reserve(written);
+            self.scratch.resize(4, 0);
+            self.scratch.extend_from_slice(&len_u16.to_le_bytes());
+            self.scratch.push(RecordType::Full as u8);
             for s in slices {
-                buf[pos..pos + s.len()].copy_from_slice(s);
-                pos += s.len();
+                self.scratch.extend_from_slice(s);
             }
-            let crc = mask_crc(crc32c(&buf[6..written]));
-            buf[..4].copy_from_slice(&crc.to_le_bytes());
-            self.sink.write_all(&buf[..written])?;
+            let crc = mask_crc(crc32c(&self.scratch[6..written]));
+            self.scratch[..4].copy_from_slice(&crc.to_le_bytes());
+            self.sink.write_all(&self.scratch[..written])?;
         } else {
             let mut crc = crc32c(&[RecordType::Full as u8]);
             for s in slices {
@@ -289,14 +302,27 @@ impl<W: LogSink> LogFrameWriter<W> {
             hdr[..4].copy_from_slice(&mask_crc(crc).to_le_bytes());
             hdr[4..6].copy_from_slice(&len_u16.to_le_bytes());
             hdr[6] = RecordType::Full as u8;
-            let mut iov = Vec::with_capacity(slices.len() + 1);
-            iov.push(IoSlice::new(&hdr));
-            for s in slices {
-                if !s.is_empty() {
-                    iov.push(IoSlice::new(s));
+            if slices.len() <= 16 {
+                let mut iov = [IoSlice::new(&[]); 17];
+                iov[0] = IoSlice::new(&hdr);
+                let mut n = 1usize;
+                for s in slices {
+                    if !s.is_empty() {
+                        iov[n] = IoSlice::new(s);
+                        n += 1;
+                    }
                 }
+                self.sink.write_all_vectored(&iov[..n])?;
+            } else {
+                let mut iov = Vec::with_capacity(slices.len() + 1);
+                iov.push(IoSlice::new(&hdr));
+                for s in slices {
+                    if !s.is_empty() {
+                        iov.push(IoSlice::new(s));
+                    }
+                }
+                self.sink.write_all_vectored(&iov)?;
             }
-            self.sink.write_all_vectored(&iov)?;
         }
         self.block_offset += written;
         self.total_written += written as u64;
@@ -304,16 +330,16 @@ impl<W: LogSink> LogFrameWriter<W> {
     }
 
     fn emit_fragmented_slices(&mut self, slices: &[&[u8]], total_len: usize) -> Result<usize> {
-        static ZERO_PAD: [u8; LOG_HEADER_SIZE] = [0u8; LOG_HEADER_SIZE];
-        let mut hdrs: Vec<[u8; LOG_HEADER_SIZE]> = Vec::new();
-        // (is_hdr_idx, pad_len, slice_idx, start, end)
-        #[derive(Clone, Copy)]
-        enum Seg {
-            Hdr(usize),
-            Pad(usize),
-            Data(usize, usize, usize),
-        }
-        let mut segs: Vec<Seg> = Vec::with_capacity(slices.len() + 4);
+        let (cur_offset, total_disk_bytes) = self.plan_fragments(slices, total_len)?;
+        write_planned_fragments(&mut self.sink, &self.frag_hdrs, &self.frag_segs, slices)?;
+        self.block_offset = cur_offset;
+        self.total_written += total_disk_bytes as u64;
+        Ok(total_disk_bytes)
+    }
+
+    fn plan_fragments(&mut self, slices: &[&[u8]], total_len: usize) -> Result<(usize, usize)> {
+        self.frag_hdrs.clear();
+        self.frag_segs.clear();
         let mut cur_offset = self.block_offset;
         let mut remaining = total_len;
         let mut s_idx = 0usize;
@@ -325,7 +351,7 @@ impl<W: LogSink> LogFrameWriter<W> {
             let cur_leftover = LOG_BLOCK_SIZE - cur_offset;
             if cur_leftover < LOG_HEADER_SIZE {
                 if cur_leftover > 0 {
-                    segs.push(Seg::Pad(cur_leftover));
+                    self.frag_segs.push(FragSeg::Pad(cur_leftover));
                     total_disk_bytes += cur_leftover;
                 }
                 cur_offset = 0;
@@ -341,9 +367,9 @@ impl<W: LogSink> LogFrameWriter<W> {
             };
             let len_u16 = u16::try_from(frag_len)
                 .map_err(|_| Error::InvalidArgument("log fragment exceeds u16::MAX".into()))?;
-            let hdr_idx = hdrs.len();
-            hdrs.push([0u8; LOG_HEADER_SIZE]);
-            segs.push(Seg::Hdr(hdr_idx));
+            let hdr_idx = self.frag_hdrs.len();
+            self.frag_hdrs.push([0u8; LOG_HEADER_SIZE]);
+            self.frag_segs.push(FragSeg::Hdr(hdr_idx));
 
             let mut crc = crc32c(&[rec_type as u8]);
             let mut left_in_frag = frag_len;
@@ -358,7 +384,7 @@ impl<W: LogSink> LogFrameWriter<W> {
                 let take = left_in_frag.min(avail_in_slice);
                 let end = s_off + take;
                 crc = crc32c::crc32c_append(crc, &cur_slice[s_off..end]);
-                segs.push(Seg::Data(s_idx, s_off, end));
+                self.frag_segs.push(FragSeg::Data(s_idx, s_off, end));
                 s_off = end;
                 left_in_frag -= take;
                 if s_off == cur_slice.len() {
@@ -367,7 +393,7 @@ impl<W: LogSink> LogFrameWriter<W> {
                 }
             }
 
-            let hdr = &mut hdrs[hdr_idx];
+            let hdr = &mut self.frag_hdrs[hdr_idx];
             hdr[..4].copy_from_slice(&mask_crc(crc).to_le_bytes());
             hdr[4..6].copy_from_slice(&len_u16.to_le_bytes());
             hdr[6] = rec_type as u8;
@@ -381,19 +407,7 @@ impl<W: LogSink> LogFrameWriter<W> {
                 break;
             }
         }
-
-        let iov: Vec<IoSlice<'_>> = segs
-            .iter()
-            .map(|seg| match *seg {
-                Seg::Hdr(i) => IoSlice::new(&hdrs[i]),
-                Seg::Pad(n) => IoSlice::new(&ZERO_PAD[..n]),
-                Seg::Data(si, st, en) => IoSlice::new(&slices[si][st..en]),
-            })
-            .collect();
-        self.sink.write_all_vectored(&iov)?;
-        self.block_offset = cur_offset;
-        self.total_written += total_disk_bytes as u64;
-        Ok(total_disk_bytes)
+        Ok((cur_offset, total_disk_bytes))
     }
 
     fn emit_physical_record(&mut self, rec_type: RecordType, data: &[u8]) -> Result<()> {
@@ -428,6 +442,31 @@ impl<W: LogSink> LogFrameWriter<W> {
         self.total_written += written as u64;
         Ok(())
     }
+}
+
+fn write_planned_fragments<W: LogSink>(
+    sink: &mut W,
+    frag_hdrs: &[[u8; LOG_HEADER_SIZE]],
+    frag_segs: &[FragSeg],
+    slices: &[&[u8]],
+) -> Result<()> {
+    static ZERO_PAD: [u8; LOG_HEADER_SIZE] = [0u8; LOG_HEADER_SIZE];
+    let to_ioslice = |seg: FragSeg| -> IoSlice<'_> {
+        match seg {
+            FragSeg::Hdr(i) => IoSlice::new(&frag_hdrs[i]),
+            FragSeg::Pad(n) => IoSlice::new(&ZERO_PAD[..n]),
+            FragSeg::Data(si, st, en) => IoSlice::new(&slices[si][st..en]),
+        }
+    };
+    if frag_segs.len() <= 32 {
+        let mut iov = [IoSlice::new(&[]); 32];
+        for (i, &seg) in frag_segs.iter().enumerate() {
+            iov[i] = to_ioslice(seg);
+        }
+        return sink.write_all_vectored(&iov[..frag_segs.len()]);
+    }
+    let iov: Vec<IoSlice<'_>> = frag_segs.iter().copied().map(to_ioslice).collect();
+    sink.write_all_vectored(&iov)
 }
 
 enum FragmentRead<'a> {

@@ -309,6 +309,17 @@ impl DbInner {
         let total_delta = group.total_delta.load(Ordering::Relaxed);
         self.reserve_mem_delta(total_delta);
         self.committed_seq.store(group.last_seq, Ordering::Release);
+        let needs_freeze = match &group.targets {
+            ParallelTargets::Single(mem) => {
+                self.should_freeze_mem(self.cf_registry.default_cf(), mem)
+            }
+            ParallelTargets::Multi(cf_mems) => cf_mems
+                .iter()
+                .any(|(_, cf, mem)| self.should_freeze_mem(cf, mem)),
+        };
+        if needs_freeze {
+            self.freeze_needed.store(true, Ordering::Release);
+        }
         Ok(())
     }
 }

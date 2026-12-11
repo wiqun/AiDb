@@ -231,7 +231,7 @@ fn add_record_slices_matches_add_record_and_uses_single_vectored_call() {
     let cases: Vec<Vec<Vec<u8>>> = vec![
         vec![],
         vec![b"hdr".to_vec(), b"short".to_vec()],
-        vec![b"hdr".to_vec(), vec![0x12; 6000]],
+        vec![b"hdr".to_vec(), vec![0x12; 20_000]],
         vec![
             b"h".to_vec(),
             vec![0x34; LOG_BLOCK_SIZE - 6000],
@@ -258,6 +258,61 @@ fn add_record_slices_matches_add_record_and_uses_single_vectored_call() {
         assert_eq!(
             rd.read_record().unwrap(),
             ReadFrameOutcome::Record(combined)
+        );
+    }
+    assert_eq!(rd.read_record().unwrap(), ReadFrameOutcome::Eof);
+}
+
+#[test]
+fn add_record_slices_coalesce_and_vectored_boundaries_roundtrip() {
+    struct ShortChunkSink {
+        buf: Vec<u8>,
+        max_chunk: usize,
+    }
+    impl LogSink for ShortChunkSink {
+        fn write_all(&mut self, data: &[u8]) -> Result<()> {
+            for chunk in data.chunks(self.max_chunk) {
+                self.buf.extend_from_slice(chunk);
+            }
+            Ok(())
+        }
+        fn write_all_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> Result<()> {
+            for b in bufs {
+                self.write_all(b)?;
+            }
+            Ok(())
+        }
+    }
+
+    let sizes = [100usize, 4096, 4212, 16_384, 16_385, 70_000];
+    let payloads: Vec<Vec<u8>> = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, &sz)| vec![0x30 + i as u8; sz])
+        .collect();
+
+    let mut full_buf = Vec::new();
+    let mut w_full = LogFrameWriter::new(&mut full_buf);
+    let mut w_short = LogFrameWriter::new(ShortChunkSink {
+        buf: Vec::new(),
+        max_chunk: 13,
+    });
+
+    for p in &payloads {
+        let split = p.len() / 3;
+        let slices = [&p[..split], &p[split..]];
+        w_full.add_record_slices(&slices).expect("full");
+        w_short.add_record_slices(&slices).expect("short");
+    }
+
+    let short_buf = w_short.into_inner().buf;
+    assert_eq!(full_buf, short_buf);
+
+    let mut rd = LogFrameReader::new(full_buf.as_slice());
+    for p in &payloads {
+        assert_eq!(
+            rd.read_record().unwrap(),
+            ReadFrameOutcome::Record(p.clone())
         );
     }
     assert_eq!(rd.read_record().unwrap(), ReadFrameOutcome::Eof);
