@@ -14,7 +14,8 @@ from runner.pipeline import BenchPipeline, ScenarioSpec, is_steady_converged  # 
 
 
 class FakeExecutor:
-    def __init__(self, qps_seq: list[float], fail_on: str | None = None) -> None:
+    def __init__(self, qps_seq: list[float], fail_on: str | None = None, engine: str = "aidb") -> None:
+        self.engine = engine
         self.calls: list[tuple[str, list[str], bool]] = []
         self.params_log: list[dict[str, Any]] = []
         self._qps_seq = list(qps_seq)
@@ -136,6 +137,44 @@ class TestPipeline(unittest.TestCase):
         sc = res["scenarios"][0]
         self.assertEqual(sc["warmup"]["mode"], "in_process")
         self.assertEqual([w["name"] for w in sc["workloads"]], ["readrandom"])
+
+    def test_in_process_warmup_inserts_resetstats_for_rocksdb(self) -> None:
+        spec = ScenarioSpec(
+            id="readrandom",
+            display_name="[PG] 随机读",
+            benchmarks=["readrandom"],
+            seed_benchmarks=["fillseq", "flush"],
+            warmup_mode="in_process",
+            warmup_benchmarks=["readtocache"],
+            params={"num": 1000, "reads": 1000, "threads": 4},
+            seed_params={"threads": 1},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = FakeExecutor([50000.0, 200000.0], engine="rocksdb")
+            pipe = BenchPipeline(executor=ex, db_dir=Path(tmp) / "db", cleanup="auto")
+            res = pipe.run_scenarios([spec], skip_seed=False, skip_warmup=False)
+        self.assertEqual(ex.calls[1][1], ["readtocache", "resetstats", "readrandom"])
+        sc = res["scenarios"][0]
+        self.assertEqual([w["name"] for w in sc["workloads"]], ["readrandom"])
+
+    def test_backfills_space_amplification_when_missing(self) -> None:
+        spec = ScenarioSpec(
+            id="fillseq",
+            display_name="[PG] 顺序写",
+            benchmarks=["fillseq"],
+            warmup_mode="none",
+            params={"num": 10, "key_size": 16, "value_size": 84},  # logical = 1000 bytes
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            db_dir = Path(tmp) / "db"
+            db_dir.mkdir(parents=True, exist_ok=True)
+            (db_dir / "000001.sst").write_bytes(b"x" * 1500)
+            ex = FakeExecutor([10000.0], engine="rocksdb")
+            pipe = BenchPipeline(executor=ex, db_dir=db_dir, cleanup="none")
+            res = pipe.run_scenarios([spec], skip_seed=False, skip_warmup=True)
+        sc = res["scenarios"][0]
+        self.assertAlmostEqual(sc["workloads"][0]["space_amplification"], 1.5)
+        self.assertEqual(sc["stats_snapshot"]["disk_bytes"], 1500)
 
 
 if __name__ == "__main__":

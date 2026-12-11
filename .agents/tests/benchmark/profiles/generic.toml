@@ -4,11 +4,12 @@ display_name = "[PG] 单线程顺序写"
 benchmarks = ["fillseq"]
 warmup_mode = "none"
 [scenarios.params]
-num = 100000
+num = 300000
 threads = 1
 value_size = 256
 compression_type = "lz4"
 cache_size = 16777216
+write_buffer_size = 16777216
 max_background_jobs = 6
 level_compaction_dynamic_level_bytes = true
 
@@ -18,11 +19,12 @@ display_name = "[PG] 单线程随机写"
 benchmarks = ["fillrandom"]
 warmup_mode = "none"
 [scenarios.params]
-num = 100000
+num = 300000
 threads = 1
 value_size = 256
 compression_type = "lz4"
 cache_size = 16777216
+write_buffer_size = 16777216
 max_background_jobs = 6
 level_compaction_dynamic_level_bytes = true
 
@@ -37,6 +39,7 @@ threads = 4
 value_size = 256
 compression_type = "lz4"
 cache_size = 16777216
+write_buffer_size = 16777216
 max_background_jobs = 6
 level_compaction_dynamic_level_bytes = true
 
