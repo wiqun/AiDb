@@ -186,7 +186,11 @@ fn apply_kv_flag(cfg: &mut BenchConfig, key: &str, val: &str) -> Result<(), Stri
                 .parse::<usize>()
                 .map_err(|e| format!("max_bg_jobs: {e}"))?
                 .max(2);
-            cfg.max_background_flushes = (jobs / 4).max(1);
+            cfg.max_background_flushes = if jobs >= 4 {
+                (jobs / 3).max(2).min(jobs - 1)
+            } else {
+                1
+            };
             cfg.max_background_compactions = (jobs - cfg.max_background_flushes).max(1);
         }
         "sync" => cfg.sync = parse_bool(val)?,

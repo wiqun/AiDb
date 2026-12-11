@@ -43,6 +43,7 @@ pub fn current_exists(fs: &dyn FileSystem, dir: &Path) -> bool {
 pub struct ManifestConfig {
     pub max_manifest_size: usize,
     pub default_max_levels: usize,
+    pub use_fsync: bool,
 }
 
 impl Default for ManifestConfig {
@@ -50,6 +51,7 @@ impl Default for ManifestConfig {
         Self {
             max_manifest_size: 64 * 1024 * 1024,
             default_max_levels: 7,
+            use_fsync: false,
         }
     }
 }
@@ -204,7 +206,11 @@ impl VersionSet {
         let encoded = combined.encode()?;
         self.writer.add_record(&encoded)?;
         self.writer.inner_mut().flush()?;
-        self.writer.inner_mut().sync_all()?;
+        if self.config.use_fsync {
+            self.writer.inner_mut().sync_all()?;
+        } else {
+            self.writer.inner_mut().sync_data()?;
+        }
 
         self.cfs = next_cfs;
         self.last_sequence = next_last_seq;
@@ -623,6 +629,7 @@ mod tests {
         let cfg = ManifestConfig {
             max_manifest_size: 200,
             default_max_levels: 4,
+            ..ManifestConfig::default()
         };
         let mut vs = VersionSet::create_new(fault.clone(), dir.path(), cfg).unwrap();
 

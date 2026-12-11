@@ -12,11 +12,12 @@ use crate::common::{
     extract_user_key, extract_value_type,
 };
 use crate::compaction::{
-    CompactionExecutionContext, CompactionJob, CompactionPicker, CompactionTask,
+    CompactionExecutionContext, CompactionJob, CompactionPicker, CompactionTask, MergingIterator,
 };
 use crate::db::inner::DbInner;
 use crate::db::super_version::{ColumnFamilyData, DbCompactionPointReader};
 use crate::manifest::{FileMetaData, Version, VersionEdit};
+use crate::memtable::ImmutableMemTable;
 use crate::sstable::{SSTableBuilder, SSTableBuilderOptions, sst_path};
 
 pub(crate) struct QueueInner {
@@ -205,7 +206,7 @@ fn run_compaction_loop(db: &Arc<DbInner>, cf_id: u32) {
     }
 }
 
-/// 刷盘指定 `ColumnFamily` 最旧的未刷盘 `ImmutableMemTable`.
+/// 刷盘指定 `ColumnFamily` 当前全部已冻结 `ImmutableMemTable` (多表合并为单个 L0 `SSTable`).
 pub(crate) fn execute_flush_one(db: &Arc<DbInner>, cf_id: u32) -> Result<bool> {
     let Some(cf) = db.cf_registry.get_raw(cf_id) else {
         return Ok(false);
@@ -214,25 +215,24 @@ pub(crate) fn execute_flush_one(db: &Arc<DbInner>, cf_id: u32) -> Result<bool> {
         return Ok(false);
     }
 
-    let (imm, mem_bytes, next_log_num) = {
+    let (imms, max_id, total_mem_bytes, next_log_num) = {
         let mut st = cf.state.lock();
-        if st.flushing_mem_id.is_some() {
+        if st.flushing_mem_id.is_some() || st.imm_mems.is_empty() {
             return Ok(false);
         }
-        let Some(candidate) = st.imm_mems.last().cloned() else {
-            return Ok(false);
-        };
-        st.flushing_mem_id = Some(candidate.id());
-        let next_log = if st.imm_mems.len() >= 2 {
-            st.imm_mems[st.imm_mems.len() - 2].log_number()
-        } else {
-            st.active_mem.log_number()
-        };
-        let mem_bytes = candidate.approximate_memory_usage();
-        (candidate, mem_bytes, next_log)
+        let max_id = st.imm_mems.iter().map(|m| m.id()).max().unwrap_or(0);
+        let total_bytes: usize = st
+            .imm_mems
+            .iter()
+            .map(|m| m.approximate_memory_usage())
+            .sum();
+        let imms = st.imm_mems.clone();
+        st.flushing_mem_id = Some(max_id);
+        let next_log = st.active_mem.log_number();
+        (imms, max_id, total_bytes, next_log)
     };
 
-    let has_more_imm = match flush_imm_to_sst(db, &cf, &imm, next_log_num) {
+    let has_more_imm = match flush_imms_to_sst(db, &cf, &imms, max_id, next_log_num) {
         Ok(more) => more,
         Err(e) => {
             let mut st = cf.state.lock();
@@ -243,7 +243,7 @@ pub(crate) fn execute_flush_one(db: &Arc<DbInner>, cf_id: u32) -> Result<bool> {
     };
 
     if let Some(wbm) = &db.write_buffer_manager {
-        wbm.free_mem(mem_bytes);
+        wbm.free_mem(total_mem_bytes);
     }
     db.refresh_stall_fast_flag();
     db.write_stall.notify_progress();
@@ -255,13 +255,14 @@ pub(crate) fn execute_flush_one(db: &Arc<DbInner>, cf_id: u32) -> Result<bool> {
     Ok(true)
 }
 
-fn flush_imm_to_sst(
+fn flush_imms_to_sst(
     db: &Arc<DbInner>,
     cf: &Arc<ColumnFamilyData>,
-    imm: &Arc<crate::memtable::ImmutableMemTable>,
+    imms: &[Arc<ImmutableMemTable>],
+    max_id: u64,
     next_log_num: u64,
 ) -> Result<bool> {
-    let imm_max_seq = imm.stats().max_seq;
+    let imm_max_seq = imms.iter().map(|m| m.stats().max_seq).max().unwrap_or(0);
     let mut edit = VersionEdit::default();
     edit.cf_log_numbers.push((cf.id, next_log_num));
     if imm_max_seq > 0 {
@@ -271,10 +272,10 @@ fn flush_imm_to_sst(
 
     let mut written_file_num: Option<u64> = None;
 
-    if !imm.is_empty() {
+    if imms.iter().any(|m| !m.is_empty()) {
         let fnum = db.alloc_file_number();
         let path = sst_path(&db.db_dir, fnum);
-        let res = write_imm_sst(db, cf, imm, fnum, &path);
+        let res = write_imms_sst(db, cf, imms, fnum, &path);
         match res {
             Ok(meta) => {
                 db.statistics
@@ -313,8 +314,8 @@ fn flush_imm_to_sst(
         Vec::new(),
         |vs, st| {
             st.flushing_mem_id = None;
-            st.last_flushed_mem_id = st.last_flushed_mem_id.max(imm.id());
-            st.imm_mems.retain(|m| m.id() != imm.id());
+            st.last_flushed_mem_id = st.last_flushed_mem_id.max(max_id);
+            st.imm_mems.retain(|m| m.id() > max_id);
             let more = !st.imm_mems.is_empty();
             cf.flush_cv.notify_all();
             (vs.min_log_number(), more)
@@ -325,74 +326,102 @@ fn flush_imm_to_sst(
     Ok(has_more_imm)
 }
 
-fn write_imm_sst(
+fn write_imms_sst(
     db: &Arc<DbInner>,
     cf: &ColumnFamilyData,
-    imm: &crate::memtable::ImmutableMemTable,
+    imms: &[Arc<ImmutableMemTable>],
     file_number: u64,
     path: &std::path::Path,
 ) -> Result<Arc<FileMetaData>> {
     let wf = db.fs.create_writable(path)?;
     let now = unix_now_secs();
-    let mut builder = SSTableBuilder::new(
-        wf,
-        SSTableBuilderOptions::from_cf_options(cf.id, 0, &cf.options, now),
-    )?;
+    let opts = SSTableBuilderOptions::from_cf_options(cf.id, 0, &cf.options, now)
+        .with_use_fsync(db.db_options.use_fsync);
+    let mut builder = SSTableBuilder::new(wf, opts)?;
 
     let snapshots = db.snapshots.active_sequences();
-    let mut iter = imm.iter();
-    add_deduped_imm_entries(&mut iter, &snapshots, &mut builder)?;
+    let mut dedup = FlushDedupState::new(&snapshots);
 
-    for rt in imm.raw_range_tombstones() {
-        builder.add_range_tombstone(rt)?;
+    if imms.len() == 1 {
+        imms[0].for_each_entry(|uk, seq, vtype, val| -> Result<()> {
+            if dedup.should_emit(uk, seq, vtype) {
+                builder.add_parts(uk, seq, vtype, val)?;
+            }
+            Ok(())
+        })?;
+    } else {
+        let children: Vec<Box<dyn InternalIterator>> = imms
+            .iter()
+            .filter(|m| !m.is_empty())
+            .map(|m| Box::new(m.iter()) as Box<dyn InternalIterator>)
+            .collect();
+        let mut miter = MergingIterator::new(children);
+        miter.seek_to_first();
+        while miter.valid() {
+            let raw_key = miter.key();
+            let uk = extract_user_key(raw_key);
+            let seq = extract_sequence(raw_key)?;
+            let vtype = extract_value_type(raw_key)?;
+            if dedup.should_emit(uk, seq, vtype) {
+                builder.add(raw_key, miter.value())?;
+            }
+            miter.next();
+        }
+        miter.status()?;
+    }
+
+    for imm in imms {
+        for rt in imm.raw_range_tombstones() {
+            builder.add_range_tombstone(rt)?;
+        }
     }
 
     let out = builder.finish()?;
     crate::compaction::build_file_meta(file_number, out, "empty flush SST")
 }
 
-/// 按活跃快照条带跳过同 `user_key` 已被 `Put`/`Delete` 遮蔽的旧版本; `Merge` 操作数全量保留.
-fn add_deduped_imm_entries(
-    iter: &mut crate::memtable::MemTableIterator,
-    snapshots: &[SequenceNumber],
-    builder: &mut SSTableBuilder,
-) -> Result<()> {
-    let mut last_user_key = Vec::new();
-    let mut last_stripe = 0usize;
-    let mut skip_current_stripe = false;
+struct FlushDedupState<'a> {
+    snapshots: &'a [SequenceNumber],
+    last_user_key: Vec<u8>,
+    last_stripe: usize,
+    skip_current_stripe: bool,
+}
 
-    iter.seek_to_first();
-    while iter.valid() {
-        let raw_key = iter.key();
-        let uk = extract_user_key(raw_key);
-        let seq = extract_sequence(raw_key)?;
-        let vtype = extract_value_type(raw_key)?;
-        let stripe = if snapshots.is_empty() {
+impl<'a> FlushDedupState<'a> {
+    fn new(snapshots: &'a [SequenceNumber]) -> Self {
+        Self {
+            snapshots,
+            last_user_key: Vec::with_capacity(64),
+            last_stripe: 0,
+            skip_current_stripe: false,
+        }
+    }
+
+    /// 按活跃快照条带判断是否保留当前条目; 同条带内 `Put`/`Delete` 之后的旧版本可安全丢弃.
+    fn should_emit(&mut self, uk: &[u8], seq: SequenceNumber, vtype: ValueType) -> bool {
+        let stripe = if self.snapshots.is_empty() {
             0
         } else {
-            snapshots.partition_point(|&s| s < seq)
+            self.snapshots.partition_point(|&s| s < seq)
         };
 
-        if uk != last_user_key.as_slice() {
-            last_user_key.clear();
-            last_user_key.extend_from_slice(uk);
-            last_stripe = stripe;
-            skip_current_stripe = false;
-        } else if stripe != last_stripe {
-            last_stripe = stripe;
-            skip_current_stripe = false;
-        } else if skip_current_stripe {
-            iter.next();
-            continue;
+        if uk != self.last_user_key.as_slice() {
+            self.last_user_key.clear();
+            self.last_user_key.extend_from_slice(uk);
+            self.last_stripe = stripe;
+            self.skip_current_stripe = false;
+        } else if stripe != self.last_stripe {
+            self.last_stripe = stripe;
+            self.skip_current_stripe = false;
+        } else if self.skip_current_stripe {
+            return false;
         }
 
-        builder.add(raw_key, iter.value())?;
         if matches!(vtype, ValueType::Put | ValueType::Delete) {
-            skip_current_stripe = true;
+            self.skip_current_stripe = true;
         }
-        iter.next();
+        true
     }
-    iter.status()
 }
 
 /// 单次 Compaction 调度结果.
@@ -533,4 +562,63 @@ pub(crate) fn unix_now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::{
+        ColumnFamilyDescriptor, ColumnFamilyOptions, DB, DEFAULT_CF_NAME, DbOptions, ReadOptions,
+        WriteOptions,
+    };
+
+    #[test]
+    fn multi_imm_flush_merges_into_single_l0_and_preserves_snapshots() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut db_opts = DbOptions::for_testing();
+        db_opts.max_background_flushes = 1;
+        let mut cf_opts = ColumnFamilyOptions::for_testing();
+        cf_opts.write_buffer_size = 64 * 1024 * 1024;
+        cf_opts.max_write_buffer_number = 8;
+        cf_opts.level0_compaction_trigger = 8;
+        cf_opts.level0_slowdown_writes_trigger = 16;
+        cf_opts.level0_stop_writes_trigger = 32;
+
+        let db = DB::open_cf(
+            dir.path(),
+            db_opts,
+            vec![ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf_opts)],
+        )
+        .expect("open");
+        let wo = WriteOptions::default();
+        let ro = ReadOptions::default();
+        let cf = db.inner().cf_registry.default_cf();
+
+        db.put(&wo, b"k1", b"v1").expect("p1");
+        db.put(&wo, b"k2", b"v2").expect("p2");
+        let snap = db.snapshot();
+        db.inner().freeze_cf_data(cf, false, false).expect("f1");
+
+        db.put(&wo, b"k1", b"v1_mid").expect("p3");
+        db.delete(&wo, b"k2").expect("d2");
+        db.inner().freeze_cf_data(cf, false, false).expect("f2");
+
+        db.put(&wo, b"k1", b"v1_new").expect("p4");
+        db.inner().freeze_cf_data(cf, false, false).expect("f3");
+
+        assert_eq!(cf.load_super_version().imm_mems.len(), 3);
+        let did_flush = execute_flush_one(db.inner(), cf.id).expect("flush");
+        assert!(did_flush);
+        assert!(!execute_flush_one(db.inner(), cf.id).expect("idle after merged flush"));
+
+        let sv = cf.load_super_version();
+        assert!(sv.imm_mems.is_empty());
+        assert_eq!(sv.version.level(0).len(), 1);
+        assert_eq!(db.get(&ro, b"k1").expect("g1"), Some(b"v1_new".to_vec()));
+        assert_eq!(db.get(&ro, b"k2").expect("g2"), None);
+        assert_eq!(snap.get(&ro, b"k1").expect("s1"), Some(b"v1".to_vec()));
+        assert_eq!(snap.get(&ro, b"k2").expect("s2"), Some(b"v2".to_vec()));
+    }
 }

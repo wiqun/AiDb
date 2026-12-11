@@ -96,7 +96,7 @@ pub fn run_write_workload(
 
     let (rec, ops, elapsed) = spawn_workers(cfg.threads, move |tid| {
         let mut rng = ChaCha8Rng::seed_from_u64(cfg_c.seed ^ ((tid as u64 + 1) * 0x9E37));
-        let mut cursor = tid as u64 * per_thread;
+        let mut cursor = 0u64;
         let mut val_cursor = pool_c.initial_cursor(tid);
         run_timed_or_counted(per_thread, cfg_c.duration_secs, tid, |_| {
             let mut wb = WriteBatch::with_capacity(batch_size);

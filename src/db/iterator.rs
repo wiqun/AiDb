@@ -84,7 +84,7 @@ fn single_scan_prefix<'a>(
 #[allow(clippy::too_many_arguments)]
 fn add_l0_iterators(
     sv: &SuperVersion,
-    env: &SstReadEnv<'_>,
+    opener: &crate::sstable::SstTableOpener,
     read_opts: &ReadOptions,
     lo: Option<&[u8]>,
     hi: Option<&[u8]>,
@@ -92,7 +92,6 @@ fn add_l0_iterators(
     children: &mut Vec<Box<dyn InternalIterator>>,
     all_rts: &mut Vec<RangeTombstone>,
 ) -> Result<()> {
-    let opener = env.opener(&sv.cf_options);
     for meta in sv.version.level(0) {
         if !sst_overlaps_bounds(meta, lo, hi) {
             continue;
@@ -115,7 +114,7 @@ fn add_l0_iterators(
 fn add_level_iterators(
     sv: &SuperVersion,
     lvl: usize,
-    env: &SstReadEnv<'_>,
+    opener: &crate::sstable::SstTableOpener,
     read_opts: &ReadOptions,
     lo: Option<&[u8]>,
     hi: Option<&[u8]>,
@@ -136,7 +135,6 @@ fn add_level_iterators(
     if start >= end {
         return Ok(());
     }
-    let opener = env.opener(&sv.cf_options);
     let slice = &level_files[start..end];
     if slice.len() == 1 {
         let meta = &slice[0];
@@ -160,7 +158,7 @@ fn add_level_iterators(
     }
     children.push(Box::new(LevelConcatIterator::new(
         slice.to_vec(),
-        opener,
+        opener.clone(),
         read_opts.clone(),
     )));
     Ok(())
@@ -193,9 +191,10 @@ impl DBIterator {
             children.push(Box::new(imm.iter()));
         }
 
+        let opener = env.opener(&sv.cf_options);
         add_l0_iterators(
             &sv,
-            env,
+            &opener,
             &read_opts,
             lo,
             hi,
@@ -207,7 +206,7 @@ impl DBIterator {
             add_level_iterators(
                 &sv,
                 lvl,
-                env,
+                &opener,
                 &read_opts,
                 lo,
                 hi,

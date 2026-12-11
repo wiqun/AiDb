@@ -138,7 +138,7 @@ class TestPipeline(unittest.TestCase):
         self.assertEqual(sc["warmup"]["mode"], "in_process")
         self.assertEqual([w["name"] for w in sc["workloads"]], ["readrandom"])
 
-    def test_in_process_warmup_inserts_resetstats_for_rocksdb(self) -> None:
+    def test_in_process_warmup_does_not_insert_resetstats_for_rocksdb(self) -> None:
         spec = ScenarioSpec(
             id="readrandom",
             display_name="[PG] 随机读",
@@ -153,11 +153,11 @@ class TestPipeline(unittest.TestCase):
             ex = FakeExecutor([50000.0, 200000.0], engine="rocksdb")
             pipe = BenchPipeline(executor=ex, db_dir=Path(tmp) / "db", cleanup="auto")
             res = pipe.run_scenarios([spec], skip_seed=False, skip_warmup=False)
-        self.assertEqual(ex.calls[1][1], ["readtocache", "resetstats", "readrandom"])
+        self.assertEqual(ex.calls[1][1], ["readtocache", "readrandom"])
         sc = res["scenarios"][0]
         self.assertEqual([w["name"] for w in sc["workloads"]], ["readrandom"])
 
-    def test_backfills_space_amplification_when_missing(self) -> None:
+    def test_computes_space_amplification_after_close_for_all_engines(self) -> None:
         spec = ScenarioSpec(
             id="fillseq",
             display_name="[PG] 顺序写",
@@ -169,12 +169,13 @@ class TestPipeline(unittest.TestCase):
             db_dir = Path(tmp) / "db"
             db_dir.mkdir(parents=True, exist_ok=True)
             (db_dir / "000001.sst").write_bytes(b"x" * 1500)
-            ex = FakeExecutor([10000.0], engine="rocksdb")
-            pipe = BenchPipeline(executor=ex, db_dir=db_dir, cleanup="none")
-            res = pipe.run_scenarios([spec], skip_seed=False, skip_warmup=True)
-        sc = res["scenarios"][0]
-        self.assertAlmostEqual(sc["workloads"][0]["space_amplification"], 1.5)
-        self.assertEqual(sc["stats_snapshot"]["disk_bytes"], 1500)
+            for eng in ("aidb", "rocksdb"):
+                ex = FakeExecutor([10000.0], engine=eng)
+                pipe = BenchPipeline(executor=ex, db_dir=db_dir, cleanup="none")
+                res = pipe.run_scenarios([spec], skip_seed=False, skip_warmup=True)
+                sc = res["scenarios"][0]
+                self.assertAlmostEqual(sc["workloads"][0]["space_amplification"], 1.5)
+                self.assertEqual(sc["stats_snapshot"]["disk_bytes"], 1500)
 
 
 if __name__ == "__main__":

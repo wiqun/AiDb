@@ -10,6 +10,16 @@ pub trait FilterPolicy: Send + Sync {
 
     /// 判断 `user_key` 是否可能存在于 `filter` 中 (`false` 表示必不存在).
     fn key_may_match(&self, user_key: &[u8], filter: &[u8]) -> bool;
+
+    /// 流式哈希计算 (支持时 `SSTableBuilder` 零拷贝仅缓存 `(h1, h2)` 哈希对).
+    fn hash_key_for_filter(&self, _user_key: &[u8]) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// 基于预计算哈希对生成过滤器载荷.
+    fn create_filter_from_hashes(&self, _hashes: &[(u64, u64)]) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// 64B (512-bit) Cache-line 对齐分块布隆过滤器, 全部探测位均落在单个缓存行内.
@@ -43,24 +53,27 @@ impl FilterPolicy for BlockedBloomFilterPolicy {
     }
 
     fn create_filter(&self, user_keys: &[&[u8]]) -> Vec<u8> {
-        let total_bits = (user_keys.len() * self.bits_per_key).max(512);
-        let num_blocks = total_bits.div_ceil(512);
-        let total_bytes = num_blocks * 64;
-        let mut buf = vec![0u8; total_bytes + 1];
-        buf[total_bytes] = self.num_probes as u8;
+        build_blocked_filter_iter(
+            user_keys.len(),
+            self.bits_per_key,
+            self.num_probes,
+            user_keys.iter().map(|k| bloom_double_hash(k)),
+            |h1, n| (h1 as usize) % n,
+        )
+    }
 
-        for &key in user_keys {
-            let (h1, h2) = bloom_double_hash(key);
-            let block_idx = (h1 as usize) % num_blocks;
-            let block_offset = block_idx * 64;
-            let mut h = h2;
-            for _ in 0..self.num_probes {
-                let bit_pos = (h as usize) & 511;
-                buf[block_offset + (bit_pos >> 3)] |= 1u8 << (bit_pos & 7);
-                h = h.wrapping_add(h1).rotate_left(13);
-            }
-        }
-        buf
+    fn hash_key_for_filter(&self, user_key: &[u8]) -> Option<(u64, u64)> {
+        Some(bloom_double_hash(user_key))
+    }
+
+    fn create_filter_from_hashes(&self, hashes: &[(u64, u64)]) -> Option<Vec<u8>> {
+        Some(build_blocked_filter_iter(
+            hashes.len(),
+            self.bits_per_key,
+            self.num_probes,
+            hashes.iter().copied(),
+            |h1, n| (h1 as usize) % n,
+        ))
     }
 
     fn key_may_match(&self, user_key: &[u8], filter: &[u8]) -> bool {
@@ -168,30 +181,58 @@ fn fastrange(hash: u64, n: usize) -> usize {
     ((u128::from(hash) * (n as u128)) >> 64) as usize
 }
 
+fn build_blocked_filter_iter(
+    count: usize,
+    bits_per_key: usize,
+    num_probes: usize,
+    hashes: impl Iterator<Item = (u64, u64)>,
+    block_index: fn(u64, usize) -> usize,
+) -> Vec<u8> {
+    let total_bits = (count * bits_per_key).max(512);
+    let num_blocks = total_bits.div_ceil(512);
+    let total_bytes = num_blocks * 64;
+    let mut buf = vec![0u8; total_bytes + 1];
+    buf[total_bytes] = num_probes as u8;
+
+    for (h1, h2) in hashes {
+        let block_offset = block_index(h1, num_blocks) * 64;
+        let mut h = h2;
+        for _ in 0..num_probes {
+            let bit_pos = (h as usize) & 511;
+            buf[block_offset + (bit_pos >> 3)] |= 1u8 << (bit_pos & 7);
+            h = h.wrapping_add(h1).rotate_left(13);
+        }
+    }
+    buf
+}
+
 impl FilterPolicy for BlockedBloom2FilterPolicy {
     fn name(&self) -> &str {
         "aidb.BlockedBloom2"
     }
 
     fn create_filter(&self, user_keys: &[&[u8]]) -> Vec<u8> {
-        let total_bits = (user_keys.len() * self.bits_per_key).max(512);
-        let num_blocks = total_bits.div_ceil(512);
-        let total_bytes = num_blocks * 64;
-        let mut buf = vec![0u8; total_bytes + 1];
-        buf[total_bytes] = self.num_probes as u8;
+        build_blocked_filter_iter(
+            user_keys.len(),
+            self.bits_per_key,
+            self.num_probes,
+            user_keys.iter().map(|k| bloom2_double_hash(k)),
+            fastrange,
+        )
+    }
 
-        for &key in user_keys {
-            let (h1, h2) = bloom2_double_hash(key);
-            let block_idx = fastrange(h1, num_blocks);
-            let block_offset = block_idx * 64;
-            let mut h = h2;
-            for _ in 0..self.num_probes {
-                let bit_pos = (h as usize) & 511;
-                buf[block_offset + (bit_pos >> 3)] |= 1u8 << (bit_pos & 7);
-                h = h.wrapping_add(h1).rotate_left(13);
-            }
-        }
-        buf
+    fn hash_key_for_filter(&self, user_key: &[u8]) -> Option<(u64, u64)> {
+        Some(bloom2_double_hash(user_key))
+    }
+
+    fn create_filter_from_hashes(&self, hashes: &[(u64, u64)]) -> Option<Vec<u8>> {
+        Some(build_blocked_filter_iter(
+            hashes.len(),
+            self.bits_per_key,
+            self.num_probes,
+            hashes.iter().copied(),
+            fastrange,
+        ))
     }
 
     fn key_may_match(&self, user_key: &[u8], filter: &[u8]) -> bool {
@@ -274,5 +315,26 @@ mod tests {
         }
         let fpr = (fp as f64) / (probes as f64);
         assert!(fpr < 0.02, "unexpected high Bloom2 FPR: {fpr:.4}");
+    }
+
+    #[test]
+    fn streaming_hash_filter_matches_batch_filter_byte_for_byte() {
+        let keys: Vec<Vec<u8>> = (0..500u32)
+            .map(|i| format!("stream_k_{i:06}").into_bytes())
+            .collect();
+        let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+
+        for policy in [
+            Box::new(BlockedBloomFilterPolicy::new(10)) as Box<dyn FilterPolicy>,
+            Box::new(BlockedBloom2FilterPolicy::new(10)),
+        ] {
+            let direct = policy.create_filter(&refs);
+            let hashes: Vec<(u64, u64)> = refs
+                .iter()
+                .map(|k| policy.hash_key_for_filter(k).expect("hash"))
+                .collect();
+            let streamed = policy.create_filter_from_hashes(&hashes).expect("streamed");
+            assert_eq!(streamed, direct);
+        }
     }
 }

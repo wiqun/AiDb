@@ -307,6 +307,14 @@ impl ShardInner {
         self.evict_to_budget(Some(&key))
     }
 
+    fn sub_list_bytes(&mut self, list_id: usize, size: usize) {
+        if list_id == LIST_HIGH {
+            self.high_pri_bytes = self.high_pri_bytes.saturating_sub(size);
+        } else if list_id == LIST_HOT {
+            self.hot_bytes = self.hot_bytes.saturating_sub(size);
+        }
+    }
+
     fn update_existing(
         &mut self,
         idx: usize,
@@ -321,11 +329,7 @@ impl ShardInner {
         };
         let old_size = self.arena.get(idx).map(|e| e.size).unwrap_or(0);
         self.total_bytes = self.total_bytes.saturating_sub(old_size) + new_size;
-        if old_list == LIST_HIGH {
-            self.high_pri_bytes = self.high_pri_bytes.saturating_sub(old_size);
-        } else if old_list == LIST_HOT {
-            self.hot_bytes = self.hot_bytes.saturating_sub(old_size);
-        }
+        self.sub_list_bytes(old_list, old_size);
 
         if let Some(entry) = self.arena.get_mut(idx) {
             entry.value = value;
@@ -368,11 +372,7 @@ impl ShardInner {
         };
         if let Some((_, entry)) = self.arena.remove(&mut self.lists, idx) {
             self.total_bytes = self.total_bytes.saturating_sub(entry.size);
-            if list_id == LIST_HIGH {
-                self.high_pri_bytes = self.high_pri_bytes.saturating_sub(entry.size);
-            } else if list_id == LIST_HOT {
-                self.hot_bytes = self.hot_bytes.saturating_sub(entry.size);
-            }
+            self.sub_list_bytes(list_id, entry.size);
             return true;
         }
         false
@@ -390,11 +390,7 @@ impl ShardInner {
             };
             if let Some((_, entry)) = self.arena.remove(&mut self.lists, idx) {
                 self.total_bytes = self.total_bytes.saturating_sub(entry.size);
-                if list_id == LIST_HIGH {
-                    self.high_pri_bytes = self.high_pri_bytes.saturating_sub(entry.size);
-                } else if list_id == LIST_HOT {
-                    self.hot_bytes = self.hot_bytes.saturating_sub(entry.size);
-                }
+                self.sub_list_bytes(list_id, entry.size);
                 evicted += 1;
             }
         }
@@ -527,13 +523,13 @@ impl BlockCache {
         let shard = &self.shards[self.shard_index(key)];
         shard.lookups.fetch_add(1, Ordering::Relaxed);
         if self.capacity == 0 {
-            self.record_miss(shard, priority);
+            self.record_outcome(shard, priority, false);
             return Err(None);
         }
         let probe = shard.inner.read().peek_parsed_readonly(key);
         match probe {
             ReadProbe::HitParsed(any_arc) => {
-                self.record_hit(shard, priority);
+                self.record_outcome(shard, priority, true);
                 if let Ok(typed) = any_arc.downcast::<T>() {
                     return Ok(typed);
                 }
@@ -541,11 +537,11 @@ impl BlockCache {
                 return Err(raw);
             }
             ReadProbe::HitRaw(raw) => {
-                self.record_hit(shard, priority);
+                self.record_outcome(shard, priority, true);
                 return Err(Some(raw));
             }
             ReadProbe::Miss => {
-                self.record_miss(shard, priority);
+                self.record_outcome(shard, priority, false);
                 return Err(None);
             }
             ReadProbe::NeedPromote => {}
@@ -553,10 +549,10 @@ impl BlockCache {
 
         let hit = shard.inner.write().get_parsed_entry(key);
         let Some((raw, parsed_opt)) = hit else {
-            self.record_miss(shard, priority);
+            self.record_outcome(shard, priority, false);
             return Err(None);
         };
-        self.record_hit(shard, priority);
+        self.record_outcome(shard, priority, true);
         if let Some(any_arc) = parsed_opt
             && let Ok(typed) = any_arc.downcast::<T>()
         {
@@ -565,7 +561,7 @@ impl BlockCache {
         Err(Some(raw))
     }
 
-    /// 只读借用已解析视图执行闭包 (热段读锁内零 `Arc::clone`, 冷段升级写锁晋升).
+    /// 只读借用已解析视图执行闭包 (热段读锁内零 `Arc::clone`, 冷段直接写锁晋升避免二次读锁).
     pub fn with_parsed<T: Any + Send + Sync + 'static, R>(
         &self,
         key: &CacheKey,
@@ -576,10 +572,11 @@ impl BlockCache {
             return Err(None);
         }
         let shard = &self.shards[self.shard_index(key)];
+        shard.lookups.fetch_add(1, Ordering::Relaxed);
         {
             let guard = shard.inner.read();
             let Some(idx) = guard.arena.get_index(key) else {
-                self.record_miss(shard, priority);
+                self.record_outcome(shard, priority, false);
                 return Err(None);
             };
             if guard.arena.list_id_of(idx) != Some(LIST_COLD)
@@ -588,14 +585,22 @@ impl BlockCache {
                 if !entry.accessed.load(Ordering::Relaxed) {
                     entry.accessed.store(true, Ordering::Relaxed);
                 }
-                self.record_hit(shard, priority);
+                self.record_outcome(shard, priority, true);
                 if let Some(p) = entry.parsed.as_ref().and_then(|v| v.downcast_ref::<T>()) {
                     return Ok(f(p));
                 }
                 return Err(Some(entry.value.clone()));
             }
         }
-        self.get_parsed::<T>(key, priority).map(|arc| f(&arc))
+        let Some((raw, parsed_opt)) = shard.inner.write().get_parsed_entry(key) else {
+            self.record_outcome(shard, priority, false);
+            return Err(None);
+        };
+        self.record_outcome(shard, priority, true);
+        if let Some(p) = parsed_opt.as_ref().and_then(|v| v.downcast_ref::<T>()) {
+            return Ok(f(p));
+        }
+        Err(Some(raw))
     }
 
     /// 缓存原始字节及其已解析的 `Arc<T>` 视图.
@@ -732,19 +737,15 @@ impl BlockCache {
         let shard = &self.shards[self.shard_index(key)];
         shard.lookups.fetch_add(1, Ordering::Relaxed);
         if self.capacity == 0 {
-            self.record_miss(shard, priority);
+            self.record_outcome(shard, priority, false);
             return None;
         }
         if !pin && let ReadProbe::HitRaw(val) = shard.inner.read().peek_parsed_readonly(key) {
-            self.record_hit(shard, priority);
+            self.record_outcome(shard, priority, true);
             return Some(val);
         }
         let res = shard.inner.write().get(key, pin);
-        if res.is_some() {
-            self.record_hit(shard, priority);
-        } else {
-            self.record_miss(shard, priority);
-        }
+        self.record_outcome(shard, priority, res.is_some());
         res
     }
 
@@ -761,25 +762,20 @@ impl BlockCache {
         (h.finish() as usize) & self.shard_mask
     }
 
-    fn record_hit(&self, shard: &AlignedShard, priority: BlockPriority) {
-        shard.hits.fetch_add(1, Ordering::Relaxed);
-        if let Some(ref s) = self.stats {
-            match priority {
-                BlockPriority::High => &s.block_cache_high_pri_hits,
-                BlockPriority::Data => &s.block_cache_data_hits,
-            }
-            .fetch_add(1, Ordering::Relaxed);
+    fn record_outcome(&self, shard: &AlignedShard, priority: BlockPriority, hit: bool) {
+        if hit {
+            shard.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            shard.misses.fetch_add(1, Ordering::Relaxed);
         }
-    }
-
-    fn record_miss(&self, shard: &AlignedShard, priority: BlockPriority) {
-        shard.misses.fetch_add(1, Ordering::Relaxed);
         if let Some(ref s) = self.stats {
-            match priority {
-                BlockPriority::High => &s.block_cache_high_pri_misses,
-                BlockPriority::Data => &s.block_cache_data_misses,
-            }
-            .fetch_add(1, Ordering::Relaxed);
+            let c = match (hit, priority) {
+                (true, BlockPriority::High) => &s.block_cache_high_pri_hits,
+                (true, BlockPriority::Data) => &s.block_cache_data_hits,
+                (false, BlockPriority::High) => &s.block_cache_high_pri_misses,
+                (false, BlockPriority::Data) => &s.block_cache_data_misses,
+            };
+            c.fetch_add(1, Ordering::Relaxed);
         }
     }
 

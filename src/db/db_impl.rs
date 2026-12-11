@@ -368,7 +368,9 @@ impl DB {
     // ---- 读取与快照原语 ----
 
     pub fn get(&self, opts: &ReadOptions, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.get_cf(opts, &self.default_cf_handle(), key)
+        Ok(self
+            .get_pinned_by_id(DEFAULT_CF_ID, opts, key)?
+            .map(|p| p.to_vec()))
     }
 
     pub fn get_cf(
@@ -377,11 +379,13 @@ impl DB {
         cf: &ColumnFamilyHandle,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
-        Ok(self.get_pinned_cf(opts, cf, key)?.map(|p| p.to_vec()))
+        Ok(self
+            .get_pinned_by_id(cf.id(), opts, key)?
+            .map(|p| p.to_vec()))
     }
 
     pub fn get_pinned(&self, opts: &ReadOptions, key: &[u8]) -> Result<Option<PinnableSlice>> {
-        self.get_pinned_cf(opts, &self.default_cf_handle(), key)
+        self.get_pinned_by_id(DEFAULT_CF_ID, opts, key)
     }
 
     #[inline]
@@ -400,18 +404,31 @@ impl DB {
         cf: &ColumnFamilyHandle,
         key: &[u8],
     ) -> Result<Option<PinnableSlice>> {
+        self.get_pinned_by_id(cf.id(), opts, key)
+    }
+
+    fn get_pinned_by_id(
+        &self,
+        cf_id: u32,
+        opts: &ReadOptions,
+        key: &[u8],
+    ) -> Result<Option<PinnableSlice>> {
         let start = self.begin_op_sample(DbOp::Get);
         let seq = self.inner.committed_seq.load(Ordering::Acquire);
         let res = self
             .inner
-            .get_cf_at(cf.id(), opts, key, seq)?
+            .get_cf_at(cf_id, opts, key, seq)?
             .map(PinnableSlice);
         self.finish_op_sample(DbOp::Get, start);
         Ok(res)
     }
 
     pub fn multi_get(&self, opts: &ReadOptions, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
-        self.multi_get_cf(opts, &self.default_cf_handle(), keys)
+        let pinned = self.multi_get_pinned_by_id(DEFAULT_CF_ID, opts, keys)?;
+        Ok(pinned
+            .into_iter()
+            .map(|opt| opt.map(|p| p.to_vec()))
+            .collect())
     }
 
     pub fn multi_get_cf(
@@ -420,7 +437,7 @@ impl DB {
         cf: &ColumnFamilyHandle,
         keys: &[&[u8]],
     ) -> Result<Vec<Option<Vec<u8>>>> {
-        let pinned = self.multi_get_pinned_cf(opts, cf, keys)?;
+        let pinned = self.multi_get_pinned_by_id(cf.id(), opts, keys)?;
         Ok(pinned
             .into_iter()
             .map(|opt| opt.map(|p| p.to_vec()))
@@ -434,13 +451,22 @@ impl DB {
         cf: &ColumnFamilyHandle,
         keys: &[&[u8]],
     ) -> Result<Vec<Option<PinnableSlice>>> {
+        self.multi_get_pinned_by_id(cf.id(), opts, keys)
+    }
+
+    fn multi_get_pinned_by_id(
+        &self,
+        cf_id: u32,
+        opts: &ReadOptions,
+        keys: &[&[u8]],
+    ) -> Result<Vec<Option<PinnableSlice>>> {
         let start = self.begin_op_sample(DbOp::MultiGet);
         let seq = self.inner.committed_seq.load(Ordering::Acquire);
         let env = self.inner.sst_env();
         let out = self
             .inner
             .cf_registry
-            .with_live_sv(cf.id(), |sv| -> Result<_> {
+            .with_live_sv(cf_id, |sv| -> Result<_> {
                 let mut out = Vec::with_capacity(keys.len());
                 for &k in keys {
                     let v = lookup_in_super_version(sv, &env, opts, k, seq)?.map(PinnableSlice);
@@ -453,7 +479,7 @@ impl DB {
     }
 
     pub fn key_exists(&self, opts: &ReadOptions, key: &[u8]) -> Result<bool> {
-        self.key_exists_cf(opts, &self.default_cf_handle(), key)
+        self.key_exists_by_id(DEFAULT_CF_ID, opts, key)
     }
 
     pub fn key_exists_cf(
@@ -462,9 +488,13 @@ impl DB {
         cf: &ColumnFamilyHandle,
         key: &[u8],
     ) -> Result<bool> {
+        self.key_exists_by_id(cf.id(), opts, key)
+    }
+
+    fn key_exists_by_id(&self, cf_id: u32, opts: &ReadOptions, key: &[u8]) -> Result<bool> {
         let start = self.begin_op_sample(DbOp::KeyExists);
         let seq = self.inner.committed_seq.load(Ordering::Acquire);
-        let exists = self.inner.get_cf_at(cf.id(), opts, key, seq)?.is_some();
+        let exists = self.inner.get_cf_at(cf_id, opts, key, seq)?.is_some();
         self.finish_op_sample(DbOp::KeyExists, start);
         Ok(exists)
     }
@@ -478,13 +508,17 @@ impl DB {
     }
 
     pub fn iter(&self, opts: ReadOptions) -> Result<DBIterator> {
-        self.iter_cf(&self.default_cf_handle(), opts)
+        self.iter_by_id(DEFAULT_CF_ID, opts)
     }
 
     pub fn iter_cf(&self, cf: &ColumnFamilyHandle, opts: ReadOptions) -> Result<DBIterator> {
+        self.iter_by_id(cf.id(), opts)
+    }
+
+    fn iter_by_id(&self, cf_id: u32, opts: ReadOptions) -> Result<DBIterator> {
         let start = self.begin_op_sample(DbOp::Iter);
         let seq = self.inner.committed_seq.load(Ordering::Acquire);
-        let iter = self.inner.iter_cf_at(cf.id(), opts, seq)?;
+        let iter = self.inner.iter_cf_at(cf_id, opts, seq)?;
         self.finish_op_sample(DbOp::Iter, start);
         Ok(iter)
     }

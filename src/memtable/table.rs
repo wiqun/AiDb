@@ -398,6 +398,20 @@ impl MemTable {
         MemTableIterator::new(Arc::clone(&self.core.map))
     }
 
+    /// 零堆分配 $O(1)$ 步进遍历全部内存表条目 (供 Flush 热路径使用).
+    pub fn for_each_entry<E>(
+        &self,
+        mut f: impl FnMut(&[u8], SequenceNumber, ValueType, &[u8]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        for entry in self.core.map.iter() {
+            let mk = entry.key();
+            if let Ok(vtype) = ValueType::try_from(mk.value_type_raw()) {
+                f(mk.user_key(), mk.sequence(), vtype, entry.value().as_ref())?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn stats(&self) -> MemTableStats {
         self.core.stats()
     }
@@ -473,6 +487,20 @@ impl ImmutableMemTable {
 
     pub fn iter(&self) -> MemTableIterator {
         MemTableIterator::new(Arc::clone(&self.core.map))
+    }
+
+    /// 零堆分配 $O(1)$ 步进遍历全部内存表条目 (供 Flush 热路径使用).
+    pub fn for_each_entry<E>(
+        &self,
+        mut f: impl FnMut(&[u8], SequenceNumber, ValueType, &[u8]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        for entry in self.core.map.iter() {
+            let mk = entry.key();
+            if let Ok(vtype) = ValueType::try_from(mk.value_type_raw()) {
+                f(mk.user_key(), mk.sequence(), vtype, entry.value().as_ref())?;
+            }
+        }
+        Ok(())
     }
 
     pub fn fragmented_range_tombstones(&self) -> Arc<FragmentedRangeTombstones> {

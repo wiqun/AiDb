@@ -88,7 +88,9 @@ def _parse_rocksdb_stdout(stdout: str, engine: str) -> dict[str, Any]:
 
     for line in stdout.splitlines():
         if mv := _VERSION_RE.match(line):
-            notes.append(f"RocksDB v{mv.group(1)} (default cache_type=hyper_clock_cache, format_version=7)")
+            notes.append(
+                f"RocksDB v{mv.group(1)} (default cache_type=hyper_clock_cache, format_version=7; cache_hit_rate is process-cumulative)"
+            )
         elif m := _BENCH_LINE_RE.match(line):
             last = {
                 "name": m.group(1),
