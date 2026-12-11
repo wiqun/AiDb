@@ -26,14 +26,11 @@ use crate::memtable::MemTable;
 use crate::sstable::SstReaderCache;
 use crate::wal::{WALManager, WalMetricsHandle};
 
-pub(super) const PARALLEL_MEMTABLE_MIN_OPS: usize = 16;
+pub(super) const PARALLEL_MEMTABLE_MIN_OPS: usize = 2;
 
 /// 并行 `MemTable` 写组目标列族与内存表集合.
 pub(crate) enum ParallelTargets {
-    Single {
-        cf: Arc<ColumnFamilyData>,
-        mem: Arc<MemTable>,
-    },
+    Single(Arc<MemTable>),
     Multi(Vec<(u32, Arc<ColumnFamilyData>, Arc<MemTable>)>),
 }
 
@@ -41,7 +38,6 @@ pub(crate) enum ParallelTargets {
 pub(crate) struct ParallelMemGroup {
     pub targets: ParallelTargets,
     pub last_seq: SequenceNumber,
-    pub any_sync: bool,
     pub total_delta: AtomicUsize,
 }
 
@@ -228,17 +224,16 @@ impl DbInner {
             let first_seq = self.next_seq.fetch_add(total_ops, Ordering::Relaxed);
             let last_seq = first_seq + total_ops - 1;
             if self.db_options.use_wal && !disable_wal {
-                self.write_wal_iter(first_seq, payload.len(), payload.iter_wal_refs(), sync)?;
+                self.write_wal_payload(first_seq, &payload, sync)?;
             }
             let default_cf = self.cf_registry.default_cf();
-            let sv = default_cf.super_version.load();
-            let active_mem = &sv.active_mem;
+            let active_mem = self.ensure_active_mem_ready_for_wal(default_cf, sync)?;
             let delta = active_mem.apply_batch(
                 first_seq,
                 payload.len(),
                 payload.iter_mem_ops().map(|(_, op)| op),
             )?;
-            return self.finish_single_cf_commit(last_seq, delta, default_cf, active_mem, sync);
+            return self.finish_single_cf_commit(last_seq, delta, default_cf, &active_mem, sync);
         }
 
         // 存在额外列族或跨列族写时走标准多 CF 路径
@@ -292,7 +287,7 @@ impl DbInner {
         let first_seq = self.next_seq.fetch_add(total_ops, Ordering::Relaxed);
         let last_seq = first_seq + total_ops - 1;
         if self.db_options.use_wal && !disable_wal {
-            self.write_wal_iter(first_seq, payload.len(), payload.iter_wal_refs(), sync)?;
+            self.write_wal_payload(first_seq, &payload, sync)?;
         }
         let mut cf_mems = Vec::new();
         let total_delta =
@@ -300,47 +295,141 @@ impl DbInner {
         self.finish_mem_commit(last_seq, total_delta, &cf_mems, sync)
     }
 
-    pub(super) fn write_wal_iter<'a, I>(
+    pub(super) fn write_wal_payload(
+        &self,
+        first_seq: SequenceNumber,
+        payload: &WritePayload,
+        sync: bool,
+    ) -> Result<()> {
+        if let Some(body) = payload.wal_preencoded_body() {
+            return self.write_wal_slices(first_seq, payload.len(), &[body], sync);
+        }
+        let mut scratch = Vec::with_capacity(256);
+        payload.encode_wal_body_to(&mut scratch)?;
+        self.write_wal_slices(first_seq, payload.len(), &[&scratch], sync)
+    }
+
+    pub(super) fn write_wal_slots(
+        &self,
+        first_seq: SequenceNumber,
+        wal_count: usize,
+        slots: &[Arc<crate::db::write_thread::WriteSlot<WritePayload, ParallelMemGroup>>],
+        valid_slots: Option<&[bool]>,
+        sync: bool,
+    ) -> Result<()> {
+        enum Seg {
+            Direct(usize),
+            Scratch(usize, usize),
+        }
+        let mut scratch = Vec::new();
+        let mut segs: Vec<Seg> = Vec::with_capacity(slots.len());
+        let mut direct_bodies: Vec<&[u8]> = Vec::with_capacity(slots.len());
+        for (i, s) in slots.iter().enumerate() {
+            if valid_slots.is_some_and(|v| !v[i]) || s.disable_wal {
+                continue;
+            }
+            let Some(p) = s.payload.as_ref() else {
+                continue;
+            };
+            if let Some(body) = p.wal_preencoded_body() {
+                segs.push(Seg::Direct(direct_bodies.len()));
+                direct_bodies.push(body);
+            } else {
+                let start = scratch.len();
+                p.encode_wal_body_to(&mut scratch)?;
+                segs.push(Seg::Scratch(start, scratch.len()));
+            }
+        }
+        let slices: Vec<&[u8]> = segs
+            .into_iter()
+            .map(|seg| match seg {
+                Seg::Direct(idx) => direct_bodies[idx],
+                Seg::Scratch(st, en) => &scratch[st..en],
+            })
+            .collect();
+        self.write_wal_slices(first_seq, wal_count, &slices, sync)
+    }
+
+    fn write_wal_slices(
         &self,
         first_seq: SequenceNumber,
         op_count: usize,
-        ops: I,
+        body_slices: &[&[u8]],
         sync: bool,
-    ) -> Result<()>
-    where
-        I: IntoIterator<Item = crate::wal::BatchOpRef<'a>>,
-    {
+    ) -> Result<()> {
         let mut wal_guard = self.wal.lock();
         if let Some(wal) = wal_guard.as_mut() {
-            let outcome = wal.append_batch_iter(first_seq, op_count, ops, sync)?;
-            self.statistics
-                .logical_write_bytes
-                .fetch_add(outcome.bytes_written as u64, Ordering::Relaxed);
-            if outcome.needs_rotate {
-                let next_wal = self.alloc_file_number();
-                wal.rotate_with_sync(next_wal, sync)?;
+            let outcome = wal.append_preencoded_slices(first_seq, op_count, body_slices, sync)?;
+            self.finish_wal_outcome(wal_guard, outcome, sync);
+        }
+        Ok(())
+    }
+
+    fn finish_wal_outcome(
+        &self,
+        mut wal_guard: parking_lot::MutexGuard<'_, Option<WALManager>>,
+        outcome: crate::wal::AppendOutcome,
+        sync: bool,
+    ) {
+        self.statistics
+            .logical_write_bytes
+            .fetch_add(outcome.bytes_written as u64, Ordering::Relaxed);
+        if outcome.needs_rotate
+            && let Some(wal) = wal_guard.as_mut()
+        {
+            let next_wal = self.alloc_file_number();
+            if let Err(e) = wal.rotate_with_sync(next_wal, sync) {
+                self.set_background_error(e);
+                return;
             }
-            if outcome.exceeds_total_wal_limit {
-                drop(wal_guard);
-                if self.cf_registry.has_extra_cfs() {
-                    if let Some((cold_cf, _)) = self.version_set.lock().coldest_cf_for_wal()
-                        && let Ok(cf) = self.cf_registry.get_live(cold_cf)
-                        && Self::should_freeze_for_wal_limit(&cf, true)
-                        && let Err(e) = self.freeze_cf_data(&cf, true, sync)
-                    {
-                        self.set_background_error(e);
-                    }
-                } else {
-                    let default_cf = self.cf_registry.default_cf();
-                    if Self::should_freeze_for_wal_limit(default_cf, false)
-                        && let Err(e) = self.freeze_cf_data(default_cf, true, sync)
-                    {
-                        self.set_background_error(e);
-                    }
+        }
+        if outcome.exceeds_total_wal_limit {
+            drop(wal_guard);
+            if self.cf_registry.has_extra_cfs() {
+                if let Some((cold_cf, _)) = self.version_set.lock().coldest_cf_for_wal()
+                    && let Ok(cf) = self.cf_registry.get_live(cold_cf)
+                    && Self::should_freeze_for_wal_limit(&cf, true)
+                    && let Err(e) = self.freeze_cf_data(&cf, true, sync)
+                {
+                    self.set_background_error(e);
+                }
+            } else {
+                let default_cf = self.cf_registry.default_cf();
+                if Self::should_freeze_for_wal_limit(default_cf, false)
+                    && let Err(e) = self.freeze_cf_data(default_cf, true, sync)
+                {
+                    self.set_background_error(e);
                 }
             }
         }
-        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn should_freeze_mem(&self, cf: &ColumnFamilyData, active_mem: &MemTable) -> bool {
+        let wbm_flush = self
+            .write_buffer_manager
+            .as_ref()
+            .is_some_and(|w| w.should_flush());
+        active_mem.approximate_memory_usage() >= cf.options.write_buffer_size
+            || (wbm_flush && !active_mem.is_empty())
+    }
+
+    pub(super) fn ensure_active_mem_ready_for_wal(
+        &self,
+        cf: &ColumnFamilyData,
+        sync_wal: bool,
+    ) -> Result<Arc<MemTable>> {
+        let cur = Arc::clone(&cf.super_version.load().active_mem);
+        if !self.should_freeze_mem(cf, &cur) {
+            return Ok(cur);
+        }
+        self.write_thread.wait_mem_stage_idle();
+        let latest = Arc::clone(&cf.super_version.load().active_mem);
+        if self.should_freeze_mem(cf, &latest) {
+            self.freeze_cf_data(cf, true, sync_wal)?;
+            return Ok(Arc::clone(&cf.super_version.load().active_mem));
+        }
+        Ok(latest)
     }
 
     fn should_freeze_for_wal_limit(cf: &ColumnFamilyData, is_extra_cf_cold: bool) -> bool {
@@ -357,13 +446,9 @@ impl DbInner {
         active_mem: &MemTable,
         sync_wal: bool,
     ) -> Result<()> {
-        let wbm_flush = self
-            .write_buffer_manager
-            .as_ref()
-            .is_some_and(|w| w.should_flush());
-        let should_freeze = active_mem.approximate_memory_usage() >= cf.options.write_buffer_size
-            || (wbm_flush && !active_mem.is_empty());
-        if should_freeze && let Err(e) = self.freeze_cf_data(cf, true, sync_wal) {
+        if self.should_freeze_mem(cf, active_mem)
+            && let Err(e) = self.freeze_cf_data(cf, true, sync_wal)
+        {
             self.set_background_error(e.clone_error());
             return Err(e);
         }
@@ -494,6 +579,41 @@ impl DbInner {
             p.hard_pending_limit = cf.options.hard_pending_compaction_bytes_limit;
         });
         p
+    }
+
+    pub(crate) fn maybe_freeze_when_idle(&self, sync_wal: bool) -> Result<()> {
+        if !self.cf_registry.has_extra_cfs() {
+            let default_cf = self.cf_registry.default_cf();
+            let active_mem = Arc::clone(&default_cf.super_version.load().active_mem);
+            if self.should_freeze_mem(default_cf, &active_mem) {
+                let _ = self.write_thread.try_run_when_idle(|| {
+                    self.maybe_freeze_cf(default_cf, &active_mem, sync_wal)
+                })?;
+            }
+            return Ok(());
+        }
+        let mut any_full = false;
+        self.cf_registry.for_each_live(|cf| {
+            if !any_full {
+                let active_mem = &cf.super_version.load().active_mem;
+                if self.should_freeze_mem(cf, active_mem) {
+                    any_full = true;
+                }
+            }
+        });
+        if any_full {
+            let _ = self.write_thread.try_run_when_idle(|| {
+                let mut res = Ok(());
+                self.cf_registry.for_each_live(|cf| {
+                    if res.is_ok() {
+                        let active_mem = Arc::clone(&cf.super_version.load().active_mem);
+                        res = self.maybe_freeze_cf(cf, &active_mem, sync_wal);
+                    }
+                });
+                res
+            })?;
+        }
+        Ok(())
     }
 }
 

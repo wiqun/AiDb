@@ -9,7 +9,7 @@ use crate::common::{
     FileSystem, LOG_HEADER_SIZE, LogFrameWriter, SequenceNumber, Statistics, WritableFile,
     error::{Error, Result},
 };
-use crate::wal::record::{BatchOpRef, encode_batch_iter, encode_batch_refs};
+use crate::wal::record::{BatchOpRef, encode_batch_header, encode_batch_iter, encode_batch_refs};
 
 /// 生成 `wal_{file_number:06}.log` 路径.
 pub fn wal_path(dir: &Path, file_number: u64) -> PathBuf {
@@ -167,6 +167,32 @@ impl WALManager {
         };
         mgr.sync_live_metrics();
         Ok(mgr)
+    }
+
+    /// 零拷贝写出预编码操作切片列表 (直接拼接 12B `BatchRecord` 头后经 `write_all_vectored` 提交).
+    pub fn append_preencoded_slices(
+        &mut self,
+        first_seq: SequenceNumber,
+        op_count: usize,
+        body_slices: &[&[u8]],
+        sync: bool,
+    ) -> Result<AppendOutcome> {
+        let hdr = encode_batch_header(first_seq, op_count)?;
+        let bytes_written = if body_slices.len() < 16 {
+            let mut stack_slices: [&[u8]; 16] = [&[]; 16];
+            stack_slices[0] = &hdr;
+            for (i, &s) in body_slices.iter().enumerate() {
+                stack_slices[i + 1] = s;
+            }
+            self.writer
+                .add_record_slices(&stack_slices[..1 + body_slices.len()])?
+        } else {
+            let mut all = Vec::with_capacity(1 + body_slices.len());
+            all.push(&hdr[..]);
+            all.extend_from_slice(body_slices);
+            self.writer.add_record_slices(&all)?
+        };
+        self.finish_append(bytes_written, sync)
     }
 
     /// 将多条操作编码为单条 `BatchRecord` 写入 `WAL` (预留帧头原地写出).

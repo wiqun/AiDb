@@ -19,8 +19,9 @@ const STATE_DONE_OK: u8 = 4;
 const STATE_DONE_ERR: u8 = 5;
 
 const MASK_LEADER: u8 = 1 << STATE_ELECTED_LEADER;
+const MASK_WORK_OR_DONE: u8 = (1 << STATE_PARALLEL_WORK) | MASK_DONE;
 const MASK_DONE: u8 = (1 << STATE_DONE_OK) | (1 << STATE_DONE_ERR);
-const MASK_LEADER_OR_WORK_OR_DONE: u8 = MASK_LEADER | (1 << STATE_PARALLEL_WORK) | MASK_DONE;
+const MASK_LEADER_OR_WORK_OR_DONE: u8 = MASK_LEADER | MASK_WORK_OR_DONE;
 
 const MAX_SPIN_ITERS_FAST: u32 = 256;
 const MAX_SPIN_ITERS_SYNC: u32 = 64;
@@ -133,12 +134,20 @@ struct QueueState<T, P> {
     batch_buf: Vec<Arc<WriteSlot<T, P>>>,
 }
 
-/// 纯 Safe Rust 批合并写线程协调器.
+struct MemStageState<T, P> {
+    active: bool,
+    pending: VecDeque<Arc<ParallelJoin<T, P>>>,
+}
+
+/// 纯 Safe Rust 批合并写线程协调器 (两级流水线: Stage 1 WAL 队列 + Stage 2 MemTable 队列).
 pub struct WriteThread<T, P = ()> {
     group_commit_batch_us: u64,
     inner: Mutex<QueueState<T, P>>,
     batch_cv: Condvar,
     leader_active_hint: AtomicBool,
+    mem_stage: Mutex<MemStageState<T, P>>,
+    mem_idle_cv: Condvar,
+    mem_active_hint: AtomicBool,
     yield_credit: AtomicI32,
     wait_counter: AtomicU32,
 }
@@ -177,9 +186,55 @@ impl<T, P> WriteThread<T, P> {
             }),
             batch_cv: Condvar::new(),
             leader_active_hint: AtomicBool::new(false),
+            mem_stage: Mutex::new(MemStageState {
+                active: false,
+                pending: VecDeque::new(),
+            }),
+            mem_idle_cv: Condvar::new(),
+            mem_active_hint: AtomicBool::new(false),
             yield_credit: AtomicI32::new(0),
             wait_counter: AtomicU32::new(0),
         }
+    }
+
+    /// 等待 Stage 2 (`MemTable` 并行写阶段) 全部排空.
+    pub fn wait_mem_stage_idle(&self) {
+        if !self.mem_active_hint.load(Ordering::Acquire) {
+            return;
+        }
+        let mut ms = self.mem_stage.lock();
+        while ms.active || !ms.pending.is_empty() {
+            self.mem_idle_cv.wait(&mut ms);
+        }
+    }
+
+    /// 仅当 Stage 1 与 Stage 2 均无在途任务时独占执行闭包 (用于无竞态即时冻结).
+    pub fn try_run_when_idle<F>(&self, f: F) -> Result<bool>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        if self.mem_active_hint.load(Ordering::Acquire)
+            || self.leader_active_hint.load(Ordering::Relaxed)
+        {
+            return Ok(false);
+        }
+        {
+            let ms = self.mem_stage.lock();
+            if ms.active || !ms.pending.is_empty() {
+                return Ok(false);
+            }
+            let Some(mut g) = self.inner.try_lock() else {
+                return Ok(false);
+            };
+            if g.leader_active || !g.queue.is_empty() {
+                return Ok(false);
+            }
+            g.leader_active = true;
+            self.leader_active_hint.store(true, Ordering::Relaxed);
+        }
+        let _lg = LeaderGuard::new(self);
+        f()?;
+        Ok(true)
     }
 
     #[inline]
@@ -263,13 +318,17 @@ impl<T, P> WriteThread<T, P> {
         FP: FnOnce(&WriteSlot<T, P>, &P) -> Result<()>,
         FF: FnOnce(&P) -> Result<()>,
     {
-        if self.group_commit_batch_us == 0 && !self.leader_active_hint.load(Ordering::Relaxed) {
+        if self.group_commit_batch_us == 0
+            && !self.leader_active_hint.load(Ordering::Relaxed)
+            && !self.mem_active_hint.load(Ordering::Acquire)
+        {
             let mut guard = self.inner.lock();
             if !guard.leader_active && guard.queue.is_empty() {
                 guard.leader_active = true;
                 self.leader_active_hint.store(true, Ordering::Relaxed);
                 drop(guard);
                 let _lg = LeaderGuard::new(self);
+                self.wait_mem_stage_idle();
                 return single_fn(payload, sync, disable_wal);
             }
         }
@@ -332,27 +391,57 @@ impl<T, P> WriteThread<T, P> {
                     drop(lg);
                     return Ok(());
                 }
+                let leader_slot = Arc::clone(&batch[0]);
                 let join = Arc::new(ParallelJoin {
                     slots: batch,
                     shared,
                     remaining: AtomicUsize::new(n),
                     first_err: Mutex::new(None),
                 });
+                let start_now = {
+                    let mut ms = self.mem_stage.lock();
+                    if !ms.active {
+                        ms.active = true;
+                        self.mem_active_hint.store(true, Ordering::Release);
+                        true
+                    } else {
+                        ms.pending.push_back(Arc::clone(&join));
+                        false
+                    }
+                };
                 lg.disarm();
-                for idx in 1..n {
-                    *join.slots[idx].parallel_dispatch.lock() = Some(ParallelDispatch {
-                        join: Arc::clone(&join),
-                        slot_idx: idx,
-                    });
-                    set_slot_state(&join.slots[idx], STATE_PARALLEL_WORK);
+                self.release_leadership();
+
+                if start_now {
+                    for idx in 1..n {
+                        *join.slots[idx].parallel_dispatch.lock() = Some(ParallelDispatch {
+                            join: Arc::clone(&join),
+                            slot_idx: idx,
+                        });
+                        set_slot_state(&join.slots[idx], STATE_PARALLEL_WORK);
+                    }
+                    return self.run_parallel_slot(
+                        &leader_slot,
+                        ParallelDispatch { join, slot_idx: 0 },
+                        parallel_fn,
+                        finalize_fn,
+                    );
                 }
-                let leader_slot = Arc::clone(&join.slots[0]);
-                self.run_parallel_slot(
-                    &leader_slot,
-                    ParallelDispatch { join, slot_idx: 0 },
-                    parallel_fn,
-                    finalize_fn,
-                )
+
+                drop(join);
+                let st = self.await_state(&leader_slot, MASK_WORK_OR_DONE, !leader_slot.sync);
+                match st {
+                    STATE_DONE_OK => Ok(()),
+                    STATE_DONE_ERR => take_slot_result(&leader_slot, st),
+                    STATE_PARALLEL_WORK => {
+                        if let Some(dispatch) = leader_slot.parallel_dispatch.lock().take() {
+                            self.run_parallel_slot(&leader_slot, dispatch, parallel_fn, finalize_fn)
+                        } else {
+                            Err(Error::InvalidState("missing parallel task arg".into()))
+                        }
+                    }
+                    _ => self.await_done(&leader_slot, !leader_slot.sync),
+                }
             }
             GroupPlan::SerialAll(outcome) => {
                 drop(lg);
@@ -424,7 +513,6 @@ impl<T, P> WriteThread<T, P> {
                 Some(e) => Err(e),
                 None => finalize_fn(&dispatch.join.shared),
             };
-            self.release_leadership();
             match &final_res {
                 Ok(()) => {
                     for (idx, s) in dispatch.join.slots.iter().enumerate() {
@@ -441,6 +529,27 @@ impl<T, P> WriteThread<T, P> {
                     }
                 }
             }
+            let next_join = {
+                let mut ms = self.mem_stage.lock();
+                if let Some(next) = ms.pending.pop_front() {
+                    Some(next)
+                } else {
+                    ms.active = false;
+                    self.mem_active_hint.store(false, Ordering::Release);
+                    self.mem_idle_cv.notify_all();
+                    None
+                }
+            };
+            if let Some(next) = next_join {
+                for idx in 0..next.slots.len() {
+                    *next.slots[idx].parallel_dispatch.lock() = Some(ParallelDispatch {
+                        join: Arc::clone(&next),
+                        slot_idx: idx,
+                    });
+                    set_slot_state(&next.slots[idx], STATE_PARALLEL_WORK);
+                }
+            }
+            drop(dispatch);
             return final_res;
         }
 
@@ -480,6 +589,7 @@ impl<T, P> WriteThread<T, P> {
         }
 
         let _leader_guard = LeaderGuard::new(self);
+        self.wait_mem_stage_idle();
         f()
     }
 

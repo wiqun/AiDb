@@ -244,3 +244,90 @@ fn concurrent_writers_preserve_monotonic_visibility() {
         }
     }
 }
+
+#[test]
+fn pipelined_concurrent_overwrite_with_frequent_flushes() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut db_opts = DbOptions::for_testing();
+    db_opts.max_background_flushes = 2;
+    db_opts.max_background_compactions = 2;
+    let mut cf_opts = ColumnFamilyOptions::for_testing();
+    cf_opts.write_buffer_size = 64 * 1024;
+    cf_opts.max_write_buffer_number = 4;
+
+    let db = Arc::new(
+        DB::open_cf(
+            dir.path(),
+            db_opts.clone(),
+            vec![ColumnFamilyDescriptor::new(
+                DEFAULT_CF_NAME,
+                cf_opts.clone(),
+            )],
+        )
+        .expect("open"),
+    );
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wo = WriteOptions::default();
+
+    let mut writers = Vec::new();
+    for tid in 0..4usize {
+        let db_c = Arc::clone(&db);
+        writers.push(std::thread::spawn(move || {
+            for round in 0..400u64 {
+                let k = format!("ov_{:04}", (tid * 17 + round as usize) % 128);
+                let val = vec![b'a' + (round % 26) as u8; 512];
+                db_c.put(&wo, k.as_bytes(), &val).expect("put");
+            }
+        }));
+    }
+
+    let mut readers = Vec::new();
+    for _ in 0..2usize {
+        let db_c = Arc::clone(&db);
+        let stop_c = Arc::clone(&stop);
+        readers.push(std::thread::spawn(move || {
+            let ro = ReadOptions::default();
+            while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                for i in 0..32u32 {
+                    let k = format!("ov_{i:04}");
+                    if let Some(v) = db_c.get(&ro, k.as_bytes()).expect("get") {
+                        assert_eq!(v.len(), 512);
+                    }
+                }
+            }
+        }));
+    }
+
+    for w in writers {
+        w.join().expect("writer join");
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for r in readers {
+        r.join().expect("reader join");
+    }
+    assert!(db.storage_metrics().flush_count >= 1);
+
+    let ro = ReadOptions::default();
+    let mut snapshot_vals = Vec::with_capacity(128);
+    for i in 0..128u32 {
+        let k = format!("ov_{i:04}");
+        snapshot_vals.push((
+            k.clone(),
+            db.get(&ro, k.as_bytes()).expect("get before reopen"),
+        ));
+    }
+    drop(db);
+
+    let reopened = DB::open_cf(
+        dir.path(),
+        db_opts,
+        vec![ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf_opts)],
+    )
+    .expect("reopen");
+    for (k, expected) in snapshot_vals {
+        assert_eq!(
+            reopened.get(&ro, k.as_bytes()).expect("get after reopen"),
+            expected
+        );
+    }
+}

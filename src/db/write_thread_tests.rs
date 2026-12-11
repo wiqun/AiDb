@@ -372,3 +372,74 @@ fn write_thread_small_batch_parallel_fanout_and_exclusive_barrier() {
     }
     assert_eq!(total_applied.load(Ordering::Relaxed), 320);
 }
+
+#[test]
+fn write_thread_pipelines_wal_with_parallel_memtable_and_orders_finalize() {
+    // 使用非零批窗口, 确保即使只有 1 个线程到达也走 group_fn 并返回 GroupPlan::Parallel
+    let wt = Arc::new(WriteThread::<usize, usize>::new(1_000));
+    let g1_in_parallel = Arc::new(Barrier::new(2));
+    let g2_wal_done_while_g1_in_mem = Arc::new(Barrier::new(2));
+    let group_seq = Arc::new(AtomicUsize::new(0));
+    let finalized_order = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+    // Group 1 (1 thread): 先阻塞在 parallel_fn, 等 Group 2 在 Stage 1 完成 group_fn 后再推进
+    let wt1 = Arc::clone(&wt);
+    let g1_p = Arc::clone(&g1_in_parallel);
+    let g2_d1 = Arc::clone(&g2_wal_done_while_g1_in_mem);
+    let gs1 = Arc::clone(&group_seq);
+    let fo1 = Arc::clone(&finalized_order);
+    let h1 = thread::spawn(move || {
+        wt1.submit_adaptive(
+            1,
+            false,
+            false,
+            |_, _, _| unreachable!("batch_window > 0 should enter group_fn"),
+            |_| {
+                let id = gs1.fetch_add(1, Ordering::AcqRel) + 1;
+                GroupPlan::Parallel { shared: id }
+            },
+            |_slot, &gid| {
+                assert_eq!(gid, 1);
+                g1_p.wait();
+                g2_d1.wait();
+                Ok(())
+            },
+            |&gid| {
+                fo1.lock().push(gid);
+                Ok(())
+            },
+        )
+        .expect("g1 ok");
+    });
+
+    // 等 Group 1 进入 parallel_fn (释放了 Stage 1 Leader) 后启动 Group 2
+    g1_in_parallel.wait();
+    let wt2 = Arc::clone(&wt);
+    let g2_d2 = Arc::clone(&g2_wal_done_while_g1_in_mem);
+    let gs2 = Arc::clone(&group_seq);
+    let fo2 = Arc::clone(&finalized_order);
+    let h2 = thread::spawn(move || {
+        wt2.submit_adaptive(
+            2,
+            false,
+            false,
+            |_, _, _| unreachable!("batch_window > 0 should enter group_fn"),
+            |_| {
+                let id = gs2.fetch_add(1, Ordering::AcqRel) + 1;
+                assert_eq!(id, 2);
+                g2_d2.wait();
+                GroupPlan::Parallel { shared: id }
+            },
+            |_, _| Ok(()),
+            |&gid| {
+                fo2.lock().push(gid);
+                Ok(())
+            },
+        )
+        .expect("g2 ok");
+    });
+
+    h1.join().expect("join g1");
+    h2.join().expect("join g2");
+    assert_eq!(*finalized_order.lock(), vec![1, 2]);
+}

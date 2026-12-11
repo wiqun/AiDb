@@ -1,6 +1,6 @@
 //! `WAL` 批级逻辑记录 (`BatchRecord`) 编解码与边界校验.
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::common::{
     Error, Result, SEQUENCE_LIMIT, SequenceNumber, decode_varint32, encode_varint32,
@@ -180,6 +180,61 @@ pub fn encode_batch_refs(
         encode_one_op(op, buf)?;
     }
     Ok(())
+}
+
+/// 编码 `BatchRecord` 12 字节头部 (`first_seq: u64 LE` + `op_count: u32 LE`).
+pub fn encode_batch_header(first_seq: SequenceNumber, op_count: usize) -> Result<[u8; 12]> {
+    validate_batch_bounds(first_seq, op_count, false)?;
+    let count_u32 = u32::try_from(op_count)
+        .map_err(|_| Error::InvalidArgument("BatchRecord op_count exceeds u32::MAX".into()))?;
+    let mut hdr = [0u8; 12];
+    hdr[..8].copy_from_slice(&first_seq.to_le_bytes());
+    hdr[8..12].copy_from_slice(&count_u32.to_le_bytes());
+    Ok(hdr)
+}
+
+/// 将单条操作直接编码为 `BatchRecord` 线格式写入 `buf`.
+pub fn encode_op_into(op: &BatchOpRef<'_>, buf: &mut Vec<u8>) -> Result<()> {
+    encode_one_op(op, buf)
+}
+
+#[inline]
+fn put_varint32(buf: &mut BytesMut, mut v: u32) {
+    let mut tmp = [0u8; 5];
+    let mut i = 0usize;
+    while v >= 0x80 {
+        tmp[i] = (v as u8) | 0x80;
+        v >>= 7;
+        i += 1;
+    }
+    tmp[i] = v as u8;
+    buf.put_slice(&tmp[..=i]);
+}
+
+/// 将单条操作按 `BatchRecord` 线格式编码至 `BytesMut`, 返回 `(k_start, k_end, v_start, v_end)`.
+#[inline]
+pub fn encode_op_bytes_mut(
+    tag: BatchOpTag,
+    cf_id: u32,
+    a: &[u8],
+    b: Option<&[u8]>,
+    buf: &mut BytesMut,
+) -> (usize, usize, usize, usize) {
+    buf.put_u8(tag as u8);
+    put_varint32(buf, cf_id);
+    put_varint32(buf, a.len() as u32);
+    let k_start = buf.len();
+    buf.put_slice(a);
+    let k_end = buf.len();
+    if let Some(val) = b {
+        put_varint32(buf, val.len() as u32);
+        let v_start = buf.len();
+        buf.put_slice(val);
+        let v_end = buf.len();
+        (k_start, k_end, v_start, v_end)
+    } else {
+        (k_start, k_end, k_end, k_end)
+    }
 }
 
 /// 将任意借用操作迭代器直接编码为 `BatchRecord` 写入 `buf` (免构造中间切片).

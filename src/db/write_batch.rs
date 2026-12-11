@@ -6,15 +6,16 @@ use crate::db::open::op_cf_id;
 use crate::db::options::ColumnFamilyHandle;
 use crate::manifest::DEFAULT_CF_ID;
 use crate::memtable::MemBatchOp;
-use crate::wal::{BatchOp, BatchOpRef, BatchOpTag};
+use crate::wal::{BatchOp, BatchOpRef, BatchOpTag, encode_op_bytes_mut, encode_op_into};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OpMeta {
     pub tag: BatchOpTag,
     pub cf_id: u32,
-    pub start: usize,
-    pub split: usize,
-    pub end: usize,
+    pub k_start: usize,
+    pub k_end: usize,
+    pub v_start: usize,
+    pub v_end: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +109,38 @@ impl WritePayload {
     }
 
     #[inline]
+    pub(crate) fn wal_preencoded_body(&self) -> Option<&[u8]> {
+        match self {
+            Self::Compact(c) => Some(c.data.as_ref()),
+            Self::SinglePut { .. } | Self::Single(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn encode_wal_body_to(&self, buf: &mut Vec<u8>) -> crate::common::Result<()> {
+        match self {
+            Self::SinglePut {
+                cf_id,
+                key_len,
+                buf: kv,
+            } => encode_op_into(
+                &BatchOpRef::Put {
+                    cf_id: *cf_id,
+                    key: &kv[..*key_len],
+                    value: &kv[*key_len..],
+                },
+                buf,
+            ),
+            Self::Single(op) => encode_op_into(&op.as_ref(), buf),
+            Self::Compact(c) => {
+                buf.extend_from_slice(&c.data);
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
     pub(crate) fn iter_wal_refs(&self) -> WriteWalIter<'_> {
         match self {
             Self::SinglePut {
@@ -138,11 +171,13 @@ impl WritePayload {
     }
 }
 
+#[cfg(test)]
 pub(crate) enum WriteWalIter<'a> {
     Single(Option<BatchOpRef<'a>>),
     Compact(&'a [u8], std::slice::Iter<'a, OpMeta>),
 }
 
+#[cfg(test)]
 impl<'a> Iterator for WriteWalIter<'a> {
     type Item = BatchOpRef<'a>;
 
@@ -153,22 +188,22 @@ impl<'a> Iterator for WriteWalIter<'a> {
             Self::Compact(base, iter) => iter.next().map(|m| match m.tag {
                 BatchOpTag::Put => BatchOpRef::Put {
                     cf_id: m.cf_id,
-                    key: &base[m.start..m.split],
-                    value: &base[m.split..m.end],
+                    key: &base[m.k_start..m.k_end],
+                    value: &base[m.v_start..m.v_end],
                 },
                 BatchOpTag::Delete => BatchOpRef::Delete {
                     cf_id: m.cf_id,
-                    key: &base[m.start..m.end],
+                    key: &base[m.k_start..m.k_end],
                 },
                 BatchOpTag::Merge => BatchOpRef::Merge {
                     cf_id: m.cf_id,
-                    key: &base[m.start..m.split],
-                    operand: &base[m.split..m.end],
+                    key: &base[m.k_start..m.k_end],
+                    operand: &base[m.v_start..m.v_end],
                 },
                 BatchOpTag::DeleteRange => BatchOpRef::DeleteRange {
                     cf_id: m.cf_id,
-                    start: &base[m.start..m.split],
-                    end: &base[m.split..m.end],
+                    start: &base[m.k_start..m.k_end],
+                    end: &base[m.v_start..m.v_end],
                 },
             }),
         }
@@ -199,17 +234,19 @@ impl<'a> Iterator for WriteMemIter<'a> {
                 iter.next().map(|m| {
                     let base = data_ref.as_ref();
                     let mem_op = match m.tag {
-                        BatchOpTag::Put => {
-                            MemBatchOp::Put(&base[m.start..m.split], data_ref.slice(m.split..m.end))
-                        }
-                        BatchOpTag::Delete => MemBatchOp::Delete(&base[m.start..m.end]),
-                        BatchOpTag::Merge => MemBatchOp::Merge(
-                            &base[m.start..m.split],
-                            data_ref.slice(m.split..m.end),
+                        BatchOpTag::Put => MemBatchOp::Put(
+                            &base[m.k_start..m.k_end],
+                            data_ref.slice(m.v_start..m.v_end),
                         ),
-                        BatchOpTag::DeleteRange => {
-                            MemBatchOp::DeleteRange(&base[m.start..m.split], &base[m.split..m.end])
-                        }
+                        BatchOpTag::Delete => MemBatchOp::Delete(&base[m.k_start..m.k_end]),
+                        BatchOpTag::Merge => MemBatchOp::Merge(
+                            &base[m.k_start..m.k_end],
+                            data_ref.slice(m.v_start..m.v_end),
+                        ),
+                        BatchOpTag::DeleteRange => MemBatchOp::DeleteRange(
+                            &base[m.k_start..m.k_end],
+                            &base[m.v_start..m.v_end],
+                        ),
                     };
                     (m.cf_id, mem_op)
                 })
@@ -346,18 +383,16 @@ impl WriteBatch {
         if cf_id != DEFAULT_CF_ID {
             self.all_default_cf = false;
         }
-        let start = self.data.len();
-        self.data.put_slice(a);
-        let split = self.data.len();
-        self.data.put_slice(b);
-        let end = self.data.len();
+        let (k_start, k_end, v_start, v_end) =
+            encode_op_bytes_mut(tag, cf_id, a, Some(b), &mut self.data);
         self.approx_bytes += a.len() + b.len() + overhead;
         self.metas.push(OpMeta {
             tag,
             cf_id,
-            start,
-            split,
-            end,
+            k_start,
+            k_end,
+            v_start,
+            v_end,
         });
     }
 
@@ -366,16 +401,16 @@ impl WriteBatch {
         if cf_id != DEFAULT_CF_ID {
             self.all_default_cf = false;
         }
-        let start = self.data.len();
-        self.data.put_slice(a);
-        let end = self.data.len();
+        let (k_start, k_end, v_start, v_end) =
+            encode_op_bytes_mut(tag, cf_id, a, None, &mut self.data);
         self.approx_bytes += a.len() + overhead;
         self.metas.push(OpMeta {
             tag,
             cf_id,
-            start,
-            split: end,
-            end,
+            k_start,
+            k_end,
+            v_start,
+            v_end,
         });
     }
 }
@@ -427,5 +462,32 @@ mod tests {
                 _ => panic!("expected MemBatchOp::Put"),
             }
         }
+    }
+
+    #[test]
+    fn write_batch_preencoded_body_decodes_as_valid_wal_batch_record() {
+        let mut wb = WriteBatch::new();
+        wb.put(b"k1", b"v1");
+        wb.delete(b"k2");
+        wb.merge(b"k3", b"op");
+        wb.delete_range(b"a", b"z");
+        let big_k = vec![b'K'; 70_000];
+        let big_v = vec![b'V'; 80_000];
+        wb.put(&big_k, &big_v);
+
+        let payload = wb.into_payload();
+        let body = payload.wal_preencoded_body().expect("compact body");
+        let hdr = crate::wal::encode_batch_header(42, payload.len()).expect("hdr");
+        let mut raw = Vec::with_capacity(hdr.len() + body.len());
+        raw.extend_from_slice(&hdr);
+        raw.extend_from_slice(body);
+
+        let decoded = crate::wal::BatchRecord::decode(&raw).expect("decode");
+        assert_eq!(decoded.first_seq, 42);
+        assert_eq!(decoded.ops.len(), 5);
+        assert!(matches!(
+            &decoded.ops[4],
+            BatchOp::Put { cf_id: 0, key, value } if key.as_ref() == big_k.as_slice() && value.as_ref() == big_v.as_slice()
+        ));
     }
 }

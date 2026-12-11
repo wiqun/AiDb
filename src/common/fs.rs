@@ -1,7 +1,7 @@
 //! 全同步文件系统 Trait 族与 `PosixFs` 生产实现.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{Read, Write};
+use std::io::{IoSlice, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,6 +25,14 @@ pub trait SequentialFile: Send {
 /// 顺序可写文件句柄.
 pub trait WritableFile: Send {
     fn write_all(&mut self, data: &[u8]) -> Result<()>;
+    fn write_all_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<()> {
+        for b in bufs {
+            if !b.is_empty() {
+                self.write_all(b)?;
+            }
+        }
+        Ok(())
+    }
     fn flush(&mut self) -> Result<()>;
     fn sync_data(&mut self) -> Result<()>;
     fn sync_all(&mut self) -> Result<()>;
@@ -105,6 +113,32 @@ struct PosixWritableFile {
 impl WritableFile for PosixWritableFile {
     fn write_all(&mut self, data: &[u8]) -> Result<()> {
         Ok(self.file.write_all(data)?)
+    }
+
+    fn write_all_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<()> {
+        let mut idx = 0usize;
+        while idx < bufs.len() && bufs[idx].is_empty() {
+            idx += 1;
+        }
+        if idx >= bufs.len() {
+            return Ok(());
+        }
+        let mut owned: Vec<IoSlice<'_>> = bufs[idx..].to_vec();
+        let mut cur: &mut [IoSlice<'_>] = &mut owned;
+        while !cur.is_empty() {
+            match self.file.write_vectored(cur) {
+                Ok(0) => {
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole vectored buffer",
+                    )));
+                }
+                Ok(n) => IoSlice::advance_slices(&mut cur, n),
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+        Ok(())
     }
 
     fn flush(&mut self) -> Result<()> {
