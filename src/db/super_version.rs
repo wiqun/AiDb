@@ -3,11 +3,12 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
+use rustc_hash::FxHashMap;
 
 use crate::cache::{BlockCache, TableCache};
 use crate::common::{
@@ -19,8 +20,41 @@ use crate::db::inner::DbInner;
 use crate::manifest::{FileMetaData, Version};
 use crate::memtable::{ImmutableMemTable, MemTable};
 use crate::sstable::{
-    BlockedBloom2FilterPolicy, FilterPolicy, SSTableOpenOptions, SstReaderCache, SstTableOpener,
+    BlockedBloom2FilterPolicy, FilterPolicy, SSTableOpenOptions, SSTableReader, SstReaderCache,
+    SstTableOpener,
 };
+
+/// 与 `Version` 各层文件下标一一对应的直索引读取器槽位表.
+pub type LevelReaderTable = Vec<Vec<OnceLock<Arc<SSTableReader>>>>;
+
+fn build_level_readers(
+    ver: &Version,
+    prev_ver: Option<&Version>,
+    prev_readers: Option<&LevelReaderTable>,
+) -> Arc<LevelReaderTable> {
+    let mut reused: FxHashMap<u64, Arc<SSTableReader>> = FxHashMap::default();
+    if let (Some(pv), Some(pr)) = (prev_ver, prev_readers) {
+        for (lvl, level_slots) in pr.iter().enumerate() {
+            for (meta, slot) in pv.level(lvl).iter().zip(level_slots.iter()) {
+                if let Some(r) = slot.get() {
+                    reused.insert(meta.file_number, Arc::clone(r));
+                }
+            }
+        }
+    }
+    let table = (0..ver.max_levels())
+        .map(|lvl| {
+            ver.level(lvl)
+                .iter()
+                .map(|meta| match reused.get(&meta.file_number) {
+                    Some(r) => OnceLock::from(Arc::clone(r)),
+                    None => OnceLock::new(),
+                })
+                .collect()
+        })
+        .collect();
+    Arc::new(table)
+}
 
 /// 单个 `ColumnFamily` 在某一逻辑时刻的无锁只读视图.
 pub struct SuperVersion {
@@ -31,6 +65,7 @@ pub struct SuperVersion {
     pub active_mem: Arc<MemTable>,
     pub imm_mems: Vec<Arc<ImmutableMemTable>>,
     pub version: Arc<Version>,
+    pub level_readers: Arc<LevelReaderTable>,
     pub cf_options: ColumnFamilyOptions,
     pub pending_compaction_bytes: u64,
 }
@@ -44,6 +79,27 @@ impl SuperVersion {
             }
         }
     }
+    /// 基于下标直索引 `level_readers` 槽位获取或按容量约束缓存 `SSTableReader`.
+    pub fn get_or_load_reader(
+        &self,
+        lvl: usize,
+        idx: usize,
+        meta: &FileMetaData,
+        env: &SstReadEnv<'_>,
+    ) -> Result<Option<&SSTableReader>> {
+        let Some(slot) = self.level_readers.get(lvl).and_then(|l| l.get(idx)) else {
+            return Ok(None);
+        };
+        if let Some(r) = slot.get() {
+            return Ok(Some(r.as_ref()));
+        }
+        if self.version.num_files() > env.reader_cache.capacity() {
+            return Ok(None);
+        }
+        let reader = env.open_sst_reader(meta.file_number, meta.global_seqno, &self.cf_options)?;
+        let _ = slot.set(reader);
+        Ok(slot.get().map(Arc::as_ref))
+    }
 }
 
 /// 受列族互斥锁保护的可变状态 (仅写路径切分, Flush 与 Compaction 安装更新).
@@ -51,6 +107,8 @@ pub struct CfMutableState {
     pub active_mem: Arc<MemTable>,
     pub imm_mems: Vec<Arc<ImmutableMemTable>>,
     pub version: Arc<Version>,
+    pub cached_readers_version: Arc<Version>,
+    pub level_readers: Arc<LevelReaderTable>,
     pub next_sv_number: u64,
     pub next_mem_id: u64,
     pub flushing_mem_id: Option<u64>,
@@ -67,6 +125,7 @@ pub struct ColumnFamilyData {
     pub live_svs: Mutex<Vec<Weak<SuperVersion>>>,
     pub state: Mutex<CfMutableState>,
     pub flush_cv: Condvar,
+    cached_opener: OnceLock<SstTableOpener>,
 }
 
 impl ColumnFamilyData {
@@ -79,6 +138,7 @@ impl ColumnFamilyData {
         dropped: bool,
     ) -> Self {
         let active_mem = Arc::new(MemTable::new(1, initial_log_number));
+        let level_readers = build_level_readers(&version, None, None);
         let pending_compaction_bytes =
             CompactionPicker::estimate_pending_compaction_bytes(&version, &options);
         let sv = Arc::new(SuperVersion {
@@ -87,6 +147,7 @@ impl ColumnFamilyData {
             active_mem: Arc::clone(&active_mem),
             imm_mems: Vec::new(),
             version: Arc::clone(&version),
+            level_readers: Arc::clone(&level_readers),
             cf_options: options.clone(),
             pending_compaction_bytes,
         });
@@ -101,14 +162,22 @@ impl ColumnFamilyData {
             state: Mutex::new(CfMutableState {
                 active_mem,
                 imm_mems: Vec::new(),
-                version,
+                version: Arc::clone(&version),
+                cached_readers_version: version,
+                level_readers,
                 next_sv_number: 2,
                 next_mem_id: 2,
                 flushing_mem_id: None,
                 last_flushed_mem_id: 0,
             }),
             flush_cv: Condvar::new(),
+            cached_opener: OnceLock::new(),
         }
+    }
+
+    /// 惰性复用单个 `SstTableOpener`, 消除每次 `DBIterator::open` 的 `PathBuf` 与 `FilterPolicy` 分配.
+    pub fn opener(&self, env: &SstReadEnv<'_>) -> &SstTableOpener {
+        self.cached_opener.get_or_init(|| env.opener(&self.options))
     }
 
     pub fn is_dropped(&self) -> bool {
@@ -123,6 +192,14 @@ impl ColumnFamilyData {
     pub fn install_super_version_locked(&self, st: &mut CfMutableState) -> Arc<SuperVersion> {
         let sv_num = st.next_sv_number;
         st.next_sv_number += 1;
+        if !Arc::ptr_eq(&st.version, &st.cached_readers_version) {
+            st.level_readers = build_level_readers(
+                &st.version,
+                Some(&st.cached_readers_version),
+                Some(&st.level_readers),
+            );
+            st.cached_readers_version = Arc::clone(&st.version);
+        }
         let pending_compaction_bytes =
             CompactionPicker::estimate_pending_compaction_bytes(&st.version, &self.options);
         let sv = Arc::new(SuperVersion {
@@ -131,6 +208,7 @@ impl ColumnFamilyData {
             active_mem: Arc::clone(&st.active_mem),
             imm_mems: st.imm_mems.clone(),
             version: Arc::clone(&st.version),
+            level_readers: Arc::clone(&st.level_readers),
             cf_options: self.options.clone(),
             pending_compaction_bytes,
         });
@@ -201,6 +279,22 @@ impl<'a> SstReadEnv<'a> {
         .with_reader_cache(Arc::clone(self.reader_cache))
     }
 
+    /// 打开或命中 `SstReaderCache` 并返回 `Arc<SSTableReader>`.
+    pub fn open_sst_reader(
+        &self,
+        file_number: u64,
+        global_seqno: SequenceNumber,
+        cf_options: &ColumnFamilyOptions,
+    ) -> Result<Arc<SSTableReader>> {
+        self.reader_cache.get_or_open(file_number, || {
+            let path = crate::sstable::sst_path(self.db_dir, file_number);
+            let opts = self
+                .base_open_options(cf_options)
+                .with_file(file_number, global_seqno);
+            SSTableReader::open(self.fs.as_ref(), &path, opts)
+        })
+    }
+
     /// 命中 `SstReaderCache` 时零 `PathBuf`/`FilterPolicy` 堆分配地借用 `&SSTableReader`.
     pub fn with_sst_reader<R, F>(
         &self,
@@ -264,11 +358,13 @@ pub fn lookup_in_super_version(
         }
     }
 
-    for f in sv.version.level(0) {
+    for (idx, f) in sv.version.level(0).iter().enumerate() {
         if user_key < f.smallest_user_key() || user_key > f.largest_user_key() {
             continue;
         }
         if let StepOutcome::Value(res) = lookup_single_sst(
+            0,
+            idx,
             f,
             sv,
             env,
@@ -290,6 +386,8 @@ pub fn lookup_in_super_version(
         let mut idx = files.partition_point(|f| f.largest_user_key() < user_key);
         while idx < files.len() && files[idx].smallest_user_key() <= user_key {
             if let StepOutcome::Value(res) = lookup_single_sst(
+                lvl,
+                idx,
                 &files[idx],
                 sv,
                 env,
@@ -371,6 +469,8 @@ fn apply_point_lookup(
 
 #[allow(clippy::too_many_arguments)]
 fn lookup_single_sst(
+    lvl: usize,
+    idx: usize,
     meta: &FileMetaData,
     sv: &SuperVersion,
     env: &SstReadEnv<'_>,
@@ -380,12 +480,16 @@ fn lookup_single_sst(
     merge_op: Option<&dyn MergeOperator>,
     operands_newest_first: &mut Vec<Bytes>,
 ) -> Result<StepOutcome> {
-    let lookup = env.with_sst_reader(
-        meta.file_number,
-        meta.global_seqno,
-        &sv.cf_options,
-        |reader| reader.get(read_opts, user_key, read_seq),
-    )?;
+    let lookup = if let Some(reader) = sv.get_or_load_reader(lvl, idx, meta, env)? {
+        reader.get(read_opts, user_key, read_seq)?
+    } else {
+        env.with_sst_reader(
+            meta.file_number,
+            meta.global_seqno,
+            &sv.cf_options,
+            |reader| reader.get(read_opts, user_key, read_seq),
+        )?
+    };
     apply_point_lookup(lookup, user_key, merge_op, operands_newest_first)
 }
 
@@ -496,5 +600,66 @@ mod tests {
             outcome,
             StepOutcome::Value(Some(v)) if v == Bytes::from_static(b"123")
         ));
+    }
+
+    #[test]
+    fn super_version_direct_reader_slot_reuses_across_freeze_and_respects_eviction() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = crate::DB::open(dir.path(), crate::DbOptions::for_testing()).expect("open");
+        let wo = crate::WriteOptions::default();
+        let ro = ReadOptions::default();
+
+        db.put(&wo, b"k1", b"v1").expect("put1");
+        db.flush().expect("flush1");
+        assert_eq!(db.get(&ro, b"k1").expect("get1"), Some(b"v1".to_vec()));
+
+        let cf = db.inner().cf_registry.default_cf();
+        let sv1 = cf.load_super_version();
+        assert!(sv1.level_readers[0][0].get().is_some());
+
+        // 仅冻结 MemTable 而不变更 SST Version 时, 新 SuperVersion 必须直接复用同一 level_readers
+        db.put(&wo, b"k2", b"v2").expect("put2");
+        db.inner().freeze_cf_data(cf, false, false).expect("freeze");
+        let sv2 = cf.load_super_version();
+        assert!(Arc::ptr_eq(&sv1.level_readers, &sv2.level_readers));
+        assert_eq!(db.get(&ro, b"k1").expect("get1_2"), Some(b"v1".to_vec()));
+        assert_eq!(db.get(&ro, b"k2").expect("get2"), Some(b"v2".to_vec()));
+
+        // compact_range 淘汰旧 SST 并释放历史 SuperVersion 后, 旧文件可被正常回收
+        drop(sv1);
+        drop(sv2);
+        db.compact_range(None, None).expect("compact");
+        assert_eq!(db.get(&ro, b"k1").expect("get1_3"), Some(b"v1".to_vec()));
+        drop(db);
+
+        // 文件总数超出 max_open_files (16) 时不驻留 level_readers, 仍可正常读写
+        let mut small_opts = crate::DbOptions::for_testing();
+        small_opts.max_open_files = 16;
+        let mut small_cf = crate::ColumnFamilyOptions::for_testing();
+        small_cf.level0_compaction_trigger = 100;
+        small_cf.level0_slowdown_writes_trigger = 100;
+        small_cf.level0_stop_writes_trigger = 100;
+        let dir2 = tempfile::TempDir::new().expect("tempdir2");
+        let db2 = crate::DB::open_cf(
+            dir2.path(),
+            small_opts,
+            vec![crate::ColumnFamilyDescriptor::new(
+                crate::DEFAULT_CF_NAME,
+                small_cf,
+            )],
+        )
+        .expect("open2");
+        for i in 0..17u32 {
+            db2.put(&wo, format!("fk_{i:02}").as_bytes(), b"val")
+                .expect("put");
+            db2.flush().expect("flush");
+        }
+        assert_eq!(db2.get(&ro, b"fk_00").expect("get0"), Some(b"val".to_vec()));
+        let sv2 = db2.inner().cf_registry.default_cf().load_super_version();
+        assert!(
+            sv2.level_readers
+                .iter()
+                .all(|lvl| lvl.iter().all(|s| s.get().is_none()))
+        );
     }
 }

@@ -174,3 +174,42 @@ fn find_index_handle_parts_and_seek_parts_match_legacy_across_boundaries() {
     assert_eq!(hit.0, 42);
     assert_eq!(hit.1.as_ref(), b"dv_05");
 }
+
+#[test]
+fn block_iterator_lazy_restart_index_prev_after_long_forward_scan() {
+    let mut builder = BlockBuilder::new(16, true);
+    let mut expected = Vec::new();
+    for i in 0..140u32 {
+        let k = encode_internal_key(format!("lk_{i:04}").as_bytes(), 10, ValueType::Put);
+        let v = format!("lv_{i:04}").into_bytes();
+        builder.add(&k, &v);
+        expected.push((k, v));
+    }
+    let block = Block::from_bytes(Bytes::from(builder.finish())).expect("block");
+    assert!(block.num_restarts() >= 8);
+
+    let mut it = block.iter(true, None);
+    it.seek_to_first();
+    for _ in 0..95 {
+        assert!(it.valid());
+        it.next();
+    }
+    assert_eq!(it.key(), expected[95].0.as_slice());
+
+    // 在段首 (96 = 6 * 16), 段中, 段尾附近来回 prev/next
+    it.next();
+    assert_eq!(it.key(), expected[96].0.as_slice());
+    it.prev();
+    assert_eq!(it.key(), expected[95].0.as_slice());
+    it.prev();
+    assert_eq!(it.key(), expected[94].0.as_slice());
+
+    it.seek_to_last();
+    let mut rev = Vec::new();
+    while it.valid() {
+        rev.push((it.key().to_vec(), it.value().to_vec()));
+        it.prev();
+    }
+    rev.reverse();
+    assert_eq!(rev, expected);
+}

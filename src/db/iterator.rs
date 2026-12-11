@@ -11,7 +11,7 @@ use crate::common::{
 };
 use crate::compaction::{LevelConcatIterator, MergingIterator};
 use crate::db::inner::DbInner;
-use crate::db::super_version::{SstReadEnv, SuperVersion};
+use crate::db::super_version::{ColumnFamilyData, SstReadEnv, SuperVersion};
 
 /// 跨多层并发安全只读快照双向迭代器 (`'static`).
 pub struct DBIterator {
@@ -24,6 +24,7 @@ pub struct DBIterator {
     current_key: Vec<u8>,
     current_value: Vec<u8>,
     scratch_key: Vec<u8>,
+    value_in_merge_iter: bool,
     valid: bool,
     err: Option<Error>,
 }
@@ -82,8 +83,60 @@ fn single_scan_prefix<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn open_level_sst_iter(
+    sv: &SuperVersion,
+    lvl: usize,
+    idx: usize,
+    meta: &crate::manifest::FileMetaData,
+    env: &SstReadEnv<'_>,
+    opener: &crate::sstable::SstTableOpener,
+    read_opts: &ReadOptions,
+    scan_prefix: Option<&[u8]>,
+    children: &mut Vec<Box<dyn InternalIterator>>,
+    all_rts: &mut Vec<RangeTombstone>,
+) -> Result<()> {
+    if let Some(reader) = sv
+        .level_readers
+        .get(lvl)
+        .and_then(|l| l.get(idx))
+        .and_then(|slot| slot.get())
+    {
+        if meta.has_range_tombstones {
+            reader.range_tombstones().append_raw_to(all_rts);
+        }
+        if let Some(prefix) = scan_prefix
+            && !reader.prefix_may_match(prefix)
+        {
+            return Ok(());
+        }
+        children.push(Box::new(reader.iter(read_opts.clone())));
+        return Ok(());
+    }
+    let reader = if let Some(slot) = sv.level_readers.get(lvl).and_then(|l| l.get(idx))
+        && sv.version.num_files() <= env.reader_cache.capacity()
+    {
+        let opened = opener.open(meta.file_number, meta.global_seqno)?;
+        let _ = slot.set(Arc::clone(&opened));
+        opened
+    } else {
+        opener.open(meta.file_number, meta.global_seqno)?
+    };
+    if meta.has_range_tombstones {
+        reader.range_tombstones().append_raw_to(all_rts);
+    }
+    if let Some(prefix) = scan_prefix
+        && !reader.prefix_may_match(prefix)
+    {
+        return Ok(());
+    }
+    children.push(Box::new(reader.iter(read_opts.clone())));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn add_l0_iterators(
     sv: &SuperVersion,
+    env: &SstReadEnv<'_>,
     opener: &crate::sstable::SstTableOpener,
     read_opts: &ReadOptions,
     lo: Option<&[u8]>,
@@ -92,20 +145,22 @@ fn add_l0_iterators(
     children: &mut Vec<Box<dyn InternalIterator>>,
     all_rts: &mut Vec<RangeTombstone>,
 ) -> Result<()> {
-    for meta in sv.version.level(0) {
+    for (idx, meta) in sv.version.level(0).iter().enumerate() {
         if !sst_overlaps_bounds(meta, lo, hi) {
             continue;
         }
-        let reader = opener.open(meta.file_number, meta.global_seqno)?;
-        if meta.has_range_tombstones {
-            reader.range_tombstones().append_raw_to(all_rts);
-        }
-        if let Some(prefix) = scan_prefix
-            && !reader.prefix_may_match(prefix)
-        {
-            continue;
-        }
-        children.push(Box::new(reader.iter(read_opts.clone())));
+        open_level_sst_iter(
+            sv,
+            0,
+            idx,
+            meta,
+            env,
+            opener,
+            read_opts,
+            scan_prefix,
+            children,
+            all_rts,
+        )?;
     }
     Ok(())
 }
@@ -114,6 +169,7 @@ fn add_l0_iterators(
 fn add_level_iterators(
     sv: &SuperVersion,
     lvl: usize,
+    env: &SstReadEnv<'_>,
     opener: &crate::sstable::SstTableOpener,
     read_opts: &ReadOptions,
     lo: Option<&[u8]>,
@@ -137,18 +193,18 @@ fn add_level_iterators(
     }
     let slice = &level_files[start..end];
     if slice.len() == 1 {
-        let meta = &slice[0];
-        let reader = opener.open(meta.file_number, meta.global_seqno)?;
-        if meta.has_range_tombstones {
-            reader.range_tombstones().append_raw_to(all_rts);
-        }
-        if let Some(prefix) = scan_prefix
-            && !reader.prefix_may_match(prefix)
-        {
-            return Ok(());
-        }
-        children.push(Box::new(reader.iter(read_opts.clone())));
-        return Ok(());
+        return open_level_sst_iter(
+            sv,
+            lvl,
+            start,
+            &slice[0],
+            env,
+            opener,
+            read_opts,
+            scan_prefix,
+            children,
+            all_rts,
+        );
     }
     for meta in slice {
         if meta.has_range_tombstones {
@@ -167,6 +223,7 @@ fn add_level_iterators(
 impl DBIterator {
     pub(crate) fn open(
         db: Arc<DbInner>,
+        cf: &ColumnFamilyData,
         sv: Arc<SuperVersion>,
         env: &SstReadEnv<'_>,
         read_opts: ReadOptions,
@@ -191,10 +248,11 @@ impl DBIterator {
             children.push(Box::new(imm.iter()));
         }
 
-        let opener = env.opener(&sv.cf_options);
+        let opener = cf.opener(env);
         add_l0_iterators(
             &sv,
-            &opener,
+            env,
+            opener,
             &read_opts,
             lo,
             hi,
@@ -206,7 +264,8 @@ impl DBIterator {
             add_level_iterators(
                 &sv,
                 lvl,
-                &opener,
+                env,
+                opener,
                 &read_opts,
                 lo,
                 hi,
@@ -228,9 +287,10 @@ impl DBIterator {
             read_opts,
             merge_iter: MergingIterator::new(children),
             range_tombstones,
-            current_key: Vec::with_capacity(64),
-            current_value: Vec::with_capacity(256),
-            scratch_key: Vec::with_capacity(64),
+            current_key: Vec::with_capacity(32),
+            current_value: Vec::new(),
+            scratch_key: Vec::with_capacity(32),
+            value_in_merge_iter: false,
             valid: false,
             err: None,
         })
@@ -245,10 +305,12 @@ impl DBIterator {
     }
 
     pub fn value(&self) -> &[u8] {
-        if self.valid() {
-            &self.current_value
-        } else {
+        if !self.valid() {
             &[]
+        } else if self.value_in_merge_iter {
+            self.merge_iter.value()
+        } else {
+            &self.current_value
         }
     }
 
@@ -319,9 +381,7 @@ impl DBIterator {
         if !self.valid() {
             return;
         }
-        self.scratch_key.clear();
-        self.scratch_key.extend_from_slice(&self.current_key);
-        self.skip_scratch_key_forward();
+        self.skip_current_key_forward();
         self.advance_forward();
     }
 
@@ -329,10 +389,24 @@ impl DBIterator {
         if !self.valid() {
             return;
         }
-        self.scratch_key.clear();
-        self.scratch_key.extend_from_slice(&self.current_key);
-        self.skip_scratch_key_backward();
+        self.skip_current_key_backward();
         self.advance_backward();
+    }
+
+    fn skip_current_key_forward(&mut self) {
+        while self.merge_iter.valid()
+            && extract_user_key(self.merge_iter.key()) == self.current_key.as_slice()
+        {
+            self.merge_iter.next();
+        }
+    }
+
+    fn skip_current_key_backward(&mut self) {
+        while self.merge_iter.valid()
+            && extract_user_key(self.merge_iter.key()) == self.current_key.as_slice()
+        {
+            self.merge_iter.prev();
+        }
     }
 
     fn skip_scratch_key_forward(&mut self) {
@@ -367,6 +441,7 @@ impl DBIterator {
 
     fn advance_forward(&mut self) {
         self.valid = false;
+        self.value_in_merge_iter = false;
         while self.merge_iter.valid() {
             self.scratch_key.clear();
             self.scratch_key
@@ -380,7 +455,7 @@ impl DBIterator {
                 self.skip_scratch_key_forward();
                 continue;
             }
-            match self.resolve_scratch_key_forward() {
+            match self.resolve_scratch_key_forward(true) {
                 Ok(true) => {
                     std::mem::swap(&mut self.current_key, &mut self.scratch_key);
                     self.valid = true;
@@ -400,7 +475,7 @@ impl DBIterator {
         }
     }
 
-    fn resolve_scratch_key_forward(&mut self) -> Result<bool> {
+    fn resolve_scratch_key_forward(&mut self, borrow_value: bool) -> Result<bool> {
         let rdel_seq = self
             .range_tombstones
             .max_covering_seq(&self.scratch_key, self.read_seq);
@@ -426,9 +501,14 @@ impl DBIterator {
             match vtype {
                 ValueType::Put => {
                     if merge_ops.is_empty() {
-                        self.current_value.clear();
-                        self.current_value
-                            .extend_from_slice(self.merge_iter.value());
+                        if borrow_value {
+                            self.value_in_merge_iter = true;
+                        } else {
+                            self.value_in_merge_iter = false;
+                            self.current_value.clear();
+                            self.current_value
+                                .extend_from_slice(self.merge_iter.value());
+                        }
                         return Ok(true);
                     }
                     base = Some(self.merge_iter.value().to_vec());
@@ -446,6 +526,7 @@ impl DBIterator {
             }
         }
         self.merge_iter.status()?;
+        self.value_in_merge_iter = false;
 
         if merge_ops.is_empty() {
             return if terminated {
@@ -486,6 +567,7 @@ impl DBIterator {
 
     fn advance_backward(&mut self) {
         self.valid = false;
+        self.value_in_merge_iter = false;
         while self.merge_iter.valid() {
             self.scratch_key.clear();
             self.scratch_key
@@ -512,7 +594,7 @@ impl DBIterator {
             encode_internal_key_buffered(&self.scratch_key, self.read_seq, ValueType::Put, |t| {
                 self.merge_iter.seek(t);
             });
-            match self.resolve_scratch_key_forward() {
+            match self.resolve_scratch_key_forward(false) {
                 Ok(true) => {
                     // 定位回该 user_key 的头部, 确保后续 prev() 能准确跳过整个 user_key
                     encode_internal_key_buffered(
@@ -562,5 +644,108 @@ impl Drop for DBIterator {
         if !self.db.is_shutting_down() {
             self.db.try_gc();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use crate::DB;
+    use crate::common::{ColumnFamilyOptions, DbOptions, MergeOperator, WriteOptions};
+    use crate::db::ColumnFamilyDescriptor;
+    use crate::manifest::DEFAULT_CF_NAME;
+
+    use super::*;
+
+    struct ConcatMerge;
+
+    impl MergeOperator for ConcatMerge {
+        fn name(&self) -> &'static str {
+            "concat"
+        }
+
+        fn full_merge(
+            &self,
+            _key: &[u8],
+            existing_value: Option<&[u8]>,
+            operands: &[&[u8]],
+        ) -> Result<MergeOutput> {
+            let mut out = existing_value.map_or_else(Vec::new, |v| v.to_vec());
+            for op in operands {
+                out.extend_from_slice(op);
+            }
+            Ok(MergeOutput::Put(out))
+        }
+    }
+
+    #[test]
+    fn db_iterator_zero_copy_value_borrow_forward_backward_merge_and_rdel() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cf_opts = ColumnFamilyOptions::for_testing();
+        cf_opts.merge_operator = Some(Arc::new(ConcatMerge));
+        let db = DB::open_cf(
+            dir.path(),
+            DbOptions::for_testing(),
+            vec![ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf_opts)],
+        )
+        .expect("open");
+        let wo = WriteOptions::default();
+
+        db.put(&wo, b"k1", b"v1_old").expect("p1");
+        db.put(&wo, b"k1", b"v1_new").expect("p1b");
+        db.put(&wo, b"k2", b"v2").expect("p2");
+        db.delete(&wo, b"k2").expect("d2");
+        db.put(&wo, b"k3", b"b3").expect("p3");
+        db.merge(&wo, b"k3", b"+m1").expect("m3a");
+        db.merge(&wo, b"k3", b"+m2").expect("m3b");
+        db.put(&wo, b"k4", b"v4").expect("p4");
+        db.put(&wo, b"k5", b"v5").expect("p5");
+        db.delete_range(&wo, b"k4", b"k5").expect("dr");
+        db.flush().expect("flush");
+        db.put(&wo, b"k6", b"v6").expect("p6");
+
+        let it_snap = db.iter(ReadOptions::default()).expect("iter");
+        // 快照后写入的新值不可见
+        db.put(&wo, b"k6", b"v6_future").expect("p6_fut");
+
+        let mut it = it_snap;
+        let mut forward = Vec::new();
+        it.seek_to_first();
+        while it.valid() {
+            forward.push((it.key().to_vec(), it.value().to_vec()));
+            it.next();
+        }
+        assert_eq!(
+            forward,
+            vec![
+                (b"k1".to_vec(), b"v1_new".to_vec()),
+                (b"k3".to_vec(), b"b3+m1+m2".to_vec()),
+                (b"k5".to_vec(), b"v5".to_vec()),
+                (b"k6".to_vec(), b"v6".to_vec()),
+            ]
+        );
+
+        let mut backward = Vec::new();
+        it.seek_to_last();
+        while it.valid() {
+            backward.push((it.key().to_vec(), it.value().to_vec()));
+            it.prev();
+        }
+        backward.reverse();
+        assert_eq!(backward, forward);
+
+        // 双向交替转向
+        it.seek(b"k3");
+        assert!(it.valid() && it.key() == b"k3" && it.value() == b"b3+m1+m2");
+        it.next();
+        assert!(it.valid() && it.key() == b"k5" && it.value() == b"v5");
+        it.prev();
+        assert!(it.valid() && it.key() == b"k3" && it.value() == b"b3+m1+m2");
+        it.prev();
+        assert!(it.valid() && it.key() == b"k1" && it.value() == b"v1_new");
+
+        it.seek_for_prev(b"k4");
+        assert!(it.valid() && it.key() == b"k3" && it.value() == b"b3+m1+m2");
     }
 }

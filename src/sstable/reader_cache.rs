@@ -61,6 +61,11 @@ impl SstReaderCache {
     }
 
     #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[inline]
     fn shard_index(file_number: u64) -> usize {
         let mut h = FxHasher::default();
         file_number.hash(&mut h);

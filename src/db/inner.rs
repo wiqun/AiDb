@@ -152,7 +152,8 @@ impl DbInner {
     ) -> Result<DBIterator> {
         let cf = self.cf_registry.get_live(cf_id)?;
         let sv = cf.load_super_version();
-        DBIterator::open(Arc::clone(self), sv, &self.sst_env(), read_opts, read_seq)
+        let env = self.sst_env();
+        DBIterator::open(Arc::clone(self), &cf, sv, &env, read_opts, read_seq)
     }
 
     /// 暂停物理文件删除 (RAII 守卫释放归零后按需触发延迟补扫).

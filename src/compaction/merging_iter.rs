@@ -241,6 +241,8 @@ impl InternalIterator for LevelConcatIterator {
     }
 }
 
+const HEAP_THRESHOLD: usize = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Direction {
     Forward,
@@ -250,6 +252,7 @@ enum Direction {
 /// 聚合多路 `InternalIterator` 按 `compare_internal_key` 有序输出.
 pub struct MergingIterator {
     children: Vec<Box<dyn InternalIterator>>,
+    heap: Vec<usize>,
     current_idx: Option<usize>,
     direction: Direction,
     err: Option<Error>,
@@ -257,11 +260,108 @@ pub struct MergingIterator {
 
 impl MergingIterator {
     pub fn new(children: Vec<Box<dyn InternalIterator>>) -> Self {
+        let cap = if children.len() > HEAP_THRESHOLD {
+            children.len()
+        } else {
+            0
+        };
         Self {
             children,
+            heap: Vec::with_capacity(cap),
             current_idx: None,
             direction: Direction::Forward,
             err: None,
+        }
+    }
+
+    #[inline]
+    fn use_heap(&self) -> bool {
+        self.children.len() > HEAP_THRESHOLD
+    }
+
+    #[inline]
+    fn heap_is_better(&self, a: usize, b: usize, is_min: bool) -> bool {
+        let ord = compare_internal_key(self.children[a].key(), self.children[b].key());
+        if is_min {
+            ord == Ordering::Less
+        } else {
+            ord == Ordering::Greater
+        }
+    }
+
+    fn sift_down(&mut self, mut pos: usize, is_min: bool) {
+        let len = self.heap.len();
+        loop {
+            let left = pos * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let best =
+                if right < len && self.heap_is_better(self.heap[right], self.heap[left], is_min) {
+                    right
+                } else {
+                    left
+                };
+            if self.heap_is_better(self.heap[best], self.heap[pos], is_min) {
+                self.heap.swap(pos, best);
+                pos = best;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn rebuild_heap(&mut self, is_min: bool) {
+        self.heap.clear();
+        for (idx, child) in self.children.iter().enumerate() {
+            if !child.valid() {
+                if let Err(e) = child.status() {
+                    self.err = Some(e);
+                    self.heap.clear();
+                    self.current_idx = None;
+                    return;
+                }
+                continue;
+            }
+            self.heap.push(idx);
+        }
+        let len = self.heap.len();
+        for i in (0..len / 2).rev() {
+            self.sift_down(i, is_min);
+        }
+        self.current_idx = self.heap.first().copied();
+    }
+
+    fn step_heap_top(&mut self, is_min: bool) {
+        let Some(&top_idx) = self.heap.first() else {
+            self.current_idx = None;
+            return;
+        };
+        if self.children[top_idx].valid() {
+            self.sift_down(0, is_min);
+        } else {
+            if let Err(e) = self.children[top_idx].status() {
+                self.err = Some(e);
+                self.heap.clear();
+                self.current_idx = None;
+                return;
+            }
+            self.heap.swap_remove(0);
+            if !self.heap.is_empty() {
+                self.sift_down(0, is_min);
+            }
+        }
+        self.current_idx = self.heap.first().copied();
+    }
+
+    fn finish_init(&mut self, is_min: bool) {
+        if self.use_heap() {
+            self.rebuild_heap(is_min);
+        } else if is_min {
+            self.find_smallest();
+        } else {
+            self.find_largest();
         }
     }
 
@@ -364,7 +464,7 @@ impl InternalIterator for MergingIterator {
         for child in &mut self.children {
             child.seek_to_first();
         }
-        self.find_smallest();
+        self.finish_init(true);
     }
 
     fn seek_to_last(&mut self) {
@@ -378,7 +478,7 @@ impl InternalIterator for MergingIterator {
         for child in &mut self.children {
             child.seek_to_last();
         }
-        self.find_largest();
+        self.finish_init(false);
     }
 
     fn seek(&mut self, target: &[u8]) {
@@ -392,7 +492,7 @@ impl InternalIterator for MergingIterator {
         for child in &mut self.children {
             child.seek(target);
         }
-        self.find_smallest();
+        self.finish_init(true);
     }
 
     fn seek_for_prev(&mut self, target: &[u8]) {
@@ -406,7 +506,7 @@ impl InternalIterator for MergingIterator {
         for child in &mut self.children {
             child.seek_for_prev(target);
         }
-        self.find_largest();
+        self.finish_init(false);
     }
 
     fn next(&mut self) {
@@ -423,9 +523,16 @@ impl InternalIterator for MergingIterator {
             let cur_key = self.children[cur_idx].key().to_vec();
             self.reposition_others_for_forward(cur_idx, &cur_key);
             self.direction = Direction::Forward;
+            self.children[cur_idx].next();
+            self.finish_init(true);
+            return;
         }
         self.children[cur_idx].next();
-        self.find_smallest();
+        if self.use_heap() {
+            self.step_heap_top(true);
+        } else {
+            self.find_smallest();
+        }
     }
 
     fn prev(&mut self) {
@@ -442,9 +549,16 @@ impl InternalIterator for MergingIterator {
             let cur_key = self.children[cur_idx].key().to_vec();
             self.reposition_others_for_reverse(cur_idx, &cur_key);
             self.direction = Direction::Reverse;
+            self.children[cur_idx].prev();
+            self.finish_init(false);
+            return;
         }
         self.children[cur_idx].prev();
-        self.find_largest();
+        if self.use_heap() {
+            self.step_heap_top(false);
+        } else {
+            self.find_largest();
+        }
     }
 
     fn key(&self) -> &[u8] {
@@ -476,260 +590,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use tempfile::TempDir;
-
-    use super::*;
-    use crate::common::{FaultFs, FaultRule, FileSystem, PosixFs, encode_internal_key};
-    use crate::sstable::{
-        SSTableBuilder, SSTableBuilderOptions, SSTableOpenOptions, SSTableReader, SstReaderCache,
-        sst_path,
-    };
-
-    fn write_test_sst(
-        fs: &dyn FileSystem,
-        dir: &std::path::Path,
-        file_num: u64,
-        entries: &[(&[u8], u64, &[u8])],
-    ) -> Arc<FileMetaData> {
-        let path = sst_path(dir, file_num);
-        let writer = fs.create_writable(&path).expect("create");
-        let mut builder =
-            SSTableBuilder::new(writer, SSTableBuilderOptions::default()).expect("builder");
-        for &(uk, seq, val) in entries {
-            let ik = encode_internal_key(uk, seq, ValueType::Put);
-            builder.add(&ik, val).expect("add");
-        }
-        let out = builder.finish().expect("finish");
-        Arc::new(FileMetaData {
-            file_number: file_num,
-            file_size: out.file_size,
-            smallest_key: out.smallest_key.expect("min"),
-            largest_key: out.largest_key.expect("max"),
-            num_entries: out.num_entries,
-            num_deletions: 0,
-            num_range_deletions: 0,
-            num_merge_operands: 0,
-            creation_time_secs: 0,
-            global_seqno: 0,
-            has_range_tombstones: false,
-        })
-    }
-
-    #[test]
-    fn merging_iter_merges_multiple_streams_and_versions() {
-        let dir = TempDir::new().expect("tempdir");
-        let fs = Arc::new(PosixFs);
-        let f1 = write_test_sst(
-            fs.as_ref(),
-            dir.path(),
-            1,
-            &[(b"a", 20, b"a20"), (b"c", 10, b"c10")],
-        );
-        let f2 = write_test_sst(
-            fs.as_ref(),
-            dir.path(),
-            2,
-            &[(b"a", 30, b"a30"), (b"b", 15, b"b15")],
-        );
-        let f3 = write_test_sst(
-            fs.as_ref(),
-            dir.path(),
-            3,
-            &[(b"b", 25, b"b25"), (b"d", 5, b"d5")],
-        );
-
-        let children: Vec<Box<dyn InternalIterator>> = [f1, f2, f3]
-            .into_iter()
-            .map(|m| {
-                let p = sst_path(dir.path(), m.file_number);
-                let r = SSTableReader::open(
-                    fs.as_ref(),
-                    &p,
-                    SSTableOpenOptions {
-                        file_number: m.file_number,
-                        ..SSTableOpenOptions::default()
-                    },
-                )
-                .expect("open");
-                Box::new(r.iter(ReadOptions::default())) as Box<dyn InternalIterator>
-            })
-            .collect();
-
-        let mut miter = MergingIterator::new(children);
-        miter.seek_to_first();
-        let mut forward = Vec::new();
-        while miter.valid() {
-            forward.push(miter.value().to_vec());
-            miter.next();
-        }
-        miter.status().expect("ok");
-        assert_eq!(
-            forward,
-            vec![
-                b"a30".to_vec(),
-                b"a20".to_vec(),
-                b"b25".to_vec(),
-                b"b15".to_vec(),
-                b"c10".to_vec(),
-                b"d5".to_vec(),
-            ]
-        );
-
-        miter.seek_to_last();
-        let mut backward = Vec::new();
-        while miter.valid() {
-            backward.push(miter.value().to_vec());
-            miter.prev();
-        }
-        miter.status().expect("ok");
-        forward.reverse();
-        assert_eq!(backward, forward);
-    }
-
-    #[test]
-    fn level_concat_iter_crosses_files_and_propagates_errors() {
-        let dir = TempDir::new().expect("tempdir");
-        let posix = Arc::new(PosixFs);
-        let f1 = write_test_sst(posix.as_ref(), dir.path(), 1, &[(b"a", 1, b"1")]);
-        let f2 = write_test_sst(posix.as_ref(), dir.path(), 2, &[(b"m", 1, b"2")]);
-        let f3 = write_test_sst(posix.as_ref(), dir.path(), 3, &[(b"z", 1, b"3")]);
-
-        let mut concat = LevelConcatIterator::new(
-            vec![f1.clone(), f2.clone(), f3.clone()],
-            SstTableOpener::new(
-                dir.path().to_path_buf(),
-                posix.clone(),
-                SSTableOpenOptions::default(),
-            ),
-            ReadOptions::default(),
-        );
-        concat.seek_to_first();
-        let mut vals = Vec::new();
-        while concat.valid() {
-            vals.push(concat.value().to_vec());
-            concat.next();
-        }
-        assert_eq!(vals, vec![b"1".to_vec(), b"2".to_vec(), b"3".to_vec()]);
-
-        seek_user_key_start(b"m", |target| concat.seek(target));
-        assert!(concat.valid());
-        assert_eq!(concat.value(), b"2");
-        concat.prev();
-        assert!(concat.valid());
-        assert_eq!(concat.value(), b"1");
-
-        let fault_fs = Arc::new(FaultFs::new(posix));
-        let bad_path = sst_path(dir.path(), 2);
-        fault_fs.set_rules(vec![FaultRule::InjectReadCorruption {
-            path_prefix: bad_path,
-            offset: 0,
-            xor_mask: 0xff,
-        }]);
-        let mut bad_concat = LevelConcatIterator::new(
-            vec![f1, f2, f3],
-            SstTableOpener::new(
-                dir.path().to_path_buf(),
-                fault_fs,
-                SSTableOpenOptions::default(),
-            ),
-            ReadOptions::default(),
-        );
-        bad_concat.seek_to_first();
-        assert!(bad_concat.valid());
-        bad_concat.next();
-        assert!(!bad_concat.valid());
-        assert!(bad_concat.status().is_err());
-    }
-
-    #[test]
-    fn level_concat_iter_uses_reader_cache_and_isolates_global_seqno() {
-        let dir = TempDir::new().expect("tempdir");
-        let posix = Arc::new(PosixFs);
-        let mut f1 = (*write_test_sst(posix.as_ref(), dir.path(), 11, &[(b"a", 0, b"va")])).clone();
-        f1.global_seqno = 50;
-        let f2 = write_test_sst(posix.as_ref(), dir.path(), 12, &[(b"b", 10, b"vb")]);
-        let cache = Arc::new(SstReaderCache::new(16));
-
-        let base_opts = SSTableOpenOptions {
-            global_seqno: Some(50),
-            ..Default::default()
-        };
-        let mut concat = LevelConcatIterator::new(
-            vec![Arc::new(f1), f2],
-            SstTableOpener::new(dir.path().to_path_buf(), posix.clone(), base_opts)
-                .with_reader_cache(Arc::clone(&cache)),
-            ReadOptions::default(),
-        );
-
-        concat.seek_to_first();
-        assert!(concat.valid());
-        assert_eq!(crate::common::extract_sequence(concat.key()).unwrap(), 50);
-        concat.next();
-        assert!(concat.valid());
-        assert_eq!(crate::common::extract_sequence(concat.key()).unwrap(), 10);
-
-        // 反向回到已缓存文件应命中 SstReaderCache
-        let _ = posix.remove_file(&sst_path(dir.path(), 11));
-        concat.prev();
-        assert!(concat.valid());
-        assert_eq!(concat.value(), b"va");
-    }
-
-    #[test]
-    fn level_concat_seek_and_seek_for_prev_across_shared_boundary_key() {
-        let dir = TempDir::new().expect("tempdir");
-        let posix = Arc::new(PosixFs);
-        let p1 = sst_path(dir.path(), 10);
-        let mut b1 = SSTableBuilder::new(
-            posix.create_writable(&p1).expect("w1"),
-            SSTableBuilderOptions::default(),
-        )
-        .expect("b1");
-        b1.add(&encode_internal_key(b"k007", 50, ValueType::Put), b"v7")
-            .expect("add1");
-        b1.add_range_tombstone(crate::common::RangeTombstone {
-            start: bytes::Bytes::from_static(b"k002"),
-            end: bytes::Bytes::from_static(b"k008"),
-            sequence: 50,
-        })
-        .expect("rt1");
-        let f1 = crate::compaction::output_writer::build_file_meta(
-            10,
-            b1.finish().expect("fin1"),
-            "empty test SST",
-        )
-        .expect("meta1");
-        let f2 = write_test_sst(
-            posix.as_ref(),
-            dir.path(),
-            11,
-            &[
-                (b"k008", 100, b"v8_new"),
-                (b"k008", 60, b"v8_mid"),
-                (b"k008", 40, b"v8_old"),
-            ],
-        );
-        let mut concat = LevelConcatIterator::new(
-            vec![f1, f2],
-            SstTableOpener::new(
-                dir.path().to_path_buf(),
-                posix,
-                SSTableOpenOptions::default(),
-            ),
-            ReadOptions::default(),
-        );
-        for (seq, expect) in [(60, &b"v8_mid"[..]), (70, &b"v8_mid"[..])] {
-            concat.seek(&encode_internal_key(b"k008", seq, ValueType::Put));
-            assert!(concat.valid() && concat.value() == expect);
-        }
-        for (seq, expect) in [
-            (70, &b"v8_new"[..]),
-            (60, &b"v8_mid"[..]),
-            (120, &b"v7"[..]),
-        ] {
-            concat.seek_for_prev(&encode_internal_key(b"k008", seq, ValueType::Put));
-            assert!(concat.valid() && concat.value() == expect);
-        }
-    }
-}
+#[path = "merging_iter_tests.rs"]
+mod tests;
