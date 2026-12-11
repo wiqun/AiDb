@@ -98,10 +98,9 @@ pub(super) fn prepare_default_cf_group(
     let first_seq = inner.next_seq.fetch_add(total_ops, Ordering::Relaxed);
     let last_seq = first_seq + total_ops - 1;
     let default_cf = inner.cf_registry.default_cf();
-    let active_mem = match ensure_mem_ready_for_wal(inner, default_cf, any_sync, Some(ctx)) {
-        Ok(m) => m,
-        Err(e) => return GroupStage1::DoneAll(Err(e)),
-    };
+    if let Err(e) = ensure_mem_ready_for_wal(inner, default_cf, any_sync, Some(ctx)) {
+        return GroupStage1::DoneAll(Err(e));
+    }
     if inner.db_options.use_wal && wal_count > 0 {
         let wal_payloads = slots
             .iter()
@@ -111,6 +110,8 @@ pub(super) fn prepare_default_cf_group(
             return GroupStage1::DoneAll(Err(e));
         }
     }
+    // WAL 追加可能触发总量超限冻结, 必须重读最新活跃表, 否则会写入已冻结旧表
+    let active_mem = Arc::clone(&default_cf.super_version.load().active_mem);
     if slots.len() >= 2 && total_ops >= PARALLEL_MEMTABLE_MIN_OPS as u64 {
         return GroupStage1::Parallel(build_parallel_group(
             slots,
@@ -196,6 +197,10 @@ pub(super) fn prepare_multi_cf_group(
         if let Err(e) = inner.write_wal_payloads(first_seq, wal_count, wal_payloads, any_sync) {
             return GroupStage1::DoneEach(Err(e));
         }
+    }
+    // WAL 追加可能触发总量超限冻结, 必须重读最新活跃表
+    for (_, cf, mem) in &mut cf_mems {
+        *mem = Arc::clone(&cf.super_version.load().active_mem);
     }
     if !has_partial_err && slots.len() >= 2 && total_ops >= PARALLEL_MEMTABLE_MIN_OPS as u64 {
         return GroupStage1::Parallel(build_parallel_group(

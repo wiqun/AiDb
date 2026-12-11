@@ -26,3 +26,4 @@ cargo test db::
 | `[W] TLS `WRITE_SLOT_CACHE` 提交后释放 `payload`` `[Regression]` | 通过 `submit_queued_slot` 提交大载荷槽位并检查槽位缓存与外置 `Arc` 引用 | 槽位复用前清空 `payload` 或在共享时分离缓存, 避免滞留批量内存 |
 | `[W] 多 CF Pre-WAL 冻结, 预校验与 `logical_write_bytes` 统计` `[Regression]` | 触发写前超限冻结, 含无效 CF 的多 CF 批以及带 WAL 写批的统计校验 | 写前完成冻结, 无效 CF 整批拒绝无半写入, `logical_write_bytes` 精确等于键值净长 |
 | `[W] Stage 2 唤醒与 `mem_active_hint` 空闲冻结时序` `[Regression]` | 无后继与有后继两波并行写组, 以及跨 `write_buffer_size` 的并行写组 (无后续写入) | 无后继时唤醒线程立即可见空闲并触发冻结; 有后继时 `mem_active_hint` 保持活跃直至后继完成 |
+| `[W] WAL 总量超限冻结后分组写落入新 `MemTable`` `[Regression]` | `max_total_wal_size = 32 KiB`, `group_commit_batch_us = 50_000`, 8 线程同时 `Put` 8 KiB (`grouped_write_after_wal_limit_freeze_uses_new_memtable`) | 8 次写入全部成功, 不返回 `MemTable is frozen`, 且全部键可读 |
