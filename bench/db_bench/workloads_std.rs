@@ -99,6 +99,26 @@ pub fn run_write_workload(
         let mut cursor = 0u64;
         let mut val_cursor = pool_c.initial_cursor(tid);
         run_timed_or_counted(per_thread, cfg_c.duration_secs, tid, |_| {
+            if batch_size == 1 {
+                let idx = if random_keys {
+                    rng.random_range(0..cfg_c.num.max(1))
+                } else {
+                    let cur = cursor;
+                    cursor = cursor.wrapping_add(1);
+                    cur
+                };
+                if db_c
+                    .put(
+                        &wo,
+                        &format_key(idx, cfg_c.key_size),
+                        pool_c.slice(&mut val_cursor),
+                    )
+                    .is_err()
+                {
+                    err_c.fetch_add(1, Ordering::Relaxed);
+                }
+                return 1;
+            }
             let mut wb = WriteBatch::with_capacity(batch_size);
             for _ in 0..batch_size {
                 let idx = if random_keys {

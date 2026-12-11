@@ -188,6 +188,7 @@ pub(crate) fn open_db(
             Some(Arc::clone(&stats)),
         ),
         stall_fast_ok: AtomicBool::new(true),
+        freeze_needed: AtomicBool::new(false),
         write_thread: WriteThread::new(opts.group_commit_batch_us),
         file_lifecycle,
         bg_error: Mutex::new(None),

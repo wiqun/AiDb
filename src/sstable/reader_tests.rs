@@ -376,3 +376,86 @@ fn sstable_reads_legacy_blocked_bloom_and_prefix_bloom() {
     assert!(r2.prefix_may_match(b"p1"));
     assert!(!r2.prefix_may_match(b"p9"));
 }
+
+#[test]
+fn reader_get_miss_counts_single_block_cache_miss_and_lookup() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("single_miss.sst");
+    let fs = PosixFs;
+    let writer = fs.create_writable(&path).expect("open");
+    let mut builder = SSTableBuilder::new(
+        writer,
+        SSTableBuilderOptions {
+            block_size: 128,
+            ..SSTableBuilderOptions::default()
+        },
+    )
+    .expect("builder");
+    for i in 0..50u32 {
+        let k = encode_internal_key(format!("ck-{i:04}").as_bytes(), 1, ValueType::Put);
+        builder.add(&k, b"cache-payload").expect("add");
+    }
+    builder.finish().expect("finish");
+
+    let stats = Arc::new(Statistics::new());
+    let block_cache = BlockCache::new(
+        BlockCacheConfig::with_capacity(1024 * 1024),
+        Some(Arc::clone(&stats)),
+    )
+    .expect("cache");
+    let reader = SSTableReader::open(
+        &fs,
+        &path,
+        SSTableOpenOptions {
+            file_number: 9,
+            block_cache: Some(Arc::clone(&block_cache)),
+            block_cache_namespace: block_cache.new_namespace_id(),
+            statistics: Some(Arc::clone(&stats)),
+            ..SSTableOpenOptions::default()
+        },
+    )
+    .expect("open");
+
+    let before_cache = block_cache.stats();
+    let before_stats = stats.snapshot();
+
+    // 冷读 ck-0001: 仅应记 1 次 lookup, 1 次 miss, 1 次 insertion
+    let fill = ReadOptions::default();
+    assert_eq!(
+        reader.get(&fill, b"ck-0001", 1).expect("get fill 1"),
+        SstLookup::Found(Bytes::from_static(b"cache-payload"))
+    );
+    let after_cold = block_cache.stats();
+    let after_cold_stats = stats.snapshot();
+    assert_eq!(after_cold.lookups - before_cache.lookups, 1);
+    assert_eq!(after_cold.misses - before_cache.misses, 1);
+    assert_eq!(after_cold.insertions - before_cache.insertions, 1);
+    assert_eq!(
+        after_cold_stats.block_cache_data_misses - before_stats.block_cache_data_misses,
+        1
+    );
+
+    // 热读 ck-0001: 仅应记 1 次 lookup, 1 次 hit, 0 次 miss
+    assert_eq!(
+        reader.get(&fill, b"ck-0001", 1).expect("get fill 2"),
+        SstLookup::Found(Bytes::from_static(b"cache-payload"))
+    );
+    let after_hot = block_cache.stats();
+    assert_eq!(after_hot.lookups - after_cold.lookups, 1);
+    assert_eq!(after_hot.hits - after_cold.hits, 1);
+    assert_eq!(after_hot.misses - after_cold.misses, 0);
+
+    // fill_cache = false 冷读另一块 ck-0049: 仅应记 1 次 lookup, 1 次 miss, 0 次 insertion
+    let no_fill = ReadOptions {
+        fill_cache: false,
+        ..ReadOptions::default()
+    };
+    assert_eq!(
+        reader.get(&no_fill, b"ck-0049", 1).expect("get no fill"),
+        SstLookup::Found(Bytes::from_static(b"cache-payload"))
+    );
+    let after_nofill = block_cache.stats();
+    assert_eq!(after_nofill.lookups - after_hot.lookups, 1);
+    assert_eq!(after_nofill.misses - after_hot.misses, 1);
+    assert_eq!(after_nofill.insertions - after_hot.insertions, 0);
+}
