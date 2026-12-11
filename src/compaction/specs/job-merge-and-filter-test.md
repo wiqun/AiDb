@@ -4,7 +4,7 @@
 
 ## 1. 测试代码位置与运行命令
 
-- **代码位置**: `src/compaction/{merging_iter,processor,output_writer,job}.rs` 底部 `#[cfg(test)] mod tests`.
+- **代码位置**: `src/compaction/{merging_iter,processor,output_writer,job}.rs` 底部 `#[cfg(test)] mod tests` 及 `src/compaction/merging_iter_tests.rs`.
 - **按需执行命令**:
 
 ```sh
@@ -15,7 +15,7 @@ cargo test compaction::
 
 | 场景名称 | 测试输入与前置条件 | 预期结果 |
 | :--- | :--- | :--- |
-| `[W] `MergingIterator` 多路正反归并` | 构造 `3` 路有序流 (含同 `user_key` 多版本), 执行全量正反遍历, `seek` 与 `seek_for_prev` | 输出严格遵循 `compare_internal_key` 序 (`user_key ASC, seq DESC, type ASC`) |
+| `[W] `MergingIterator` 多路正反归并` | 构造 `3` 路与超过 `4` 路 (触发二叉堆模式) 的有序流 (含同 `user_key` 多版本), 执行全量正反遍历, `seek` 与 `seek_for_prev` | 输出严格遵循 `compare_internal_key` 序 (`user_key ASC, seq DESC, type ASC`) |
 | `[W] `LevelConcatIterator` 跨文件, 缓存与损坏传播` | 构造 `3` 个互不重叠 SST (含外部 `global_seqno` 文件), 挂载 `SstReaderCache` 并注入读取损坏, 另构造共享边界键 SST 序列执行 `seek`/`seek_for_prev` | 无缝跨文件遍历且单文件 `global_seqno` 互不泄漏; 共享边界处精确命中目标 `seq`, 损坏时 `status()` 准确暴露错误 |
 | `[W] 快照分段隔离与同段清理` | 同 `user_key` 多版本跨越多个活跃 `Snapshot` 边界 | 每个快照分段各自保留最新可见逻辑版本, 同段更旧版本被清理丢弃 |
 | `[W] 最底层 `Delete` 物理丢弃边界` | 分别在最底层与非最底层放置 `seq <= earliest_snapshot` 与 `seq > earliest_snapshot` 的 `Delete` | 仅最底层且 `seq <= earliest_snapshot` 的 `Delete` 物理丢弃, 其余一律保留 |

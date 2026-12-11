@@ -253,7 +253,11 @@ impl<'a> SstReadEnv<'a> {
     pub fn base_open_options(&self, cf_options: &ColumnFamilyOptions) -> SSTableOpenOptions {
         let filter_policy: Option<Arc<dyn FilterPolicy>> =
             if cf_options.bloom_false_positive_rate > 0.0 {
-                Some(Arc::new(BlockedBloom2FilterPolicy::default()))
+                Some(Arc::new(
+                    BlockedBloom2FilterPolicy::from_false_positive_rate(
+                        cf_options.bloom_false_positive_rate,
+                    ),
+                ))
             } else {
                 None
             };

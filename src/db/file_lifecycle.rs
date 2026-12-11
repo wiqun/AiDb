@@ -12,11 +12,105 @@ use parking_lot::{Mutex, MutexGuard};
 
 use crate::cache::{TableCache, TableCacheKey};
 use crate::common::{FileSystem, Result};
+use crate::compaction::CompactionTask;
 use crate::db::cf_registry::ColumnFamilyRegistry;
 use crate::db::inner::DbInner;
 use crate::db::super_version::{CfMutableState, ColumnFamilyData};
 use crate::manifest::{Version, VersionEdit, VersionSet};
 use crate::sstable::{SstReaderCache, sst_path};
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompactingRange {
+    pub(crate) cf_id: u32,
+    pub(crate) output_level: usize,
+    pub(crate) min_key: Vec<u8>,
+    pub(crate) max_key: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(crate) struct CompactingState {
+    pub(crate) files: HashSet<u64>,
+    pub(crate) ranges: Vec<CompactingRange>,
+}
+
+impl CompactingState {
+    pub(crate) fn try_acquire(&mut self, task: &CompactionTask) -> Option<Option<CompactingRange>> {
+        let has_file_conflict = task
+            .input_files
+            .iter()
+            .chain(task.output_level_files.iter())
+            .any(|f| self.files.contains(&f.file_number));
+        if has_file_conflict {
+            return None;
+        }
+        let range = if task.output_level >= 1 {
+            let r = task_user_key_range(task)?;
+            let overlaps = self.ranges.iter().any(|existing| {
+                existing.cf_id == r.cf_id
+                    && existing.output_level == r.output_level
+                    && r.max_key.as_slice() >= existing.min_key.as_slice()
+                    && r.min_key.as_slice() <= existing.max_key.as_slice()
+            });
+            if overlaps {
+                return None;
+            }
+            Some(r)
+        } else {
+            None
+        };
+        for f in task
+            .input_files
+            .iter()
+            .chain(task.output_level_files.iter())
+        {
+            self.files.insert(f.file_number);
+        }
+        if let Some(ref r) = range {
+            self.ranges.push(r.clone());
+        }
+        Some(range)
+    }
+
+    pub(crate) fn release(&mut self, file_numbers: &[u64], range: Option<&CompactingRange>) {
+        for fnum in file_numbers {
+            self.files.remove(fnum);
+        }
+        if let Some(r) = range
+            && let Some(pos) = self.ranges.iter().position(|existing| {
+                existing.cf_id == r.cf_id
+                    && existing.output_level == r.output_level
+                    && existing.min_key == r.min_key
+                    && existing.max_key == r.max_key
+            })
+        {
+            self.ranges.swap_remove(pos);
+        }
+    }
+}
+
+fn task_user_key_range(task: &CompactionTask) -> Option<CompactingRange> {
+    let mut iter = task
+        .input_files
+        .iter()
+        .chain(task.output_level_files.iter());
+    let first = iter.next()?;
+    let mut min_key = first.smallest_user_key().to_vec();
+    let mut max_key = first.largest_user_key().to_vec();
+    for f in iter {
+        if f.smallest_user_key() < min_key.as_slice() {
+            min_key = f.smallest_user_key().to_vec();
+        }
+        if f.largest_user_key() > max_key.as_slice() {
+            max_key = f.largest_user_key().to_vec();
+        }
+    }
+    Some(CompactingRange {
+        cf_id: task.cf_id,
+        output_level: task.output_level,
+        min_key,
+        max_key,
+    })
+}
 
 /// 集中管理 `compacting_files`, `obsolete_ssts`, `FileDeletionGuard` 与 `VersionSet` 原子提交流程.
 pub(crate) struct FileLifecycle {
@@ -25,7 +119,7 @@ pub(crate) struct FileLifecycle {
     reader_cache: Arc<SstReaderCache>,
     table_cache: Option<Arc<TableCache>>,
     table_cache_namespace: u64,
-    compacting_files: Mutex<HashSet<u64>>,
+    compacting: Mutex<CompactingState>,
     obsolete_ssts: Mutex<Vec<u64>>,
     has_obsolete_ssts: AtomicBool,
     file_deletions_disabled: AtomicUsize,
@@ -45,7 +139,7 @@ impl FileLifecycle {
             reader_cache,
             table_cache,
             table_cache_namespace,
-            compacting_files: Mutex::new(HashSet::new()),
+            compacting: Mutex::new(CompactingState::default()),
             obsolete_ssts: Mutex::new(Vec::new()),
             has_obsolete_ssts: AtomicBool::new(false),
             file_deletions_disabled: AtomicUsize::new(0),
@@ -70,19 +164,16 @@ impl FileLifecycle {
         }
     }
 
-    pub(crate) fn lock_compacting(&self) -> MutexGuard<'_, HashSet<u64>> {
-        self.compacting_files.lock()
+    pub(crate) fn lock_compacting(&self) -> MutexGuard<'_, CompactingState> {
+        self.compacting.lock()
     }
 
     pub(crate) fn snapshot_compacting(&self) -> HashSet<u64> {
-        self.compacting_files.lock().clone()
+        self.compacting.lock().files.clone()
     }
 
-    pub(crate) fn release_compacting(&self, file_numbers: &[u64]) {
-        let mut busy = self.compacting_files.lock();
-        for fnum in file_numbers {
-            busy.remove(fnum);
-        }
+    pub(crate) fn release_compacting(&self, file_numbers: &[u64], range: Option<&CompactingRange>) {
+        self.compacting.lock().release(file_numbers, range);
     }
 
     /// 统一 `VersionSet` 原子提交入口 (`version_set -> cf.state`):
@@ -157,13 +248,13 @@ impl FileLifecycle {
     ) -> Result<usize> {
         let (deleted_files, deleted_nums) = {
             let mut vs = version_set.lock();
-            let busy = self.compacting_files.lock();
+            let busy = self.compacting.lock();
             let cur_ver = vs.current_version(cf_data.id)?;
             let mut edits = Vec::new();
             let mut nums = Vec::new();
             for lvl in 1..cur_ver.max_levels() {
                 for f in cur_ver.level(lvl) {
-                    if !busy.contains(&f.file_number)
+                    if !busy.files.contains(&f.file_number)
                         && !f.has_range_tombstones
                         && f.smallest_user_key() >= begin_key
                         && f.largest_user_key() < end_key
@@ -314,14 +405,63 @@ mod tests {
         names.insert(DEFAULT_CF_NAME.to_string(), DEFAULT_CF_ID);
         let reg = ColumnFamilyRegistry::new(map, names).expect("reg");
 
-        fl.lock_compacting().insert(11);
+        fl.lock_compacting().files.insert(11);
         fl.mark_obsolete([10, 11]);
         fl.try_gc(&vs, &reg);
 
         assert!(!fs.exists(&p_free));
         assert!(fs.exists(&p_busy));
-        fl.release_compacting(&[11]);
+        fl.release_compacting(&[11], None);
         fl.try_gc(&vs, &reg);
         assert!(!fs.exists(&p_busy));
+    }
+
+    #[test]
+    fn compacting_state_blocks_overlapping_output_ranges_on_same_level() {
+        use crate::common::{ValueType, encode_internal_key};
+        use crate::compaction::CompactionReason;
+        use crate::manifest::FileMetaData;
+        use bytes::Bytes;
+
+        let make_task = |fnum: u64, min_k: &[u8], max_k: &[u8]| CompactionTask {
+            cf_id: 0,
+            input_level: 0,
+            output_level: 1,
+            input_files: vec![Arc::new(FileMetaData {
+                file_number: fnum,
+                file_size: 100,
+                smallest_key: Bytes::from(encode_internal_key(min_k, 10, ValueType::Put)),
+                largest_key: Bytes::from(encode_internal_key(max_k, 10, ValueType::Put)),
+                num_entries: 1,
+                num_deletions: 0,
+                num_range_deletions: 0,
+                num_merge_operands: 0,
+                creation_time_secs: 0,
+                global_seqno: 0,
+                has_range_tombstones: false,
+            })],
+            output_level_files: Vec::new(),
+            reason: CompactionReason::LevelSize,
+            score: 1.0,
+            is_trivial_move: false,
+            subcompactions: Vec::new(),
+        };
+
+        let mut state = CompactingState::default();
+        let t1 = make_task(1, b"a", b"m");
+        let t_overlap = make_task(2, b"k", b"z");
+        let t_disjoint = make_task(3, b"n", b"z");
+
+        let r1 = state.try_acquire(&t1).expect("acquire t1");
+        assert!(state.try_acquire(&t_overlap).is_none());
+        let r3 = state.try_acquire(&t_disjoint).expect("acquire disjoint t3");
+
+        state.release(&[1], r1.as_ref());
+        assert!(state.try_acquire(&t_overlap).is_none());
+        state.release(&[3], r3.as_ref());
+        let r_after = state
+            .try_acquire(&t_overlap)
+            .expect("acquire after release");
+        state.release(&[2], r_after.as_ref());
     }
 }

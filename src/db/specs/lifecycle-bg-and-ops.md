@@ -12,16 +12,17 @@
 
 ```mermaid
 flowchart LR
-  Trig["前台冻结 MemTable 或写入落盘"] --> FlushQ["Flush 工作线程 (Condvar 唤醒)"]
+  Trig["前台冻结 MemTable 或写入落盘"] --> FlushQ["Flush 工作线程 (条件等待唤醒)"]
   FlushQ --> L0["写出 L0 SST 并提交 VersionEdit"]
   L0 --> Purge["推进 min_log_number 并回收旧 WAL"]
-  Purge --> CompQ["Compaction 工作线程 (Condvar 唤醒)"]
+  Purge --> CompQ["Compaction 工作线程 (条件等待唤醒)"]
   CompQ --> Job["执行 CompactionJob 并安装 SuperVersion"]
   Job --> Listener["无锁后置回调 CompactionRemovalListener"]
 ```
 
 - **冻结轮转 WAL**: 冻结列族或显式 `flush_cf` 在 `WriteThread` 串行上下文内按 `sync_wal` 轮转非空活跃 `WAL` (在 `sync=false` 下仅切换并刷新新旧文件句柄, 剥离前台 `sync_all()`), 使新 `MemTable` 绑定新 `log_number`, 避免已刷盘 CF 继续钉住旧 `WAL`. 文件编号通过 wait-free 原子计数器分配, 避免被后台 `MANIFEST sync_all()` 阻塞.
-- **单 CF 严格串行最老优先 Flush**: 同一时刻最多一个后台线程刷写同一列族最老的 `ImmutableMemTable`, Flush 写出 L0 `SSTable` 时按活跃 `Snapshot` 条带跳过同 `UserKey` 已被 `Put`/`Delete` 遮蔽的历史版本 (完整保留 `MergeOperand` 与 `RangeTombstone`); 提交 `VersionEdit` 时同步推进各列族已刷盘序列号水位, `last_sequence`, 将活跃与冻结内存表均为空的其它存活列族 `log_number` 一并推进至当前活跃 `WAL` 编号 (防止空冷列族钉死旧 `WAL`), 并读取 `min_log_number`; 在未禁用文件删除时, 短持 `WALManager` 锁摘除过时记录后在锁外执行物理 `remove_file`; 显式 `flush_cf` 通过条件变量阻塞等待目标内存表完成落盘.
+- **单 CF 严格串行最老优先合并 Flush**: 同一时刻最多一个后台线程按最老优先顺序排空并合并刷写同一列族当前全部可刷盘的 `ImmutableMemTable` 为单个 L0 `SSTable`, 写出时按活跃 `Snapshot` 条带跳过同 `UserKey` 已被 `Put`/`Delete` 遮蔽的历史版本 (完整保留 `MergeOperand` 与 `RangeTombstone`); 提交 `VersionEdit` 时同步推进各列族已刷盘序列号水位, `last_sequence`, 将活跃与冻结内存表均为空的其它存活列族 `log_number` 一并推进至当前活跃 `WAL` 编号 (防止空冷列族钉死旧 `WAL`), 并读取 `min_log_number`; 在未禁用文件删除时, 短持 `WALManager` 锁摘除过时记录后在锁外执行物理 `remove_file`; 显式 `flush_cf` 通过条件变量阻塞等待目标内存表完成落盘.
+- **手动 Compaction 锁内挑选与 `L1+` 输出区间互斥**: `compact_range_cf` 将 `CompactionPicker::pick_manual_compaction` 纳入 `lock_compacting()` 临界区内原子完成 (消除与后台 `TrivialMove` 的 TOCTOU 竞态), 并对 `output_level >= 1` 登记输出键区间互斥锁阻止重叠文件或区间并发落入同层.
 - **严格后置回调与跨 CF 点查**: `CompactionRemovalListener::on_latest_put_removed(cf_id, user_key)` 必须在 `VersionEdit` 落盘且 `SuperVersion` 原子安装**之后**, 且不持有任何内部锁的前提下调用 (直接透传纯净 `UserKey`); `CompactionPointReader::get_cf(cf_id, user_key)` 支持压实过滤器无锁跨列族点查最新已提交版本 (不计入前台 `Get` 指标, 目标列族已删除时返回 `Error::ColumnFamilyDropped`).
 - **显式 WAL 刷盘**: `DB::sync_wal()` 同步补刷非同步轮转遗留的归档 `WAL`, 刷盘当前活跃 `WAL` 并按需 `sync_dir()`, `use_wal = false` 时为空操作, 后台已进入 `BackgroundError` 时直接返回该错误.
 - **优雅退出**: `DB::drop` 置关闭标志后, 先释放内部互斥锁再等待后台线程退出, 随后在释放目录 `LOCK` 前执行收尾垃圾回收与优雅关闭 `WALManager`; `create_column_family` 同样遵循先释放元数据版本锁再获取日志与列族表锁的分层加锁顺序, 防止 AB-BA 死锁.

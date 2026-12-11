@@ -211,6 +211,13 @@ fn put_varint32(buf: &mut BytesMut, mut v: u32) {
     buf.put_slice(&tmp[..=i]);
 }
 
+/// 校验切片长度不超过 `u32::MAX`, 防止静默截断.
+#[inline]
+pub fn checked_u32_len(len: usize, label: &str) -> Result<u32> {
+    u32::try_from(len)
+        .map_err(|_| Error::InvalidArgument(format!("BatchRecord {label} length exceeds u32::MAX")))
+}
+
 /// 将单条操作按 `BatchRecord` 线格式编码至 `BytesMut`, 返回 `(k_start, k_end, v_start, v_end)`.
 #[inline]
 pub fn encode_op_bytes_mut(
@@ -219,51 +226,26 @@ pub fn encode_op_bytes_mut(
     a: &[u8],
     b: Option<&[u8]>,
     buf: &mut BytesMut,
-) -> (usize, usize, usize, usize) {
+) -> Result<(usize, usize, usize, usize)> {
+    let a_len = checked_u32_len(a.len(), "key")?;
+    let b_len = b
+        .map(|val| checked_u32_len(val.len(), "value"))
+        .transpose()?;
     buf.put_u8(tag as u8);
     put_varint32(buf, cf_id);
-    put_varint32(buf, a.len() as u32);
+    put_varint32(buf, a_len);
     let k_start = buf.len();
     buf.put_slice(a);
     let k_end = buf.len();
-    if let Some(val) = b {
-        put_varint32(buf, val.len() as u32);
+    if let (Some(val), Some(bl)) = (b, b_len) {
+        put_varint32(buf, bl);
         let v_start = buf.len();
         buf.put_slice(val);
         let v_end = buf.len();
-        (k_start, k_end, v_start, v_end)
+        Ok((k_start, k_end, v_start, v_end))
     } else {
-        (k_start, k_end, k_end, k_end)
+        Ok((k_start, k_end, k_end, k_end))
     }
-}
-
-/// 将任意借用操作迭代器直接编码为 `BatchRecord` 写入 `buf` (免构造中间切片).
-pub fn encode_batch_iter<'a, I>(
-    first_seq: SequenceNumber,
-    op_count: usize,
-    ops: I,
-    buf: &mut Vec<u8>,
-) -> Result<()>
-where
-    I: IntoIterator<Item = BatchOpRef<'a>>,
-{
-    validate_batch_bounds(first_seq, op_count, false)?;
-    let count_u32 = u32::try_from(op_count)
-        .map_err(|_| Error::InvalidArgument("BatchRecord op_count exceeds u32::MAX".into()))?;
-
-    buf.extend_from_slice(&first_seq.to_le_bytes());
-    buf.extend_from_slice(&count_u32.to_le_bytes());
-    let mut actual = 0usize;
-    for op in ops {
-        encode_one_op(&op, buf)?;
-        actual += 1;
-    }
-    if actual != op_count {
-        return Err(Error::InvalidState(format!(
-            "BatchRecord op_count mismatch: expected {op_count}, encoded {actual}"
-        )));
-    }
-    Ok(())
 }
 
 fn validate_batch_bounds(
@@ -498,6 +480,17 @@ mod tests {
         assert!(matches!(
             BatchRecord::decode(&valid),
             Err(Error::Corruption(_))
+        ));
+    }
+
+    #[test]
+    fn checked_u32_len_rejects_overflow() {
+        assert_eq!(checked_u32_len(0, "key").unwrap(), 0);
+        assert_eq!(checked_u32_len(u32::MAX as usize, "key").unwrap(), u32::MAX);
+        #[cfg(target_pointer_width = "64")]
+        assert!(matches!(
+            checked_u32_len(u32::MAX as usize + 1, "value"),
+            Err(Error::InvalidArgument(_))
         ));
     }
 }

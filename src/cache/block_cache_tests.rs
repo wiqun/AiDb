@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::Error;
 use std::thread;
 
 fn key(ns: u64, file: u64, off: u64) -> CacheKey {
@@ -316,4 +317,43 @@ fn block_cache_with_parsed_borrows_hot_entry_and_promotes_cold() {
         cache.with_parsed::<String, _>(&k_data, BlockPriority::Data, |s| s.len()),
         Err(Some(_))
     ));
+}
+
+#[test]
+fn with_parsed_zero_capacity_records_lookup_and_miss_and_get_hits_parsed_hot() {
+    let stats = Arc::new(Statistics::new());
+    let zero = BlockCache::with_capacity(0, Some(Arc::clone(&stats)));
+    let k = key(1, 1, 0);
+    assert!(matches!(
+        zero.with_parsed::<u64, _>(&k, BlockPriority::Data, |v| *v),
+        Err(None)
+    ));
+    let cs = zero.stats();
+    assert_eq!(cs.lookups, 1);
+    assert_eq!(cs.misses, 1);
+    assert_eq!(stats.snapshot().block_cache_data_misses, 1);
+
+    let cfg = BlockCacheConfig {
+        capacity: 1024,
+        num_shards: 1,
+        high_pri_pool_ratio: 0.25,
+        hot_data_ratio: 0.5,
+    };
+    let cache = BlockCache::new(cfg, None).unwrap();
+    cache.insert_parsed(
+        k,
+        Bytes::from_static(b"raw-block"),
+        Arc::new(99u64),
+        BlockPriority::Data,
+    );
+    // 晋升至热段后 get() 仍能直接命中原始 Bytes
+    assert!(
+        cache
+            .with_parsed::<u64, _>(&k, BlockPriority::Data, |v| *v)
+            .is_ok()
+    );
+    assert_eq!(
+        cache.get(&k, BlockPriority::Data).as_deref(),
+        Some(b"raw-block".as_slice())
+    );
 }

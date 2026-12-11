@@ -7,13 +7,13 @@
 ```mermaid
 flowchart LR
     Batch["log_and_apply_batch"] --> Validate["1. 预校验与构建新内存态"]
-    Validate -->|成功| Write["2. 单次 LogRecord 写 MANIFEST + sync_all"]
+    Validate -->|成功| Write["2. 单次 LogRecord 写 MANIFEST + sync (sync_data / sync_all)"]
     Write -->|成功| Publish["3. 原子替换内存态"]
-    Publish -->|达到 max_manifest_size| Snap["写新 MANIFEST 全量快照 + sync_all"]
+    Publish -->|达到 max_manifest_size| Snap["写新 MANIFEST 全量快照 + sync"]
     Snap --> Current["写 CURRENT.tmp + sync_all -> rename -> sync_dir"]
 ```
 
-- **先验证, 再落盘, 后切内存原子不变量**: `log_and_apply_batch` 将多组 `VersionEdit` 合并为单条 `LogRecord` 写盘; 磁盘 `sync_all()` 失败时旧内存态保持原样不撕裂; 禁止删除内置 `"default"` (`cf_id = 0`) 列族.
+- **先验证, 再落盘, 后切内存原子不变量**: `log_and_apply_batch` 将多组 `VersionEdit` 合并为单条 `LogRecord` 写盘 (默认 `use_fsync = false` 调用 `sync_data()`, 开启 `use_fsync = true` 时调用 `sync_all()`); 磁盘刷盘失败时旧内存态保持原样不撕裂; 禁止删除内置 `"default"` (`cf_id = 0`) 列族.
 - **严格 `CURRENT` 恢复**: `VersionSet::recover` 读取并校验 `CURRENT` 指向的活跃 `MANIFEST-{num:06}`, 经 `LogFrameReader` 顺序重放; 仅末尾 `TruncatedTail` 执行物理截断自愈; 非空目录缺失 `CURRENT`, 缺少 `"default"` 列族或中间损坏记录一律返回 `Error::Corruption`, 拒绝无 `CURRENT` 目录盲扫兜底.
 - **多 CF WAL 与孤儿 SST 辅助**: 提供 `min_log_number()`, `coldest_cf_for_wal()` 与 `live_file_numbers()` 支撑安全的 `WAL` 回收与启动孤儿文件清理; 快照轮转 (`rotate_manifest`) 完整保留各列族 `flushed_seq` 水位, 提供 `advance_next_file_number(min_next)` 防止崩溃重启后 WAL 编号回卷冲突.
 
@@ -22,7 +22,7 @@ flowchart LR
 | 项 | 规则与约束 |
 | :--- | :--- |
 | 文件命名 | `MANIFEST-{file_number:06}`, `CURRENT`, `CURRENT.tmp` |
-| `ManifestConfig` | `{ max_manifest_size: usize, default_max_levels: usize }` |
+| `ManifestConfig` | `{ max_manifest_size: usize, default_max_levels: usize, use_fsync: bool }` |
 
 ## 3. 接口定义与行为约定
 

@@ -4,7 +4,7 @@
 
 ## 1. 测试代码位置与运行命令
 
-- **代码位置**: `src/common/key.rs`, `src/common/codec.rs`, `src/common/range_tombstone.rs`, `src/common/log_frame.rs` 底部 `#[cfg(test)] mod tests`.
+- **代码位置**: `src/common/key.rs`, `src/common/codec.rs`, `src/common/range_tombstone.rs`, `src/common/log_frame.rs` 底部 `#[cfg(test)] mod tests` 及 `src/common/log_frame_tests.rs`.
 - **按需执行命令**:
 
 ```sh

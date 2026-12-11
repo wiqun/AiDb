@@ -39,6 +39,7 @@ pub(crate) struct ParallelMemGroup {
     pub targets: ParallelTargets,
     pub last_seq: SequenceNumber,
     pub total_delta: AtomicUsize,
+    pub logical_bytes: u64,
 }
 
 /// `DB` 共享内核状态 (由 `DB` 与 `Snapshot` 共同持有).
@@ -223,6 +224,7 @@ impl DbInner {
             if total_ops == 0 {
                 return Ok(());
             }
+            let logical_bytes = payload.logical_bytes();
             let default_cf = self.cf_registry.default_cf();
             let _ = self.ensure_active_mem_ready_for_wal(default_cf, sync)?;
             let first_seq = self.next_seq.fetch_add(total_ops, Ordering::Relaxed);
@@ -236,6 +238,7 @@ impl DbInner {
                 payload.len(),
                 payload.iter_mem_ops().map(|(_, op)| op),
             )?;
+            self.record_logical_write_bytes(logical_bytes);
             return self.finish_single_cf_commit(last_seq, delta, default_cf, &sv.active_mem, sync);
         }
 
@@ -277,25 +280,51 @@ impl DbInner {
         sync: bool,
         disable_wal: bool,
     ) -> Result<()> {
-        let cfs_guard = self.cf_registry.read_cfs();
-        for (cid, _) in payload.iter_mem_ops() {
-            if !cfs_guard.get(&cid).is_some_and(|c| !c.is_dropped()) {
-                return Err(Error::ColumnFamilyDropped(cid));
+        let mut target_cfs: Vec<Arc<ColumnFamilyData>> = Vec::with_capacity(4);
+        {
+            let cfs_guard = self.cf_registry.read_cfs();
+            for (cid, _) in payload.iter_mem_ops() {
+                let Some(cf) = cfs_guard.get(&cid).filter(|c| !c.is_dropped()) else {
+                    return Err(Error::ColumnFamilyDropped(cid));
+                };
+                if !target_cfs.iter().any(|c| c.id == cid) {
+                    target_cfs.push(Arc::clone(cf));
+                }
             }
         }
         let total_ops = payload.len() as u64;
         if total_ops == 0 {
             return Ok(());
         }
+        for cf in &target_cfs {
+            let _ = self.ensure_active_mem_ready_for_wal(cf, sync)?;
+        }
+        let logical_bytes = payload.logical_bytes();
         let first_seq = self.next_seq.fetch_add(total_ops, Ordering::Relaxed);
         let last_seq = first_seq + total_ops - 1;
         if self.db_options.use_wal && !disable_wal {
             self.write_wal_payload(first_seq, &payload, sync)?;
         }
+        let cfs_guard = self.cf_registry.read_cfs();
         let mut cf_mems = Vec::new();
-        let total_delta =
-            self.apply_ops_to_cf_mems(first_seq, payload.iter_mem_ops(), &cfs_guard, &mut cf_mems)?;
+        let total_delta = self.apply_ops_to_cf_mems(
+            first_seq,
+            last_seq,
+            payload.iter_mem_ops(),
+            &cfs_guard,
+            &mut cf_mems,
+        )?;
+        self.record_logical_write_bytes(logical_bytes);
         self.finish_mem_commit(last_seq, total_delta, &cf_mems, sync)
+    }
+
+    #[inline]
+    pub(super) fn record_logical_write_bytes(&self, bytes: u64) {
+        if bytes > 0 {
+            self.statistics
+                .logical_write_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn write_wal_payload(
@@ -397,9 +426,6 @@ impl DbInner {
         outcome: crate::wal::AppendOutcome,
         sync: bool,
     ) {
-        self.statistics
-            .logical_write_bytes
-            .fetch_add(outcome.bytes_written as u64, Ordering::Relaxed);
         if outcome.needs_rotate
             && let Some(wal) = wal_guard.as_mut()
         {
@@ -551,10 +577,7 @@ impl DbInner {
     }
 
     pub fn refresh_stall_fast_flag(&self) {
-        let ok = matches!(
-            WriteStallController::evaluate(&self.sample_stall_pressure()),
-            StallDecision::None
-        );
+        let ok = matches!(self.sample_stall_decision(), StallDecision::None);
         self.stall_fast_ok.store(ok, Ordering::Release);
     }
 
@@ -567,47 +590,37 @@ impl DbInner {
         }
     }
 
-    pub fn sample_stall_pressure(&self) -> StallPressure {
-        let mut p = StallPressure {
-            write_buffer_full: self
-                .write_buffer_manager
-                .as_ref()
-                .is_some_and(|w| w.should_stall()),
-            ..Default::default()
-        };
-        if !self.cf_registry.has_extra_cfs() {
-            let default_cf = self.cf_registry.default_cf();
-            let sv = default_cf.super_version.load();
-            if sv.imm_mems.len() >= default_cf.options.max_write_buffer_number.saturating_sub(1) {
-                p.imm_mem_full = true;
-            }
-            p.l0_count = sv.version.level(0).len();
-            p.l0_slowdown_trigger = default_cf.options.level0_slowdown_writes_trigger;
-            p.l0_stop_trigger = default_cf.options.level0_stop_writes_trigger;
-            p.pending_compaction_bytes = sv.pending_compaction_bytes;
-            p.soft_pending_limit = default_cf.options.soft_pending_compaction_bytes_limit;
-            p.hard_pending_limit = default_cf.options.hard_pending_compaction_bytes_limit;
-            return p;
+    fn cf_stall_pressure(cf: &ColumnFamilyData, write_buffer_full: bool) -> StallPressure {
+        let sv = cf.super_version.load();
+        StallPressure {
+            imm_mem_full: sv.imm_mems.len() >= cf.options.max_write_buffer_number.saturating_sub(1),
+            write_buffer_full,
+            l0_count: sv.version.level(0).len(),
+            l0_slowdown_trigger: cf.options.level0_slowdown_writes_trigger,
+            l0_stop_trigger: cf.options.level0_stop_writes_trigger,
+            pending_compaction_bytes: sv.pending_compaction_bytes,
+            soft_pending_limit: cf.options.soft_pending_compaction_bytes_limit,
+            hard_pending_limit: cf.options.hard_pending_compaction_bytes_limit,
         }
+    }
+
+    pub fn sample_stall_decision(&self) -> StallDecision {
+        let write_buffer_full = self
+            .write_buffer_manager
+            .as_ref()
+            .is_some_and(|w| w.should_stall());
+        if !self.cf_registry.has_extra_cfs() {
+            return WriteStallController::evaluate(&Self::cf_stall_pressure(
+                self.cf_registry.default_cf(),
+                write_buffer_full,
+            ));
+        }
+        let mut decision = StallDecision::None;
         self.cf_registry.for_each_live(|cf| {
-            let sv = cf.super_version.load();
-            if sv.imm_mems.len() >= cf.options.max_write_buffer_number.saturating_sub(1) {
-                p.imm_mem_full = true;
-            }
-            let l0 = sv.version.level(0).len();
-            if l0 >= cf.options.level0_stop_writes_trigger
-                || (p.l0_stop_trigger == 0 || l0 > p.l0_count)
-            {
-                p.l0_count = p.l0_count.max(l0);
-                p.l0_slowdown_trigger = cf.options.level0_slowdown_writes_trigger;
-                p.l0_stop_trigger = cf.options.level0_stop_writes_trigger;
-            }
-            p.pending_compaction_bytes =
-                p.pending_compaction_bytes.max(sv.pending_compaction_bytes);
-            p.soft_pending_limit = cf.options.soft_pending_compaction_bytes_limit;
-            p.hard_pending_limit = cf.options.hard_pending_compaction_bytes_limit;
+            let d = WriteStallController::evaluate(&Self::cf_stall_pressure(cf, write_buffer_full));
+            decision = decision.max_severity(d);
         });
-        p
+        decision
     }
 
     pub(crate) fn maybe_freeze_when_idle(&self, sync_wal: bool) -> Result<()> {

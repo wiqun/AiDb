@@ -443,3 +443,22 @@ fn write_thread_pipelines_wal_with_parallel_memtable_and_orders_finalize() {
     h2.join().expect("join g2");
     assert_eq!(*finalized_order.lock(), vec![1, 2]);
 }
+
+#[test]
+fn cached_slot_releases_payload_after_queued_submit() {
+    let wt = WriteThread::<Arc<()>, ()>::new(1);
+    let mut cached_slot: Option<Arc<WriteSlot<Arc<()>, ()>>> = None;
+    let marker = Arc::new(());
+    wt.submit_adaptive_with_slot(
+        &mut cached_slot,
+        Arc::clone(&marker),
+        false,
+        false,
+        |_, _, _| unreachable!("batch_window > 0 should enter queue"),
+        |_| GroupPlan::SerialAll(Ok(())),
+        |_, _| Ok(()),
+        |_| Ok(()),
+    )
+    .expect("submit ok");
+    assert_eq!(Arc::strong_count(&marker), 1);
+}

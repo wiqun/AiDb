@@ -45,11 +45,14 @@ impl WALManager {
         config: WalConfig,
         stats: Option<Arc<Statistics>>,
     ) -> Result<Self>;
+    pub fn append_preencoded_slices(
+        &mut self,
+        first_seq: SequenceNumber,
+        op_count: usize,
+        body_slices: &[&[u8]],
+        sync: bool,
+    ) -> Result<AppendOutcome>;
     pub fn append_batch(&mut self, first_seq: SequenceNumber, ops: &[BatchOpRef<'_>], sync: bool) -> Result<AppendOutcome>;
-    pub fn append_batch_iter<'a, I>(&mut self, first_seq: SequenceNumber, op_count: usize, ops: I, sync: bool) -> Result<AppendOutcome>
-    where
-        I: IntoIterator<Item = BatchOpRef<'a>>;
-    pub fn append_encoded(&mut self, encoded_batch: &[u8], sync: bool) -> Result<AppendOutcome>;
     pub fn sync(&mut self) -> Result<()>;
     pub fn rotate(&mut self, new_file_number: u64) -> Result<()>;
     pub fn rotate_with_sync(&mut self, new_file_number: u64, sync_old: bool) -> Result<()>;

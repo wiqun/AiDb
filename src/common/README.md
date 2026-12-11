@@ -25,7 +25,7 @@
 
 ## 4. 关联决策与详细契约导航
 
-- 关联决策: [ADR-0001](../../.agents/adr/0001-layered-dag-and-public-api.md), [ADR-0003](../../.agents/adr/0003-wal-batch-framing-and-recovery.md), [ADR-0007](../../.agents/adr/0007-compaction-merge-and-write-stall.md).
+- 关联决策: [分层 DAG ADR-0001](../../.agents/adr/0001-layered-dag-and-public-api.md), [WAL 帧格式 ADR-0003](../../.agents/adr/0003-wal-batch-framing-and-recovery.md), [写停顿背压 ADR-0007](../../.agents/adr/0007-compaction-merge-and-write-stall.md), [向量化写 ADR-0016](../../.agents/adr/0016-pipelined-write-wal-wire-format-and-flush-merge.md).
 - 错误类型与配置规约: [specs/error-and-options.md](./specs/error-and-options.md) | 对应组件白盒: [specs/error-and-options-test.md](./specs/error-and-options-test.md)
 - 键编码, 范围墓碑与 32 KiB 物理帧规约: [specs/encoding-and-keys.md](./specs/encoding-and-keys.md) | 对应组件白盒: [specs/encoding-and-keys-test.md](./specs/encoding-and-keys-test.md)
 - 同步文件系统与故障注入抽象规约: [specs/filesystem.md](./specs/filesystem.md) | 对应组件白盒: [specs/filesystem-test.md](./specs/filesystem-test.md)

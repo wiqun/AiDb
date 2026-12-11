@@ -48,9 +48,9 @@ flowchart LR
 ## 4. IndexBlock, FilterPolicy 与元数据块
 
 - **IndexBlock**: 每条索引记录以当前 `DataBlock` 的 `last_key` 与下一 `DataBlock` 的 `first_key` 构造 `find_shortest_separator` 作为键, 值为 `BlockHandle` 编码. 最后一块使用 `find_short_successor`. 分隔键保留完整 `InternalKey` 结构 (`user_key` 缩短 + `MAX_SEQUENCE` (`(1 << 56) - 1`) 与 `ValueType::Put` 序列标签, 不丢失边界语义).
-- **FilterPolicy 与 BlockedBloomFilterPolicy**:
-  - `FilterPolicy` trait 定义 `name(&self) -> &str`, `create_filter(&self, user_keys: &[&[u8]]) -> Vec<u8>`, `key_may_match(&self, user_key: &[u8], filter: &[u8]) -> bool`.
-  - `BlockedBloomFilterPolicy`: 按 64B (512-bit) cache-line 分块, 默认 `bits_per_key = 10` (`num_probes = 6`). 通过一次 double-hashing 选定单个 64B block, 全部探测位均落在同一 cache-line 内. 尾字节记录 `num_probes` (`1..=30`), 块数由 `(filter.len() - 1) / 64` 推导.
+- **FilterPolicy 与 BlockedBloomFilterPolicy / BlockedBloom2FilterPolicy**:
+  - `FilterPolicy` trait 定义 `name(&self) -> &str`, `create_filter(&self, user_keys: &[&[u8]]) -> Vec<u8>`, `key_may_match(&self, user_key: &[u8], filter: &[u8]) -> bool`, 并支持通过 `start_filter()` 提供流式构建器.
+  - `BlockedBloomFilterPolicy` 与 `BlockedBloom2FilterPolicy`: 按 64B (512-bit) cache-line 分块, 默认 `bits_per_key = 10` (`num_probes = 6`), 并支持 `from_false_positive_rate(fpr)` 按 `-ln(fpr) / (ln(2)^2)` 精确换算每键位数. 通过 double-hashing 选定单个 64B block, 全部探测位均落在同一 cache-line 内. 尾字节记录 `num_probes` (`1..=30`), 块数由 `(filter.len() - 1) / 64` 推导.
 - **MetaIndexBlock & 元数据块**:
   - Filter 块键名: `"filter.<policy_name>"`, 如 `"filter.aidb.BlockedBloom"`.
   - `RangeTombstone` 块键名: `"aidb.range_del"`, 顺序编码若干 `(start_user_key, end_user_key, sequence)` `RangeTombstone`.

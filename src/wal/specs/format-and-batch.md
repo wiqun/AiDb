@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart LR
-    WB["WriteBatch / WriteGroup"] --> Encode["BatchRecord::encode_into / encode_batch_refs"]
+    WB["WriteBatch / WriteGroup"] --> Encode["BatchRecord::encode_into / encode_batch_refs / encode_op_bytes_mut"]
     Encode --> Frame["common::LogFrameWriter (32 KiB CRC32C 物理帧)"]
     Frame --> Reader["common::LogFrameReader"]
     Reader -->|Record| Decode["BatchRecord::decode"]
@@ -79,14 +79,19 @@ pub fn encode_batch_refs(
     buf: &mut Vec<u8>,
 ) -> Result<()>;
 
-pub fn encode_batch_iter<'a, I>(
-    first_seq: SequenceNumber,
-    op_count: usize,
-    ops: I,
-    buf: &mut Vec<u8>,
-) -> Result<()>
-where
-    I: IntoIterator<Item = BatchOpRef<'a>>;
+pub fn encode_batch_header(first_seq: SequenceNumber, op_count: usize) -> Result<[u8; 12]>;
+
+pub fn encode_op_into(op: &BatchOpRef<'_>, buf: &mut Vec<u8>) -> Result<()>;
+
+pub fn checked_u32_len(len: usize, label: &str) -> Result<u32>;
+
+pub fn encode_op_bytes_mut(
+    tag: BatchOpTag,
+    cf_id: u32,
+    a: &[u8],
+    b: Option<&[u8]>,
+    buf: &mut BytesMut,
+) -> Result<(usize, usize, usize, usize)>;
 ```
 
 - **校验不变量**:

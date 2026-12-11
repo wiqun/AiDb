@@ -4,7 +4,7 @@
 
 ## 1. 测试代码位置与运行命令
 
-- **代码位置**: `src/db/tests.rs` 与 `src/db/regression_tests.rs`.
+- **代码位置**: `src/db/tests.rs`, `src/db/regression_tests.rs` 与 `src/db/multicf_regression_tests.rs`.
 - **按需执行命令**:
 
 ```sh
@@ -21,3 +21,4 @@ cargo test db::
 | `[W] `Snapshot` 隔离与双向迭代边界` | 创建 `Snapshot` 后继续写入/删除/覆盖范围, 结合 `iterate_lower_bound` / `iterate_upper_bound` 正反遍历 | 快照严格隔离后续变更; `seek_to_first`/`seek_to_last`/`seek`/`seek_for_prev`/`next`/`prev` 严格遵守上下界 |
 | `[W] 在途迭代器钉住旧 SST` `[Regression]` | 持有旧 `DBIterator` 期间触发 Compaction 与过时文件回收, 遍历后再 `Drop` 迭代器 | 迭代器释放前旧 SST 不被物理删除且可正常遍历; 释放后由 `Drop` 触发延迟补扫回收 |
 | `[W] 保护窗口与删列族延迟回收` `[Regression]` | 开启文件删除保护窗口与执行 `drop_column_family` 安装空视图 | 保护窗口与在途 `SuperVersion` 释放前物理 SST 均不被提前删除, 释放后完成回收 |
+| `[W] `PrefixBloom` 单前缀剪枝与范围墓碑保留` | 配置 `PrefixExtractor` 写入多个前缀 `L0` SST 与跨区间 `RangeTombstone` 后按前缀区间迭代及 `multi_get_pinned_cf` | 无关前缀文件被 `PrefixBloom` 跳过, 范围墓碑遮蔽生效, 零拷贝 `multi_get_pinned_cf` 返回精确结果 |

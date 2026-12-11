@@ -18,6 +18,10 @@ mod write_stall;
 mod write_thread;
 
 #[cfg(test)]
+mod multicf_regression_tests;
+#[cfg(test)]
+mod ops_tests;
+#[cfg(test)]
 mod regression_tests;
 #[cfg(test)]
 mod tests;

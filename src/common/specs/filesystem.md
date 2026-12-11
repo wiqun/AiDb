@@ -31,6 +31,7 @@ pub trait SequentialFile: Send {
 
 pub trait WritableFile: Send {
     fn write_all(&mut self, data: &[u8]) -> Result<()>;
+    fn write_all_vectored(&mut self, slices: &[&[u8]]) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
     fn sync_data(&mut self) -> Result<()>;
     fn sync_all(&mut self) -> Result<()>;
@@ -73,4 +74,4 @@ pub trait FileSystem: Send + Sync {
 - **`PosixFs` 并发读**: `RandomAccessFile::read_exact_at` 基于 `std::os::unix::fs::FileExt::read_at` 实现无游标状态并发 `pread`, 读到 `0` 字节未满 `buf` 时返回 `Error::Io(UnexpectedEof)`.
 - **`PosixFs` 目录独占锁**: `lock_exclusive` 创建或打开 `LOCK` 文件并调用标准库原生非阻塞排他锁 (`std::fs::File::try_lock()`), `TryLockError::WouldBlock` 冲突统一映射为 `Error::Busy`; 返回的 `Box<dyn FileLock>` 在 `Drop` 时自动解锁并关闭句柄.
 - **`PosixFs` 预分配**: `WritableFile::allocate` 在平台不支持 `fallocate` 或空间不足时提供可控降级或透传错误.
-- **`FaultFs` 可观测性**: 提供 `set_rules`, `clear_rules`, `sync_count()`, `write_bytes()` 与 `simulate_crash()` 供白盒测试断言落盘时序与崩溃一致性.
+- **`FaultFs` 可观测性与向量化写语义**: 提供 `set_rules`, `clear_rules`, `sync_count()`, `write_bytes()` 与 `simulate_crash()` 供白盒测试断言落盘时序与崩溃一致性; `FaultWritable::write_all_vectored` 与 `write_all` 保持等价的 `FailAfterBytes` 判定 (`partial_write = false` 原子拒绝不落盘, `partial_write = true` 按剩余配额精确截断后返回 `Error::Io`).

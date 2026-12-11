@@ -145,6 +145,14 @@ impl BlockedBloom2FilterPolicy {
             num_probes: probes,
         }
     }
+
+    /// 按目标假阳性率换算 `bits_per_key` 构造策略 (`0.01` 对应 `10` bits/key).
+    pub fn from_false_positive_rate(fpr: f64) -> Self {
+        let clamped = fpr.clamp(1e-9, 0.5);
+        let ln2_sq = std::f64::consts::LN_2 * std::f64::consts::LN_2;
+        let bits = ((-clamped.ln()) / ln2_sq).round().clamp(2.0, 64.0) as usize;
+        Self::new(bits)
+    }
 }
 
 #[inline]

@@ -4,7 +4,7 @@
 
 ## 1. 测试代码位置与运行命令
 
-- **代码位置**: `src/db/write_stall.rs`, `src/db/write_thread.rs` 底部 `#[cfg(test)] mod tests` 及 `src/db/tests.rs`.
+- **代码位置**: `src/db/write_stall.rs`, `src/db/write_thread_tests.rs`, `src/db/write_perf_tests.rs`, `src/db/tests.rs` 及 `src/db/multicf_regression_tests.rs`.
 - **按需执行命令**:
 
 ```sh
@@ -22,3 +22,6 @@ cargo test db::
 | `[W] `WriteThread` 组提交合并与错误广播` | 多线程并发提交写批, 以及模拟 Leader 执行失败场景 | Leader 合并批按序分配 `SequenceNumber` 并唤醒全部 Follower; Leader 失败时错误准确传播且队列不卡死 |
 | `[W] 独占屏障, 单写直通与并行派发` | 高并发写入期间穿插独占屏障; 测试无竞争直通与多槽位并行写入 | 独占屏障永不被跳过且严格串行于写组之外; 并行派发末位完成者交接后队列持续可用 |
 | `[W] 跨 `ColumnFamily` 原子 `WriteBatch` 与并发写` | 构造跨越多个列族的原子 `WriteBatch` 与多线程并发 `DB` 写入压测 | 跨列族写入要么全部可见要么全不可见, 列族数据严格隔离且无并发丢失 |
+| `[W] 多 CF `WriteStall::Stop` 严厉度不被宽松 CF 掩盖` `[Regression]` | `default` 设低 `L0` 停写阈值, `loose` 设高阈值, 先积累两 CF 文件再向 `loose` 发 `no_slowdown` 写 | 严格 CF 触发 `Stop` 时对同 DB 写入返回 `Error::Busy` |
+| `[W] TLS `WRITE_SLOT_CACHE` 提交后释放 `payload`` `[Regression]` | 通过 `submit_queued_slot` 提交大载荷槽位并检查槽位缓存与外置 `Arc` 引用 | 槽位复用前清空 `payload` 或在共享时分离缓存, 避免滞留批量内存 |
+| `[W] 多 CF Pre-WAL 冻结, 预校验与 `logical_write_bytes` 统计` `[Regression]` | 触发写前超限冻结, 含无效 CF 的多 CF 批以及带 WAL 写批的统计校验 | 写前完成冻结, 无效 CF 整批拒绝无半写入, `logical_write_bytes` 精确等于键值净长 |

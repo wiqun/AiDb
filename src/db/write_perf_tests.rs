@@ -8,7 +8,7 @@ use crate::common::{
     ColumnFamilyOptions, CompressionType, DbOptions, MergeOperator, MergeOutput, ReadOptions,
     Result, WriteOptions,
 };
-use crate::db::{ColumnFamilyDescriptor, DB};
+use crate::db::{ColumnFamilyDescriptor, DB, WriteBatch};
 use crate::manifest::DEFAULT_CF_NAME;
 
 struct AppendMerge;
@@ -413,4 +413,128 @@ fn single_write_after_full_active_mem_rotates_wal_before_appending() {
         reopened.get(&ro, b"after_full").expect("get after reopen"),
         Some(b"must_survive".to_vec())
     );
+}
+
+#[test]
+fn multicf_write_rotates_wal_before_appending_when_active_mem_full() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_opts = DbOptions::for_testing();
+    let mut cf_opts = ColumnFamilyOptions::for_testing();
+    cf_opts.write_buffer_size = 64 * 1024;
+    let db = DB::open_cf(
+        dir.path(),
+        db_opts,
+        vec![
+            ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf_opts.clone()),
+            ColumnFamilyDescriptor::new("sub", cf_opts),
+        ],
+    )
+    .expect("open");
+    let sub = db.cf_handle("sub").expect("sub");
+    let wo = WriteOptions::default();
+
+    db.put_cf(&wo, &sub, b"seed", &[b's'; 64]).expect("seed");
+    let sub_cf = db.inner().cf_registry.get_live(sub.id()).expect("sub cf");
+    let sub_mem = Arc::clone(&sub_cf.super_version.load().active_mem);
+    sub_mem
+        .put(b"fill_sub", &[b'f'; 64 * 1024], 100)
+        .expect("fill sub");
+    db.inner()
+        .next_seq
+        .fetch_max(101, std::sync::atomic::Ordering::Relaxed);
+    db.inner()
+        .committed_seq
+        .fetch_max(100, std::sync::atomic::Ordering::Release);
+
+    let wal_before = db
+        .inner()
+        .wal
+        .lock()
+        .as_ref()
+        .expect("wal")
+        .active_file_number();
+    let wal_before_path = crate::wal::wal_path(dir.path(), wal_before);
+    let wal_before_len = std::fs::metadata(&wal_before_path).expect("meta").len();
+
+    let mut batch = WriteBatch::new();
+    batch.put(b"def_k", b"def_v");
+    batch.put_cf(&sub, b"sub_after_full", b"must_survive");
+    db.write(
+        &WriteOptions {
+            sync: true,
+            ..Default::default()
+        },
+        batch,
+    )
+    .expect("multicf write");
+
+    // 写 WAL 前若已正确预冻结轮转, 新批不得追加进旧 WAL 文件
+    let wal_len_after = std::fs::metadata(&wal_before_path)
+        .expect("meta after")
+        .len();
+    assert_eq!(
+        wal_len_after, wal_before_len,
+        "multicf write must rotate WAL before appending when a target active_mem is full"
+    );
+}
+
+#[test]
+fn multicf_apply_ops_prevalidates_all_cfs_without_partial_uncommitted_state() {
+    let dir = TempDir::new().expect("tempdir");
+    let cf_opts = ColumnFamilyOptions::for_testing();
+    let db = DB::open_cf(
+        dir.path(),
+        DbOptions::for_testing(),
+        vec![
+            ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf_opts.clone()),
+            ColumnFamilyDescriptor::new("sub", cf_opts),
+        ],
+    )
+    .expect("open");
+    let sub = db.cf_handle("sub").expect("sub");
+
+    let sub_cf = db.inner().cf_registry.get_live(sub.id()).expect("sub cf");
+    let _frozen = sub_cf.super_version.load().active_mem.freeze();
+
+    let mut batch = WriteBatch::new();
+    batch.delete_range(b"a", b"z");
+    batch.put_cf(&sub, b"k", b"v");
+    let payload = batch.into_payload();
+
+    let cfs_guard = db.inner().cf_registry.read_cfs();
+    let mut cf_mems = Vec::new();
+    let err = db
+        .inner()
+        .apply_ops_to_cf_mems(1, 2, payload.iter_mem_ops(), &cfs_guard, &mut cf_mems)
+        .expect_err("frozen second CF must reject batch");
+    assert!(matches!(err, crate::common::Error::InvalidState(_)));
+
+    let def_mem = &db
+        .inner()
+        .cf_registry
+        .default_cf()
+        .super_version
+        .load()
+        .active_mem;
+    assert!(def_mem.is_empty());
+    assert!(!def_mem.has_range_tombstones());
+    assert!(def_mem.raw_range_tombstones().is_empty());
+}
+
+#[test]
+fn logical_write_bytes_counts_user_kv_even_when_wal_disabled() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = DB::open(dir.path(), DbOptions::for_testing()).expect("open");
+    let wo_no_wal = WriteOptions {
+        disable_wal: true,
+        ..Default::default()
+    };
+    db.put(&wo_no_wal, b"k123", b"v56789").expect("put");
+    assert_eq!(db.statistics().snapshot().logical_write_bytes, 10);
+
+    let mut batch = WriteBatch::new();
+    batch.put(b"aa", b"bbb");
+    batch.delete(b"cc");
+    db.write(&wo_no_wal, batch).expect("batch");
+    assert_eq!(db.statistics().snapshot().logical_write_bytes, 17);
 }

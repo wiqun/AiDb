@@ -49,7 +49,7 @@ flowchart TD
 1. `SSTableReader::open` 加载 `RangeTombstone` 元数据块时一次性将 `sequence == 0` 归一化为 `global_seqno`; 点查直接调用 `FragmentedRangeTombstones::max_covering_seq(user_key, read_seq)` 计算 `range_del_seq`.
 2. 若存在 `Filter` 块, 优先调用 `filter_policy.key_may_match(user_key, filter)` 检查; 若返回 `false`, 增加 `bloom_useful` 统计并结合 `range_del_seq` 直接返回 `Deleted` 或 `NotFound` (跳过 `IndexBlock` 二分与 `DataBlock` 读取).
 3. 在 `IndexBlock` 零分配二分查找第一个 `separator >= (user_key, read_seq, ValueType::Put)` (`ValueType::Put = K_TYPE_SEEK = 0`); 若越界且无有效 `range_del_seq`, 直接返回 `Ok(SstLookup::NotFound)`.
-4. 读取目标 `DataBlock` 并定位到 `target = (user_key, read_seq, ValueType::Put)`, 通过 `value_bytes()` 零拷贝切分返回值; 若首个匹配点键 `k.user_key == user_key` 且 `k.seq > range_del_seq`:
+4. 读取目标 `DataBlock` 并定位到 `target = (user_key, read_seq, ValueType::Put)`, 直接零拷贝切分 `block.data.slice(...)` 返回值; 若首个匹配点键 `k.user_key == user_key` 且 `k.seq > range_del_seq`:
    - `Put` -> `Found(val)`; `Delete` -> `Deleted`; `Merge` -> 继续沿 `IndexBlock` / `DataBlock` 收集当前表内连续 `MergeOperand` 直到基底 `Put`, 截断删除/`RangeTombstone` 或表尾.
    - 若点键不存在或 `k.seq < range_del_seq`, 若 `range_del_seq.is_some()` 返回 `Deleted`, 否则 `NotFound` (若经过了 Bloom 放行则计入 `bloom_false_positive`).
 

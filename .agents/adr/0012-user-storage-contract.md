@@ -8,7 +8,7 @@ superseded_by: 0015-blackbox-db-bench-and-python-orchestrator
 reason:
 ---
 
-# ADR-0001: 引擎无关双层用户存储契约与 RocksDB 黄金标尺
+# ADR-0012: 引擎无关双层用户存储契约与 RocksDB 黄金标尺
 
 ## 1. 问题与背景
 

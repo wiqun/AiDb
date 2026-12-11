@@ -4,7 +4,7 @@
 
 ## 1. 测试代码位置与运行命令
 
-- **代码位置**: `src/db/tests.rs`, `src/db/regression_tests.rs` 与 `src/db/checkpoint_ingest.rs`.
+- **代码位置**: `src/db/tests.rs`, `src/db/ops_tests.rs`, `src/db/regression_tests.rs`, `src/db/multicf_regression_tests.rs`, `src/db/file_lifecycle.rs` 及 `src/db/checkpoint_ingest.rs`.
 - **按需执行命令**:
 
 ```sh
@@ -23,7 +23,7 @@ cargo test db::
 | `[W] 动态列族管理, `Checkpoint` 与外部 SST 导入` | 动态创建/删除 CF 重启, 持续写入后创建 `Checkpoint`, 使用 `SstFileWriter` 导入外部 SST | 列族恢复准确; `Checkpoint` 独立打开保留快照数据; 导入 SST 的 `global_seqno` 覆盖顺序正确 |
 | `[W] 后台 Flush 期间 `Drop` 死锁` `[Regression]` | 后台 Flush 进行中并发执行 `drop(db)` | 在超时阈值内无 AB-BA 死锁正常退出 |
 | `[W] 过滤删除键重启复活` `[Regression]` | 单 CF 与多 CF 场景下 `CompactionFilter` 移除键后关闭重开 | WAL 轮转与已刷盘序列号水位双保险阻止已删键复活 |
-| `[W] 并发 Flush 与压实乱序` `[Regression]` | 多线程并发写 + `flush_cf` + `compact_range_cf` | 单 CF 最老优先串行 Flush 与等待机制保证键值不乱序, 已删键不复活 |
+| `[W] 并发 Flush 与压实乱序及输出区间互斥` `[Regression]` | 多线程并发写 + `flush_cf` + `compact_range_cf`, 以及同输出层重叠区间抢占测试 | 锁内挑选手动压实与 `L1+` 输出区间互斥阻止并发 `TrivialMove` 引发 `L1` 重叠与键乱序 |
 | `[W] 崩溃残留高编号 WAL 文件号回卷` `[Regression]` | 目录存在高编号残留 WAL 时执行 `DB::open` 并继续写入轮转 | 启动阶段推进 `next_file_number` 越过历史最大 WAL 编号, 不覆盖旧文件 |
 | `[W] 在途读视图与保护窗口延迟回收` `[Regression]` | 持有 `DBIterator` 或文件删除保护窗口期间触发 Compaction / `drop_column_family` | 引用释放前旧 SST 不被提前删除, 释放后完成补扫回收 |
 | `[W] `CompactionRemovalListener` 长键透传不截断` `[Regression]` | 写入 `7B`, `8B` 与 `17B` 被过滤移除的键并执行压实 | 回调列表精确保留完整原始 `UserKey`, 无 8B 误截断 |

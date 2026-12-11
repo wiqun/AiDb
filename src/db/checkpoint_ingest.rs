@@ -161,10 +161,8 @@ pub(crate) fn ingest_external_files(
     }
 
     // 4. 经 WriteThread 独占屏障串行分配唯一 global_seqno 并原子提交 VersionEdit
-    let mut assigned_seq = 0u64;
     let res = inner.write_thread.run_exclusive(|| {
         let seq = inner.next_seq.fetch_add(1, Ordering::Relaxed);
-        assigned_seq = seq;
 
         let mut edit = VersionEdit {
             last_sequence: Some(seq),
@@ -216,7 +214,6 @@ pub(crate) fn ingest_external_files(
             let _ = inner.fs.remove_file(src_path);
         }
     }
-    let _ = assigned_seq;
     Ok(())
 }
 

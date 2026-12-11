@@ -11,98 +11,13 @@ use parking_lot::RwLock;
 use rustc_hash::FxHasher;
 
 use crate::cache::lru_arena::{LruArena, LruList};
-use crate::common::{Error, Result, Statistics};
+use crate::common::{Result, Statistics};
+
+pub use crate::cache::block_cache_types::{BlockCacheConfig, BlockPriority, CacheKey, CacheStats};
 
 const LIST_HIGH: usize = 0;
 const LIST_HOT: usize = 1;
 const LIST_COLD: usize = 2;
-
-/// `BlockCache` 查找键.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CacheKey {
-    pub namespace_id: u64,
-    pub file_number: u64,
-    pub block_offset: u64,
-}
-
-/// 缓存块优先级.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockPriority {
-    /// Index / Filter / RangeDel 等高频结构化元块.
-    High,
-    /// 普通 Data Block.
-    Data,
-}
-
-/// `BlockCache` 配置.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BlockCacheConfig {
-    pub capacity: usize,
-    pub num_shards: usize,
-    pub high_pri_pool_ratio: f64,
-    pub hot_data_ratio: f64,
-}
-
-impl Default for BlockCacheConfig {
-    fn default() -> Self {
-        Self {
-            capacity: 64 * 1024 * 1024,
-            num_shards: 64,
-            high_pri_pool_ratio: 0.25,
-            hot_data_ratio: 0.50,
-        }
-    }
-}
-
-impl BlockCacheConfig {
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            capacity,
-            ..Self::default()
-        }
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        if self.num_shards == 0 || !self.num_shards.is_power_of_two() {
-            return Err(Error::InvalidArgument(
-                "num_shards must be a non-zero power of two".into(),
-            ));
-        }
-        let hp = self.high_pri_pool_ratio;
-        if hp.is_nan() || !(0.0..1.0).contains(&hp) {
-            return Err(Error::InvalidArgument(
-                "high_pri_pool_ratio must be in [0.0, 1.0)".into(),
-            ));
-        }
-        let hot = self.hot_data_ratio;
-        if hot.is_nan() || !(0.0..=1.0).contains(&hot) {
-            return Err(Error::InvalidArgument(
-                "hot_data_ratio must be in [0.0, 1.0]".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// 缓存统计快照.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CacheStats {
-    pub lookups: u64,
-    pub hits: u64,
-    pub misses: u64,
-    pub insertions: u64,
-    pub evictions: u64,
-}
-
-impl CacheStats {
-    pub fn hit_rate(&self) -> f64 {
-        if self.lookups == 0 {
-            0.0
-        } else {
-            self.hits as f64 / self.lookups as f64
-        }
-    }
-}
 
 struct CacheEntry {
     value: Bytes,
@@ -146,7 +61,6 @@ struct ShardInner {
     arena: LruArena<CacheKey, CacheEntry>,
     lists: [LruList; 3],
     shard_cap: usize,
-    high_pri_budget: usize,
     hot_budget: usize,
     total_bytes: usize,
     high_pri_bytes: usize,
@@ -162,12 +76,24 @@ impl ShardInner {
             arena: LruArena::new(),
             lists: [LruList::default(); 3],
             shard_cap,
-            high_pri_budget,
             hot_budget,
             total_bytes: 0,
             high_pri_bytes: 0,
             hot_bytes: 0,
         }
+    }
+
+    fn peek_raw_readonly(&self, key: &CacheKey) -> Option<Bytes> {
+        let idx = self.arena.get_index(key)?;
+        let list_id = self.arena.list_id_of(idx)?;
+        if list_id == LIST_COLD {
+            return None;
+        }
+        let entry = self.arena.get(idx)?;
+        if !entry.accessed.load(Ordering::Relaxed) {
+            entry.accessed.store(true, Ordering::Relaxed);
+        }
+        Some(entry.value.clone())
     }
 
     fn peek_parsed_readonly(&self, key: &CacheKey) -> ReadProbe {
@@ -394,7 +320,6 @@ impl ShardInner {
                 evicted += 1;
             }
         }
-        let _ = self.high_pri_budget;
         evicted
     }
 
@@ -568,11 +493,12 @@ impl BlockCache {
         priority: BlockPriority,
         f: impl FnOnce(&T) -> R,
     ) -> std::result::Result<R, Option<Bytes>> {
-        if self.capacity == 0 {
-            return Err(None);
-        }
         let shard = &self.shards[self.shard_index(key)];
         shard.lookups.fetch_add(1, Ordering::Relaxed);
+        if self.capacity == 0 {
+            self.record_outcome(shard, priority, false);
+            return Err(None);
+        }
         {
             let guard = shard.inner.read();
             let Some(idx) = guard.arena.get_index(key) else {
@@ -740,7 +666,7 @@ impl BlockCache {
             self.record_outcome(shard, priority, false);
             return None;
         }
-        if !pin && let ReadProbe::HitRaw(val) = shard.inner.read().peek_parsed_readonly(key) {
+        if !pin && let Some(val) = shard.inner.read().peek_raw_readonly(key) {
             self.record_outcome(shard, priority, true);
             return Some(val);
         }

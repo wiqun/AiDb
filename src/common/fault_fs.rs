@@ -178,25 +178,7 @@ struct FaultWritable {
 
 impl WritableFile for FaultWritable {
     fn write_all(&mut self, data: &[u8]) -> Result<()> {
-        let limit_info = {
-            let guard = self.state.lock();
-            let used = guard.written_bytes.get(&self.path).copied().unwrap_or(0);
-            guard.rules.iter().find_map(|r| match r {
-                FaultRule::FailAfterBytes {
-                    path_prefix,
-                    limit_bytes,
-                    partial_write,
-                } if self.path.starts_with(path_prefix)
-                    && used + data.len() as u64 > *limit_bytes =>
-                {
-                    let rem = limit_bytes.saturating_sub(used) as usize;
-                    Some((rem, *partial_write))
-                }
-                _ => None,
-            })
-        };
-
-        if let Some((rem, partial_write)) = limit_info {
+        if let Some((rem, partial_write)) = self.find_fail_after_bytes(data.len() as u64) {
             if partial_write && rem > 0 {
                 self.inner.write_all(&data[..rem])?;
                 self.record_write(rem as u64);
@@ -206,6 +188,29 @@ impl WritableFile for FaultWritable {
 
         self.inner.write_all(data)?;
         self.record_write(data.len() as u64);
+        Ok(())
+    }
+
+    fn write_all_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> Result<()> {
+        let total_len: u64 = bufs.iter().map(|b| b.len() as u64).sum();
+        if let Some((rem, partial_write)) = self.find_fail_after_bytes(total_len) {
+            if partial_write && rem > 0 {
+                let mut left = rem;
+                for slice in bufs {
+                    if left == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(left);
+                    self.inner.write_all(&slice[..take])?;
+                    left -= take;
+                }
+                self.record_write(rem as u64);
+            }
+            return Err(Error::Io(std::io::Error::other("injected ENOSPC")));
+        }
+
+        self.inner.write_all_vectored(bufs)?;
+        self.record_write(total_len);
         Ok(())
     }
 
@@ -253,6 +258,22 @@ impl WritableFile for FaultWritable {
 }
 
 impl FaultWritable {
+    fn find_fail_after_bytes(&self, write_len: u64) -> Option<(usize, bool)> {
+        let guard = self.state.lock();
+        let used = guard.written_bytes.get(&self.path).copied().unwrap_or(0);
+        guard.rules.iter().find_map(|r| match r {
+            FaultRule::FailAfterBytes {
+                path_prefix,
+                limit_bytes,
+                partial_write,
+            } if self.path.starts_with(path_prefix) && used + write_len > *limit_bytes => {
+                let rem = limit_bytes.saturating_sub(used) as usize;
+                Some((rem, *partial_write))
+            }
+            _ => None,
+        })
+    }
+
     fn record_write(&mut self, len: u64) {
         self.current_len += len;
         let mut guard = self.state.lock();
@@ -453,5 +474,59 @@ mod tests {
         }]);
         let mut wf2 = fault.open_append(&file_path).unwrap();
         assert!(matches!(wf2.sync_all(), Err(Error::Io(_))));
+    }
+
+    #[test]
+    fn fault_fs_write_all_vectored_enforces_atomic_and_partial_enospc() {
+        let dir = tempfile::tempdir().unwrap();
+        let fault = FaultFs::new(Arc::new(PosixFs::new()));
+        let p_atomic = dir.path().join("atomic.dat");
+        fault.set_rules(vec![FaultRule::FailAfterBytes {
+            path_prefix: p_atomic.clone(),
+            limit_bytes: 10,
+            partial_write: false,
+        }]);
+
+        let mut wf = fault.create_writable(&p_atomic).unwrap();
+        let err = wf
+            .write_all_vectored(&[
+                std::io::IoSlice::new(b"aaaaaa"),
+                std::io::IoSlice::new(b"bbbbbb"),
+                std::io::IoSlice::new(b"cccccc"),
+            ])
+            .unwrap_err();
+        assert!(matches!(err, Error::Io(_)));
+        drop(wf);
+        assert_eq!(fault.metadata_len(&p_atomic).unwrap(), 0);
+
+        let p_partial = dir.path().join("partial.dat");
+        fault.set_rules(vec![FaultRule::FailAfterBytes {
+            path_prefix: p_partial.clone(),
+            limit_bytes: 10,
+            partial_write: true,
+        }]);
+        let mut wf2 = fault.create_writable(&p_partial).unwrap();
+        let err2 = wf2
+            .write_all_vectored(&[
+                std::io::IoSlice::new(b"aaaaaa"),
+                std::io::IoSlice::new(b"bbbbbb"),
+                std::io::IoSlice::new(b"cccccc"),
+            ])
+            .unwrap_err();
+        assert!(matches!(err2, Error::Io(_)));
+        drop(wf2);
+        assert_eq!(fault.metadata_len(&p_partial).unwrap(), 10);
+        assert_eq!(std::fs::read(&p_partial).unwrap(), b"aaaaaabbbb");
+
+        fault.clear_rules();
+        let p_ok = dir.path().join("ok.dat");
+        let mut wf3 = fault.create_writable(&p_ok).unwrap();
+        wf3.write_all_vectored(&[
+            std::io::IoSlice::new(b"hello "),
+            std::io::IoSlice::new(b"vectored"),
+        ])
+        .unwrap();
+        drop(wf3);
+        assert_eq!(std::fs::read(&p_ok).unwrap(), b"hello vectored");
     }
 }

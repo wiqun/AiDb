@@ -3,6 +3,7 @@
 本目录提供纯 Python 六阶段可插拔性能编排器 (`Preflight -> Seed -> Warmup -> Measure -> Report -> Cleanup`), 驱动仓内 `bench/db_bench/` (`[[example]]`, 对标 RocksDB 官方 `db_bench` CLI 参数与工作负载) 或外部对照二进制 (如 `aiops/databases/rocksdb/`).
 
 - **报告约定**: 每次运行输出至本地 `.gitignore` 忽略目录 `.agents/tests/benchmark/reports/<timestamp>-<label>.md` 与 `reports/raw/<timestamp>-<label>.json`, 支持任意多份 JSON 横向 `compare`.
+- **关联决策**: [ADR-0015](../../adr/0015-blackbox-db-bench-and-python-orchestrator.md) (黑盒回归与 `db_bench` + Python 六阶段编排).
 
 ## 1. 公平对齐与差异披露
 
@@ -43,3 +44,9 @@ uv run --project .agents/tests/benchmark python .agents/tests/benchmark/cli.py c
 | `[PB] 高墓碑密度扫描` | `tombstonescan` | 80% 删键/范围墓碑后的多轮全扫 |
 | `[PB] 热点 Merge 累加` | `hotmerge` | 64 热点键 8 线程 `MergeOperator` 盲写 |
 | `[PB] 外部 SST 零重写导入` | `bulkingest` | `SstFileWriter` + `ingest_external_file` 导入 |
+
+## 4. `raw/*.json` 结构速查与热路径采样
+
+- **顶层字段**: `engine`, `profile`, `label`, `timestamp`, `environment`, `alignment_notes`, `scenarios[]`.
+- **单场景字段 (`scenarios[i]`)**: `id`, `metrics` (`ops_per_sec`, `latency_us.{p50,p99,p999}`, `write_amplification`, `space_amplification`, `cache_hit_rate`), `stats_snapshot` (`wal_written_bytes`, `flush_written_bytes`, `compaction_written_bytes`, `flush_count`, `compaction_count`, `disk_bytes`).
+- **热点采样**: 优化读写热路径前优先用 `samply` / `perf record` / `xctrace` 采样 `target/release/examples/db_bench` 并配合 `--scenario <id>` 做单场景紧反馈环.

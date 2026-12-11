@@ -23,6 +23,6 @@
 
 ## 4. 关联决策与详细契约导航
 
-- 关联决策: [ADR-0007](../../.agents/adr/0007-compaction-merge-and-write-stall.md), [ADR-0008](../../.agents/adr/0008-sst-reader-cache-and-deferred-file-gc.md).
+- 关联决策: [归并过滤 ADR-0007](../../.agents/adr/0007-compaction-merge-and-write-stall.md), [Reader 缓存 ADR-0008](../../.agents/adr/0008-sst-reader-cache-and-deferred-file-gc.md), [堆归并零拷贝 ADR-0017](../../.agents/adr/0017-direct-superversion-readers-and-zero-copy-iter.md).
 - 多信号挑选与子任务切分规约: [specs/picker-and-scheduling.md](./specs/picker-and-scheduling.md) | 对应组件白盒: [specs/picker-and-scheduling-test.md](./specs/picker-and-scheduling-test.md)
 - 归并执行, 合并算子与过滤规约: [specs/job-merge-and-filter.md](./specs/job-merge-and-filter.md) | 对应组件白盒: [specs/job-merge-and-filter-test.md](./specs/job-merge-and-filter-test.md)
