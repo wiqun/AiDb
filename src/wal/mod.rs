@@ -8,5 +8,8 @@ pub use manager::{
     AppendOutcome, WALManager, WalConfig, WalFileMeta, WalMetricsHandle, parse_wal_filename,
     scan_wal_files, wal_path,
 };
-pub use record::{BatchOp, BatchOpRef, BatchOpTag, BatchRecord, encode_batch_refs};
+pub use record::{
+    BatchOp, BatchOpRef, BatchOpTag, BatchRecord, encode_batch_header, encode_batch_refs,
+    encode_op_bytes_mut, encode_op_into,
+};
 pub use recovery::{RecoveredBatch, RecoveryReport, WalRecoveryIter};

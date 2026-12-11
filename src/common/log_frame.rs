@@ -1,5 +1,7 @@
 //! `32 KiB` 分块物理帧 (`LogRecord`) 编解码器, 供 `wal` 与 `manifest` 复用.
 
+use std::io::IoSlice;
+
 use crate::common::codec::{crc32c, mask_crc, unmask_crc};
 use crate::common::error::{Error, Result};
 use crate::common::fs::{SequentialFile, WritableFile};
@@ -49,6 +51,14 @@ pub enum ReadFrameOutcome {
 /// 物理帧输出汇抽象, 零适配连接 `WritableFile` 与内存缓冲.
 pub trait LogSink {
     fn write_all(&mut self, data: &[u8]) -> Result<()>;
+    fn write_all_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<()> {
+        for b in bufs {
+            if !b.is_empty() {
+                self.write_all(b)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl LogSink for Vec<u8> {
@@ -69,11 +79,19 @@ impl LogSink for Box<dyn WritableFile> {
     fn write_all(&mut self, data: &[u8]) -> Result<()> {
         WritableFile::write_all(self.as_mut(), data)
     }
+
+    fn write_all_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<()> {
+        WritableFile::write_all_vectored(self.as_mut(), bufs)
+    }
 }
 
 impl LogSink for &mut dyn WritableFile {
     fn write_all(&mut self, data: &[u8]) -> Result<()> {
         WritableFile::write_all(*self, data)
+    }
+
+    fn write_all_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<()> {
+        WritableFile::write_all_vectored(*self, bufs)
     }
 }
 
@@ -233,6 +251,149 @@ impl<W: LogSink> LogFrameWriter<W> {
             return Ok(written);
         }
         self.add_record(&buf_with_header[LOG_HEADER_SIZE..])
+    }
+
+    /// 零拷贝写出多段拼接逻辑记录: 小帧栈合并, 大帧或跨块自动分片并经 `write_all_vectored` 一次提交.
+    pub fn add_record_slices(&mut self, slices: &[&[u8]]) -> Result<usize> {
+        let total_len: usize = slices.iter().map(|s| s.len()).sum();
+        let leftover = LOG_BLOCK_SIZE - self.block_offset;
+        if leftover >= LOG_HEADER_SIZE && total_len <= leftover - LOG_HEADER_SIZE {
+            return self.emit_single_full_slices(slices, total_len);
+        }
+        self.emit_fragmented_slices(slices, total_len)
+    }
+
+    fn emit_single_full_slices(&mut self, slices: &[&[u8]], total_len: usize) -> Result<usize> {
+        const STACK_BUF_SIZE: usize = 4096;
+        let len_u16 = u16::try_from(total_len)
+            .map_err(|_| Error::InvalidArgument("log fragment exceeds u16::MAX".into()))?;
+        let written = LOG_HEADER_SIZE + total_len;
+        if written <= STACK_BUF_SIZE {
+            let mut buf = [0u8; STACK_BUF_SIZE];
+            buf[4..6].copy_from_slice(&len_u16.to_le_bytes());
+            buf[6] = RecordType::Full as u8;
+            let mut pos = LOG_HEADER_SIZE;
+            for s in slices {
+                buf[pos..pos + s.len()].copy_from_slice(s);
+                pos += s.len();
+            }
+            let crc = mask_crc(crc32c(&buf[6..written]));
+            buf[..4].copy_from_slice(&crc.to_le_bytes());
+            self.sink.write_all(&buf[..written])?;
+        } else {
+            let mut crc = crc32c(&[RecordType::Full as u8]);
+            for s in slices {
+                crc = crc32c::crc32c_append(crc, s);
+            }
+            let mut hdr = [0u8; LOG_HEADER_SIZE];
+            hdr[..4].copy_from_slice(&mask_crc(crc).to_le_bytes());
+            hdr[4..6].copy_from_slice(&len_u16.to_le_bytes());
+            hdr[6] = RecordType::Full as u8;
+            let mut iov = Vec::with_capacity(slices.len() + 1);
+            iov.push(IoSlice::new(&hdr));
+            for s in slices {
+                if !s.is_empty() {
+                    iov.push(IoSlice::new(s));
+                }
+            }
+            self.sink.write_all_vectored(&iov)?;
+        }
+        self.block_offset += written;
+        self.total_written += written as u64;
+        Ok(written)
+    }
+
+    fn emit_fragmented_slices(&mut self, slices: &[&[u8]], total_len: usize) -> Result<usize> {
+        static ZERO_PAD: [u8; LOG_HEADER_SIZE] = [0u8; LOG_HEADER_SIZE];
+        let mut hdrs: Vec<[u8; LOG_HEADER_SIZE]> = Vec::new();
+        // (is_hdr_idx, pad_len, slice_idx, start, end)
+        #[derive(Clone, Copy)]
+        enum Seg {
+            Hdr(usize),
+            Pad(usize),
+            Data(usize, usize, usize),
+        }
+        let mut segs: Vec<Seg> = Vec::with_capacity(slices.len() + 4);
+        let mut cur_offset = self.block_offset;
+        let mut remaining = total_len;
+        let mut s_idx = 0usize;
+        let mut s_off = 0usize;
+        let mut is_first = true;
+        let mut total_disk_bytes = 0usize;
+
+        loop {
+            let cur_leftover = LOG_BLOCK_SIZE - cur_offset;
+            if cur_leftover < LOG_HEADER_SIZE {
+                if cur_leftover > 0 {
+                    segs.push(Seg::Pad(cur_leftover));
+                    total_disk_bytes += cur_leftover;
+                }
+                cur_offset = 0;
+            }
+            let avail = LOG_BLOCK_SIZE - cur_offset - LOG_HEADER_SIZE;
+            let frag_len = remaining.min(avail);
+            let is_end = frag_len == remaining;
+            let rec_type = match (is_first, is_end) {
+                (true, true) => RecordType::Full,
+                (true, false) => RecordType::First,
+                (false, true) => RecordType::Last,
+                (false, false) => RecordType::Middle,
+            };
+            let len_u16 = u16::try_from(frag_len)
+                .map_err(|_| Error::InvalidArgument("log fragment exceeds u16::MAX".into()))?;
+            let hdr_idx = hdrs.len();
+            hdrs.push([0u8; LOG_HEADER_SIZE]);
+            segs.push(Seg::Hdr(hdr_idx));
+
+            let mut crc = crc32c(&[rec_type as u8]);
+            let mut left_in_frag = frag_len;
+            while left_in_frag > 0 {
+                let cur_slice = slices[s_idx];
+                let avail_in_slice = cur_slice.len() - s_off;
+                if avail_in_slice == 0 {
+                    s_idx += 1;
+                    s_off = 0;
+                    continue;
+                }
+                let take = left_in_frag.min(avail_in_slice);
+                let end = s_off + take;
+                crc = crc32c::crc32c_append(crc, &cur_slice[s_off..end]);
+                segs.push(Seg::Data(s_idx, s_off, end));
+                s_off = end;
+                left_in_frag -= take;
+                if s_off == cur_slice.len() {
+                    s_idx += 1;
+                    s_off = 0;
+                }
+            }
+
+            let hdr = &mut hdrs[hdr_idx];
+            hdr[..4].copy_from_slice(&mask_crc(crc).to_le_bytes());
+            hdr[4..6].copy_from_slice(&len_u16.to_le_bytes());
+            hdr[6] = rec_type as u8;
+
+            let phys = LOG_HEADER_SIZE + frag_len;
+            total_disk_bytes += phys;
+            cur_offset += phys;
+            remaining -= frag_len;
+            is_first = false;
+            if remaining == 0 {
+                break;
+            }
+        }
+
+        let iov: Vec<IoSlice<'_>> = segs
+            .iter()
+            .map(|seg| match *seg {
+                Seg::Hdr(i) => IoSlice::new(&hdrs[i]),
+                Seg::Pad(n) => IoSlice::new(&ZERO_PAD[..n]),
+                Seg::Data(si, st, en) => IoSlice::new(&slices[si][st..en]),
+            })
+            .collect();
+        self.sink.write_all_vectored(&iov)?;
+        self.block_offset = cur_offset;
+        self.total_written += total_disk_bytes as u64;
+        Ok(total_disk_bytes)
     }
 
     fn emit_physical_record(&mut self, rec_type: RecordType, data: &[u8]) -> Result<()> {
@@ -500,210 +661,5 @@ impl<R: LogSource> LogFrameReader<R> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip_empty_multi_block_and_trailer_padding() {
-        let mut buf = Vec::new();
-        let mut writer = LogFrameWriter::new(&mut buf);
-
-        // 写到接近 32 KiB 末尾, 触发 1..6B 补零对齐
-        let near_end = vec![0xAB; LOG_BLOCK_SIZE - LOG_HEADER_SIZE - 4];
-        let large = vec![0xCD; LOG_BLOCK_SIZE * 2 + 500];
-        writer.add_record(b"").unwrap();
-        writer.add_record(&near_end).unwrap();
-        writer.add_record(b"after-pad").unwrap();
-        writer.add_record(&large).unwrap();
-
-        let mut reader = LogFrameReader::new(buf.as_slice());
-        assert_eq!(
-            reader.read_record().unwrap(),
-            ReadFrameOutcome::Record(vec![])
-        );
-        assert_eq!(
-            reader.read_record().unwrap(),
-            ReadFrameOutcome::Record(near_end)
-        );
-        assert_eq!(
-            reader.read_record().unwrap(),
-            ReadFrameOutcome::Record(b"after-pad".to_vec())
-        );
-        assert_eq!(
-            reader.read_record().unwrap(),
-            ReadFrameOutcome::Record(large)
-        );
-        assert_eq!(reader.read_record().unwrap(), ReadFrameOutcome::Eof);
-    }
-
-    #[test]
-    fn truncated_tail_and_preallocated_zero_tail() {
-        let mut buf = Vec::new();
-        let mut writer = LogFrameWriter::new(&mut buf);
-        writer.add_record(b"first-valid").unwrap();
-        let valid_end = writer.total_bytes_written();
-        writer
-            .add_record(&vec![0x11; LOG_BLOCK_SIZE + 100])
-            .unwrap();
-
-        // 1. 截断到第二个记录的 First 分片末尾 (未闭合)
-        let partial = &buf[..LOG_BLOCK_SIZE];
-        let mut r1 = LogFrameReader::new(partial);
-        assert_eq!(
-            r1.read_record().unwrap(),
-            ReadFrameOutcome::Record(b"first-valid".to_vec())
-        );
-        assert_eq!(
-            r1.read_record().unwrap(),
-            ReadFrameOutcome::TruncatedTail {
-                valid_offset: valid_end
-            }
-        );
-
-        // 2. 预分配零尾
-        let mut zero_tailed = buf[..valid_end as usize].to_vec();
-        zero_tailed.extend_from_slice(&vec![0u8; 4096]);
-        let mut r2 = LogFrameReader::new(zero_tailed.as_slice());
-        assert_eq!(
-            r2.read_record().unwrap(),
-            ReadFrameOutcome::Record(b"first-valid".to_vec())
-        );
-        assert_eq!(
-            r2.read_record().unwrap(),
-            ReadFrameOutcome::TruncatedTail {
-                valid_offset: valid_end
-            }
-        );
-    }
-
-    #[test]
-    fn mid_file_corruption_and_bad_fragment_order_rejected() {
-        let mut buf = Vec::new();
-        let mut writer = LogFrameWriter::new(&mut buf);
-        writer.add_record(b"record-1").unwrap();
-        writer.add_record(b"record-2").unwrap();
-
-        // 翻转第一条记录载荷比特
-        let mut flipped = buf.clone();
-        flipped[LOG_HEADER_SIZE] ^= 0x01;
-        let mut r1 = LogFrameReader::new(flipped.as_slice());
-        assert!(matches!(r1.read_record(), Err(Error::Corruption(_))));
-
-        // 伪造孤立 Middle 分片
-        let mut bad_order = Vec::new();
-        let payload = b"orphan";
-        let crc = mask_crc(crc32c::crc32c_append(
-            crc32c(&[RecordType::Middle as u8]),
-            payload,
-        ));
-        bad_order.extend_from_slice(&crc.to_le_bytes());
-        bad_order.extend_from_slice(&(payload.len() as u16).to_le_bytes());
-        bad_order.push(RecordType::Middle as u8);
-        bad_order.extend_from_slice(payload);
-
-        let mut r2 = LogFrameReader::new(bad_order.as_slice());
-        assert!(matches!(r2.read_record(), Err(Error::Corruption(_))));
-    }
-
-    #[test]
-    fn add_record_in_place_matches_add_record_byte_for_byte() {
-        let payloads = [
-            vec![],
-            b"short-wal-batch".to_vec(),
-            vec![0x5A; LOG_BLOCK_SIZE - LOG_HEADER_SIZE - 16],
-            b"cross-block-boundary-payload".to_vec(),
-            vec![0x7E; LOG_BLOCK_SIZE * 2 + 123],
-        ];
-
-        let mut expected_buf = Vec::new();
-        let mut expected_writer = LogFrameWriter::new(&mut expected_buf);
-        for p in &payloads {
-            expected_writer.add_record(p).expect("add_record");
-        }
-
-        let mut actual_buf = Vec::new();
-        let mut actual_writer = LogFrameWriter::new(&mut actual_buf);
-        for p in &payloads {
-            let mut framed = vec![0u8; LOG_HEADER_SIZE + p.len()];
-            framed[LOG_HEADER_SIZE..].copy_from_slice(p);
-            actual_writer
-                .add_record_in_place(&mut framed)
-                .expect("add_record_in_place");
-        }
-
-        assert_eq!(actual_buf, expected_buf);
-        let mut reader = LogFrameReader::new(actual_buf.as_slice());
-        for p in &payloads {
-            assert_eq!(
-                reader.read_record().expect("read"),
-                ReadFrameOutcome::Record(p.clone())
-            );
-        }
-        assert_eq!(reader.read_record().expect("eof"), ReadFrameOutcome::Eof);
-    }
-
-    #[test]
-    fn add_record_across_32k_boundary_issues_single_write_and_roundtrips() {
-        struct CountingSink {
-            buf: Vec<u8>,
-            writes: usize,
-        }
-        impl LogSink for CountingSink {
-            fn write_all(&mut self, data: &[u8]) -> Result<()> {
-                self.writes += 1;
-                self.buf.extend_from_slice(data);
-                Ok(())
-            }
-        }
-
-        // 1. 剩余 < 7B 触发零填充并跨块写入 (LOG_BLOCK_SIZE - 5)
-        let sink = CountingSink {
-            buf: vec![0u8; LOG_BLOCK_SIZE - 5],
-            writes: 0,
-        };
-        let mut writer = LogFrameWriter::with_offset(sink, (LOG_BLOCK_SIZE - 5) as u64);
-        writer.add_record(b"after-zero-pad").expect("zero pad");
-        assert_eq!(writer.inner().writes, 1);
-
-        // 2. 剩余 ~100B 触发 First + Last 跨块分片与 > 64 KiB 记录 First + Middle + Last
-        let sink2 = CountingSink {
-            buf: vec![0u8; LOG_BLOCK_SIZE - 100],
-            writes: 0,
-        };
-        let mut writer2 = LogFrameWriter::with_offset(sink2, (LOG_BLOCK_SIZE - 100) as u64);
-        let cross_payload = vec![0xA5u8; 300];
-        writer2.add_record(&cross_payload).expect("first+last");
-        assert_eq!(writer2.inner().writes, 1);
-
-        let big_payload = vec![0x3Cu8; LOG_BLOCK_SIZE * 2 + 500];
-        writer2.add_record(&big_payload).expect("first+middle+last");
-        assert_eq!(writer2.inner().writes, 2);
-
-        // 3. 完整块校验 LogFrameReader 无损还原
-        let mut full_buf = Vec::new();
-        let mut fw = LogFrameWriter::new(&mut full_buf);
-        let filler = vec![0x11u8; LOG_BLOCK_SIZE - 100 - LOG_HEADER_SIZE];
-        fw.add_record(&filler).expect("filler");
-        let cs = CountingSink {
-            buf: full_buf,
-            writes: 0,
-        };
-        let mut fw2 = LogFrameWriter::with_offset(cs, (LOG_BLOCK_SIZE - 100) as u64);
-        fw2.add_record(&cross_payload).expect("cross");
-        fw2.add_record(&big_payload).expect("big");
-        assert_eq!(fw2.inner().writes, 2);
-
-        let cs_done = fw2.into_inner();
-        let mut rd = LogFrameReader::new(cs_done.buf.as_slice());
-        assert_eq!(rd.read_record().unwrap(), ReadFrameOutcome::Record(filler));
-        assert_eq!(
-            rd.read_record().unwrap(),
-            ReadFrameOutcome::Record(cross_payload)
-        );
-        assert_eq!(
-            rd.read_record().unwrap(),
-            ReadFrameOutcome::Record(big_payload)
-        );
-        assert_eq!(rd.read_record().unwrap(), ReadFrameOutcome::Eof);
-    }
-}
+#[path = "log_frame_tests.rs"]
+mod tests;

@@ -358,7 +358,11 @@ impl DB {
             )
         });
         match res {
-            Ok(inner_res) => inner_res,
+            Ok(Ok(())) => {
+                self.inner.maybe_freeze_when_idle(opts.sync)?;
+                Ok(())
+            }
+            Ok(Err(err)) => Err(err),
             Err(_) => Err(Error::InvalidState(
                 "thread-local write slot cache access error".into(),
             )),
