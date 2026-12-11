@@ -13,9 +13,11 @@ mod options;
 mod snapshot;
 pub(crate) mod super_version;
 mod write_batch;
-mod write_group;
+mod write_batch_apply;
+mod write_pipeline;
 mod write_stall;
 mod write_thread;
+mod write_waiter;
 
 #[cfg(test)]
 mod multicf_regression_tests;

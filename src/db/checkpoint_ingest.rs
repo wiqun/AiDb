@@ -160,8 +160,8 @@ pub(crate) fn ingest_external_files(
         prepared.push((fnum, dst_path, Arc::new(meta)));
     }
 
-    // 4. 经 WriteThread 独占屏障串行分配唯一 global_seqno 并原子提交 VersionEdit
-    let res = inner.write_thread.run_exclusive(|| {
+    // 4. 经 WritePipeline 独占屏障串行分配唯一 global_seqno 并原子提交 VersionEdit
+    let res = inner.write_pipeline.run_exclusive(|| {
         let seq = inner.next_seq.fetch_add(1, Ordering::Relaxed);
 
         let mut edit = VersionEdit {

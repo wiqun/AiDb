@@ -18,8 +18,7 @@ use crate::db::inner::DbInner;
 use crate::db::options::{ColumnFamilyDescriptor, DBSharedResources};
 use crate::db::snapshot::SnapshotList;
 use crate::db::super_version::ColumnFamilyData;
-use crate::db::write_stall::WriteStallController;
-use crate::db::write_thread::WriteThread;
+use crate::db::write_pipeline::WritePipeline;
 use crate::manifest::{
     CreateColumnFamilyEdit, DEFAULT_CF_NAME, ManifestConfig, VersionEdit, VersionSet,
     current_exists,
@@ -183,13 +182,11 @@ pub(crate) fn open_db(
         committed_seq: Arc::new(AtomicU64::new(max_seq)),
         next_seq: AtomicU64::new(max_seq + 1),
         snapshots: SnapshotList::default(),
-        write_stall: WriteStallController::new(
+        write_pipeline: WritePipeline::new(
+            opts.group_commit_batch_us,
             opts.delayed_write_rate_bytes_per_sec,
             Some(Arc::clone(&stats)),
         ),
-        stall_fast_ok: AtomicBool::new(true),
-        freeze_needed: AtomicBool::new(false),
-        write_thread: WriteThread::new(opts.group_commit_batch_us),
         file_lifecycle,
         bg_error: Mutex::new(None),
         has_bg_error: AtomicBool::new(false),

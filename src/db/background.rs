@@ -246,7 +246,7 @@ pub(crate) fn execute_flush_one(db: &Arc<DbInner>, cf_id: u32) -> Result<bool> {
         wbm.free_mem(total_mem_bytes);
     }
     db.refresh_stall_fast_flag();
-    db.write_stall.notify_progress();
+    db.write_pipeline.notify_progress();
     db.try_gc();
     if has_more_imm && !db.is_shutting_down() {
         db.schedule_flush(cf_id);
@@ -495,7 +495,7 @@ pub(crate) fn execute_compaction_one(
 
     let output = res?;
     db.refresh_stall_fast_flag();
-    db.write_stall.notify_progress();
+    db.write_pipeline.notify_progress();
     db.try_gc();
 
     if let Some(listener) = &cf.options.compaction_removal_listener {
