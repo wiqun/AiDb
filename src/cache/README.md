@@ -23,6 +23,6 @@
 
 ## 4. 关联决策与详细契约导航
 
-- 关联决策: [ADR-0002](../../.agents/adr/0002-multi-instance-and-column-family.md), [ADR-0006](../../.agents/adr/0006-superversion-cache-and-group-commit.md).
+- 关联决策: [多实例/CF ADR-0002](../../.agents/adr/0002-multi-instance-and-column-family.md), [SuperVersion ADR-0006](../../.agents/adr/0006-superversion-cache-and-group-commit.md), [解析缓存 ADR-0010](../../.agents/adr/0010-prefix-bloom-parsed-cache-and-lockfree-read.md), [读零拷贝 ADR-0017](../../.agents/adr/0017-direct-superversion-readers-and-zero-copy-iter.md).
 - 分级防扫描污染块缓存规约: [specs/block-cache.md](./specs/block-cache.md) | 对应组件白盒: [specs/block-cache-test.md](./specs/block-cache-test.md)
 - 文件句柄缓存与写缓冲配额管理规约: [specs/table-and-write-buffer.md](./specs/table-and-write-buffer.md) | 对应组件白盒: [specs/table-and-write-buffer-test.md](./specs/table-and-write-buffer-test.md)

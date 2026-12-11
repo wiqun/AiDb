@@ -80,7 +80,9 @@ impl SSTableBuilderOptions {
             .copied()
             .unwrap_or(cf.compression);
         let filter_policy: Option<Arc<dyn FilterPolicy>> = if cf.bloom_false_positive_rate > 0.0 {
-            Some(Arc::new(BlockedBloom2FilterPolicy::default()))
+            Some(Arc::new(
+                BlockedBloom2FilterPolicy::from_false_positive_rate(cf.bloom_false_positive_rate),
+            ))
         } else {
             None
         };

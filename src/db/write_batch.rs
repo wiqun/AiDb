@@ -2,6 +2,7 @@
 
 use bytes::{Bytes, BytesMut};
 
+use crate::common::Result;
 use crate::db::open::op_cf_id;
 use crate::db::options::ColumnFamilyHandle;
 use crate::manifest::DEFAULT_CF_ID;
@@ -25,6 +26,7 @@ pub(crate) struct CompactBatch {
     pub data: Bytes,
     pub metas: Vec<OpMeta>,
     pub all_default_cf: bool,
+    pub logical_bytes: u64,
 }
 
 impl CompactBatch {
@@ -50,7 +52,7 @@ pub(crate) enum WritePayload {
 
 impl WritePayload {
     #[inline]
-    pub(crate) fn single_put(cf_id: u32, key: &[u8], value: &[u8]) -> Self {
+    pub(crate) fn single_put(cf_id: u32, key: &[u8], value: &[u8]) -> Result<Self> {
         const SLAB_CAP: usize = 64 * 1024;
         const SLAB_MAX_ENTRY: usize = 8 * 1024;
         let needed = key.len().saturating_add(value.len()).saturating_add(16);
@@ -59,36 +61,38 @@ impl WritePayload {
                 static VALUE_SLAB: std::cell::RefCell<BytesMut> =
                     std::cell::RefCell::new(BytesMut::with_capacity(SLAB_CAP));
             }
-            if let Ok(Some((k_start, k_end, v_start, buf))) = VALUE_SLAB.try_with(|cell| {
+            if let Ok(Some(res)) = VALUE_SLAB.try_with(|cell| {
                 let Ok(mut slab) = cell.try_borrow_mut() else {
                     return None;
                 };
                 if slab.capacity() < needed {
                     *slab = BytesMut::with_capacity(SLAB_CAP);
                 }
-                let (ks, ke, vs, _) =
-                    encode_op_bytes_mut(BatchOpTag::Put, cf_id, key, Some(value), &mut slab);
-                Some((ks, ke, vs, slab.split().freeze()))
+                match encode_op_bytes_mut(BatchOpTag::Put, cf_id, key, Some(value), &mut slab) {
+                    Ok((ks, ke, vs, _)) => Some(Ok((ks, ke, vs, slab.split().freeze()))),
+                    Err(e) => Some(Err(e)),
+                }
             }) {
-                return Self::SinglePut {
+                let (k_start, k_end, v_start, buf) = res?;
+                return Ok(Self::SinglePut {
                     cf_id,
                     k_start,
                     k_end,
                     v_start,
                     buf,
-                };
+                });
             }
         }
         let mut buf = BytesMut::with_capacity(needed);
         let (k_start, k_end, v_start, _) =
-            encode_op_bytes_mut(BatchOpTag::Put, cf_id, key, Some(value), &mut buf);
-        Self::SinglePut {
+            encode_op_bytes_mut(BatchOpTag::Put, cf_id, key, Some(value), &mut buf)?;
+        Ok(Self::SinglePut {
             cf_id,
             k_start,
             k_end,
             v_start,
             buf: buf.freeze(),
-        }
+        })
     }
 
     #[inline]
@@ -104,6 +108,26 @@ impl WritePayload {
         match self {
             Self::SinglePut { .. } | Self::Single(_) => false,
             Self::Compact(c) => c.metas.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn logical_bytes(&self) -> u64 {
+        match self {
+            Self::SinglePut {
+                k_start,
+                k_end,
+                v_start,
+                buf,
+                ..
+            } => ((k_end - k_start) + (buf.len() - v_start)) as u64,
+            Self::Single(op) => match op {
+                BatchOp::Put { key, value, .. } => (key.len() + value.len()) as u64,
+                BatchOp::Delete { key, .. } => key.len() as u64,
+                BatchOp::Merge { key, operand, .. } => (key.len() + operand.len()) as u64,
+                BatchOp::DeleteRange { start, end, .. } => (start.len() + end.len()) as u64,
+            },
+            Self::Compact(c) => c.logical_bytes,
         }
     }
 
@@ -277,6 +301,8 @@ pub struct WriteBatch {
     metas: Vec<OpMeta>,
     all_default_cf: bool,
     approx_bytes: usize,
+    logical_bytes: u64,
+    overflow_err: Option<String>,
 }
 
 impl Default for WriteBatch {
@@ -286,6 +312,8 @@ impl Default for WriteBatch {
             metas: Vec::new(),
             all_default_cf: true,
             approx_bytes: 0,
+            logical_bytes: 0,
+            overflow_err: None,
         }
     }
 }
@@ -301,6 +329,8 @@ impl WriteBatch {
             metas: Vec::with_capacity(capacity),
             all_default_cf: true,
             approx_bytes: 0,
+            logical_bytes: 0,
+            overflow_err: None,
         }
     }
 
@@ -369,10 +399,19 @@ impl WriteBatch {
         self.metas.clear();
         self.all_default_cf = true;
         self.approx_bytes = 0;
+        self.logical_bytes = 0;
+        self.overflow_err = None;
     }
 
     pub fn approx_bytes(&self) -> usize {
         self.approx_bytes
+    }
+
+    pub(crate) fn validate_bounds(&self) -> Result<()> {
+        if let Some(msg) = &self.overflow_err {
+            return Err(crate::common::Error::InvalidArgument(msg.clone()));
+        }
+        Ok(())
     }
 
     pub(crate) fn into_payload(self) -> WritePayload {
@@ -380,6 +419,7 @@ impl WriteBatch {
             data: self.data.freeze(),
             metas: self.metas,
             all_default_cf: self.all_default_cf,
+            logical_bytes: self.logical_bytes,
         })
     }
 
@@ -389,8 +429,23 @@ impl WriteBatch {
             self.all_default_cf = false;
         }
         let (k_start, k_end, v_start, v_end) =
-            encode_op_bytes_mut(tag, cf_id, a, Some(b), &mut self.data);
+            match encode_op_bytes_mut(tag, cf_id, a, Some(b), &mut self.data) {
+                Ok(bounds) => bounds,
+                Err(crate::common::Error::InvalidArgument(msg)) => {
+                    if self.overflow_err.is_none() {
+                        self.overflow_err = Some(msg);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    if self.overflow_err.is_none() {
+                        self.overflow_err = Some(e.to_string());
+                    }
+                    return;
+                }
+            };
         self.approx_bytes += a.len() + b.len() + overhead;
+        self.logical_bytes += (a.len() + b.len()) as u64;
         self.metas.push(OpMeta {
             tag,
             cf_id,
@@ -407,8 +462,23 @@ impl WriteBatch {
             self.all_default_cf = false;
         }
         let (k_start, k_end, v_start, v_end) =
-            encode_op_bytes_mut(tag, cf_id, a, None, &mut self.data);
+            match encode_op_bytes_mut(tag, cf_id, a, None, &mut self.data) {
+                Ok(bounds) => bounds,
+                Err(crate::common::Error::InvalidArgument(msg)) => {
+                    if self.overflow_err.is_none() {
+                        self.overflow_err = Some(msg);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    if self.overflow_err.is_none() {
+                        self.overflow_err = Some(e.to_string());
+                    }
+                    return;
+                }
+            };
         self.approx_bytes += a.len() + overhead;
+        self.logical_bytes += a.len() as u64;
         self.metas.push(OpMeta {
             tag,
             cf_id,
@@ -433,7 +503,7 @@ mod tests {
             payloads.push((
                 key.clone(),
                 val.clone(),
-                WritePayload::single_put(0, key.as_bytes(), &val),
+                WritePayload::single_put(0, key.as_bytes(), &val).expect("single_put"),
             ));
         }
         let big_key = b"big_key".to_vec();
@@ -441,7 +511,7 @@ mod tests {
         payloads.push((
             String::from("big_key"),
             big_val.clone(),
-            WritePayload::single_put(0, &big_key, &big_val),
+            WritePayload::single_put(0, &big_key, &big_val).expect("single_put"),
         ));
 
         for (expected_k, expected_v, p) in &payloads {
@@ -507,7 +577,7 @@ mod tests {
         ];
 
         for &(cf_id, key, val) in cases {
-            let payload = WritePayload::single_put(cf_id, key, val);
+            let payload = WritePayload::single_put(cf_id, key, val).expect("single_put");
             let body = payload
                 .wal_preencoded_body()
                 .expect("SinglePut must expose preencoded WAL body");

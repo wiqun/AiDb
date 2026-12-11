@@ -4,7 +4,7 @@
 
 ## 1. 测试代码位置与运行命令
 
-- **代码位置**: `src/cache/lru_arena.rs` 与 `src/cache/block_cache.rs` 底部 `#[cfg(test)] mod tests`.
+- **代码位置**: `src/cache/lru_arena.rs` 与 `src/cache/block_cache_tests.rs`.
 - **按需执行命令**:
 
 ```sh
@@ -22,3 +22,4 @@ cargo test cache::
 | `[W] 单块超分片上限保护` | 插入大于单分片容量 `shard_cap` 的超大 `Data` 块, 以及多 `num_shards` 下位于高优总预算内的 `High` 块 | 超限 `Data` 块跳过入缓存且不清空分片内已有热数据; 处于高优总预算内的 `High` 块正常准入并命中 |
 | `[W] `Statistics` 精准统计` | 注入 `Arc<Statistics>` 执行 `High` 与 `Data` 混合命中/未命中/驱逐 | `block_cache_high_pri_*`, `block_cache_data_*` 与 `block_cache_evictions` 与操作精确吻合 |
 | `[W] 多线程并发读写与 Pin 压测` | `8` 线程并发执行 `get`, `get_pinned`, `insert`, `erase` 与 `Drop` `PinGuard` | 无死锁, 无数据错乱, 结束后 `usage_bytes <= capacity` 且全部 `pin_count` 归零 |
+| `[W] `with_parsed` 零容量统计与 `HitParsed` 只读读取` `[Regression]` | `capacity = 0` 下调用 `with_parsed`; 以及 `insert_parsed` 后在 `hot_data` 连续触发 `with_parsed` 与 `get` | 零容量准确累计 `lookups`/`misses`; 已解析热块在不升级写锁的前提下完整返回原始字节 |

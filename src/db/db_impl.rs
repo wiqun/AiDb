@@ -10,8 +10,9 @@ use bytes::Bytes;
 use crate::common::{
     ColumnFamilyOptions, DbOp, DbOptions, Error, ReadOptions, Result, Statistics, WriteOptions,
 };
-use crate::compaction::{CompactionPicker, CompactionTask};
-use crate::db::background::{CompactionStep, execute_compaction_one, execute_flush_one};
+use crate::db::background::{
+    CompactionStep, ManualCompactionSpec, execute_compaction_one, execute_flush_one,
+};
 use crate::db::checkpoint_ingest::{Checkpoint, delete_files_in_range, ingest_external_files};
 use crate::db::inner::DbInner;
 use crate::db::iterator::DBIterator;
@@ -148,12 +149,8 @@ impl DB {
 
     pub fn put(&self, opts: &WriteOptions, key: &[u8], value: &[u8]) -> Result<()> {
         let approx_bytes = key.len() + value.len() + 16;
-        self.write_payload_op(
-            DbOp::Put,
-            opts,
-            WritePayload::single_put(DEFAULT_CF_ID, key, value),
-            approx_bytes,
-        )
+        let payload = WritePayload::single_put(DEFAULT_CF_ID, key, value)?;
+        self.write_payload_op(DbOp::Put, opts, payload, approx_bytes)
     }
 
     pub fn put_cf(
@@ -164,12 +161,8 @@ impl DB {
         value: &[u8],
     ) -> Result<()> {
         let approx_bytes = key.len() + value.len() + 16;
-        self.write_payload_op(
-            DbOp::Put,
-            opts,
-            WritePayload::single_put(cf.id(), key, value),
-            approx_bytes,
-        )
+        let payload = WritePayload::single_put(cf.id(), key, value)?;
+        self.write_payload_op(DbOp::Put, opts, payload, approx_bytes)
     }
 
     pub fn delete(&self, opts: &WriteOptions, key: &[u8]) -> Result<()> {
@@ -295,6 +288,7 @@ impl DB {
     }
 
     pub fn write(&self, opts: &WriteOptions, batch: WriteBatch) -> Result<()> {
+        batch.validate_bounds()?;
         if batch.is_empty() {
             return Ok(());
         }
@@ -317,10 +311,10 @@ impl DB {
             return Ok(());
         }
         if !self.inner.can_bypass_write_stall() {
-            self.inner.write_stall.acquire_permission(
+            self.inner.write_stall.acquire_permission_with_decision(
                 approx_bytes,
                 opts.no_slowdown,
-                || self.inner.sample_stall_pressure(),
+                || self.inner.sample_stall_decision(),
                 || self.inner.get_bg_error(),
             )?;
         }
@@ -611,22 +605,13 @@ impl DB {
         for lvl in 0..max_levels {
             let out_lvl = if lvl + 1 < max_levels { lvl + 1 } else { lvl };
             loop {
-                let version = Arc::clone(&cf_data.load_super_version().version);
-                let busy = self.inner.file_lifecycle.snapshot_compacting();
-                let task: Option<CompactionTask> = CompactionPicker::pick_manual_compaction(
-                    cf.id(),
-                    &version,
-                    &cf_data.options,
-                    lvl,
-                    out_lvl,
+                let spec = ManualCompactionSpec {
+                    input_level: lvl,
+                    output_level: out_lvl,
                     start,
                     end,
-                    &busy,
-                );
-                let Some(t) = task else {
-                    break;
                 };
-                match execute_compaction_one(&self.inner, cf.id(), Some(t))? {
+                match execute_compaction_one(&self.inner, cf.id(), Some(spec))? {
                     CompactionStep::Idle | CompactionStep::Done { in_place: true } => break,
                     CompactionStep::Done { in_place: false } => {}
                 }

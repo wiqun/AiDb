@@ -20,6 +20,7 @@ flowchart TD
   2. **WriteBufferManager 全局内存维度**: `WriteBufferManager::should_stall()` 为真时触发 `Stop` (`WriteStallKind::WriteBufferManager`).
   3. **L0 文件数维度**: 任一 CF `l0_count >= level0_stop_writes_trigger` 触发 `Stop`, `>= level0_slowdown_writes_trigger` 触发 `Delay` (`WriteStallKind::L0Files`).
   4. **Pending Compaction Bytes 维度**: `>= hard_pending_compaction_bytes_limit` 触发 `Stop`, `>= soft_pending_compaction_bytes_limit` 触发 `Delay` (`WriteStallKind::PendingCompactionBytes`), 该指标在安装 `SuperVersion` 时预计算缓存于 `SuperVersion` 内部, 并由冻结/Flush/Compaction/Ingest/卸载等变更点原子刷新 `stall_fast_ok` 标志供无背压热路径零 `SuperVersion` 加载直通.
+  - **多 CF 严厉度取最大**: 多 `ColumnFamily` 下按最严格维度 (`Stop > Delay > None`) 聚合全局 `StallDecision`, 宽松 CF 不得掩盖严格 CF 的 `Stop` 或 `Delay`.
 - **无轮询平滑流控**:
   - `Stop` 阶段进入条件等待阻塞, 由 Flush 完成, Compaction 完成或 `BackgroundError` 设置时立即统一唤醒;
   - `Delay` 阶段采用基于 `delayed_write_rate_bytes_per_sec` 的平滑令牌桶限速, 并更新 `write_stall_delayed_bytes`;
@@ -28,11 +29,12 @@ flowchart TD
 ## 2. 纯 Safe Rust WriteThread Group Commit
 
 - 写线程通过安全协作批合并队列 (零 `unsafe` 指针) 加入当前批次, 基于无锁原子槽位状态机与每槽位私有等待器协调; 引入三阶段自适应等待 (纯用户态自旋 -> `!sync` 下基于让出信用的自适应让出 -> 阻塞睡眠回退) 消除高频 `futex` 切换.
-- 提供无竞争单写零槽位分配直通路径, 单条 `Put` 合并为单次连续缓冲分配, `WriteBatch` 内部采用紧凑连续缓冲零拷贝切分至 `MemTable`; 同时保留写入管线独占屏障, 供列族冻结, 手动 Flush 与 `ingest_external_file` 串行执行.
-- **Leader 批合并执行流程**:
+- 提供无竞争单写零槽位分配直通路径, 单条 `Put` 合并为单次连续缓冲分配或线程局部 `VALUE_SLAB` 预编码, `WriteBatch` 内部采用紧凑连续缓冲直接按 `BatchRecord` 线格式预编码 (`checked_u32_len` 严格校验长度上界); 线程局部 `WRITE_SLOT_CACHE` 槽位提交后即时清理/分离 `payload` 防止大载荷驻留. 同时保留写入管线独占屏障, 供列族冻结, 手动 Flush 与 `ingest_external_file` 串行执行.
+- **两阶段流水线写入与 Leader 批合并执行流程**:
   1. 校验无 `BackgroundError` 并执行 `WriteStall` 准入;
   2. 队首成为 Leader, 排空队列中同组等待的 Follower (可选 `group_commit_batch_us` 微秒窗口合并更多批);
-  3. 预校验批内所有目标 `ColumnFamily` 存在且未删除, 为整组操作分配连续单调 `SequenceNumber`;
-  4. 若 `use_wal = true` 且组内存在非 `disable_wal` 请求, 流式调用 `WALManager::append_batch_iter` (零中间 `Vec<BatchOpRef>`, 并预留物理帧头原地填 CRC32C 写出) 写入, 并按组内最高 `sync` 要求执行一次 `sync_data`;
-  5. 无锁加载目标 CF 的活跃 `MemTable` 并调用 `MemTable::apply_batch` (多 CF 并发写组满足 `slots >= 2` 且总操作 `>= 16` 时多槽位并行写入无锁跳表, 写组启动前按目标 CF 集合预判额外列族并按所有权单次移交并行参数避免循环引用泄漏, 末位完成者接管或交接领导权), 合并计入 `WriteBufferManager::reserve_mem`;
-  6. `Release` 推进 `committed_sequence`, 触发达 `write_buffer_size` 或全局水位 `should_flush()` 的 CF 冻结切换新 `MemTable` (`sync=false` 前台冻结轮转 `WAL` 剥离 `sync_all()`) 并发布新 `SuperVersion`, 最后完成并唤醒全部 Follower.
+  3. 预校验批内所有目标 `ColumnFamily` 存在且未删除, 为整组操作分配连续单调 `SequenceNumber`, 并精确按各操作键值净长度累加 `logical_write_bytes` (不混入 WAL 物理帧头字节);
+  4. 在写 `WAL` 前检查并预冻结已超 `write_buffer_size` 的目标活跃 `MemTable`, 保证组内全部操作落盘后可原子写入统一目标内存表集合;
+  5. 若 `use_wal = true` 且组内存在非 `disable_wal` 请求, 调用 `WALManager::append_preencoded_slices` (前置 12B `BatchRecord` 头并经 `write_all_vectored` 一次提交预编码切片) 写入, 并按组内最高 `sync` 要求执行一次 `sync_data`;
+  6. 无锁加载目标 CF 的活跃 `MemTable` 并应用批操作 (多 CF 并发写组满足并行阈值 `PARALLEL_MEMTABLE_MIN_OPS = 16` 时采用两阶段流水线派发并预先全量校验 CF 句柄防止部分写入), 合并计入 `WriteBufferManager::reserve_mem`;
+  7. `Release` 推进 `committed_sequence`, 触发达 `write_buffer_size` 或全局水位 `should_flush()` 的 CF 冻结切换新 `MemTable` (`sync=false` 前台冻结轮转 `WAL` 剥离 `sync_all()`) 并发布新 `SuperVersion`, 最后完成并唤醒全部 Follower.

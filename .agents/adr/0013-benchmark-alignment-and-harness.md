@@ -8,7 +8,7 @@ superseded_by: 0015-blackbox-db-bench-and-python-orchestrator
 reason:
 ---
 
-# ADR-0002: 性能基准公平对齐口径与自定义运行器选型
+# ADR-0013: 性能基准公平对齐口径与自定义运行器选型
 
 ## 1. 问题与背景
 

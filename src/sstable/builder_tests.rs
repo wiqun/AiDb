@@ -155,3 +155,31 @@ fn builder_propagates_fault_fs_sync_error() {
     let err = builder.finish().expect_err("must fail sync");
     assert!(matches!(err, Error::Io(_)));
 }
+
+#[test]
+fn builder_honors_bloom_false_positive_rate_sizing() {
+    let dir = TempDir::new().expect("tempdir");
+    let fs = PosixFs;
+    let build_with_fpr = |name: &str, fpr: f64| -> u64 {
+        let cf = crate::common::ColumnFamilyOptions {
+            bloom_false_positive_rate: fpr,
+            ..Default::default()
+        };
+        let opts = SSTableBuilderOptions::from_cf_options(0, 0, &cf, 100);
+        let path = dir.path().join(name);
+        let writer = fs.create_writable(&path).expect("create");
+        let mut b = SSTableBuilder::new(writer, opts).expect("builder");
+        for i in 0..500u32 {
+            let k = encode_internal_key(format!("k-{i:04}").as_bytes(), 1, ValueType::Put);
+            b.add(&k, b"v").expect("add");
+        }
+        b.finish().expect("finish").properties.filter_size
+    };
+
+    let size_1pct = build_with_fpr("fpr_01.sst", 0.01);
+    let size_001pct = build_with_fpr("fpr_0001.sst", 0.0001);
+    assert!(
+        size_001pct > size_1pct,
+        "lower false positive rate (0.0001) must produce larger filter block than 0.01 (got {size_001pct} <= {size_1pct})"
+    );
+}

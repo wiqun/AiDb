@@ -100,10 +100,6 @@ impl MemKey {
         }
     }
 
-    pub fn from_bytes(bytes: Bytes) -> Self {
-        Self::from_slice(&bytes)
-    }
-
     pub fn from_vec(vec: Vec<u8>) -> Self {
         Self::from_slice(&vec)
     }

@@ -18,13 +18,13 @@
 
 ## 3. 核心对外抽象
 
-- 格式与元数据: `BlockHandle`, `Footer`, `FilterPolicy`, `BlockedBloomFilterPolicy`, `SstProperties`
+- 格式与元数据: `BlockHandle`, `Footer`, `FilterPolicy`, `BlockedBloomFilterPolicy`, `BlockedBloom2FilterPolicy`, `SstProperties`
 - 构建与外部生成: `SSTableBuilderOptions`, `SstBuildOutput`, `SSTableBuilder`, `ExternalSstInfo`, `SstFileWriter`
-- 读取与迭代: `SSTableOpenOptions`, `SstLookup`, `SSTableReader`, `SstReaderCache`, `SSTableIterator`
+- 读取与迭代: `SSTableOpenOptions`, `SstLookup`, `SSTableReader`, `SstTableOpener`, `SstReaderCache`, `SSTableIterator`
 
 ## 4. 关联决策与详细契约导航
 
-- 关联决策: [ADR-0004](../../.agents/adr/0004-sstable-storage-format.md), [ADR-0008](../../.agents/adr/0008-sst-reader-cache-and-deferred-file-gc.md).
+- 关联决策: [存储格式 ADR-0004](../../.agents/adr/0004-sstable-storage-format.md), [Reader 缓存 ADR-0008](../../.agents/adr/0008-sst-reader-cache-and-deferred-file-gc.md), [前缀 Bloom ADR-0010](../../.agents/adr/0010-prefix-bloom-parsed-cache-and-lockfree-read.md), [流式 Bloom 与零拷贝 ADR-0017](../../.agents/adr/0017-direct-superversion-readers-and-zero-copy-iter.md).
 - 格式与块级存储规约: [specs/format-and-block.md](./specs/format-and-block.md) | 对应组件白盒: [specs/format-and-block-test.md](./specs/format-and-block-test.md)
 - 构建与外部生成规约: [specs/builder-and-writer.md](./specs/builder-and-writer.md) | 对应组件白盒: [specs/builder-and-writer-test.md](./specs/builder-and-writer-test.md)
 - 读取与双向迭代规约: [specs/reader-and-iterator.md](./specs/reader-and-iterator.md) | 对应组件白盒: [specs/reader-and-iterator-test.md](./specs/reader-and-iterator-test.md)

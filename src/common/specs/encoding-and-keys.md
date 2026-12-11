@@ -90,6 +90,7 @@ impl<W: LogSink> LogFrameWriter<W> {
     pub fn new(writer: W) -> Self;
     pub fn with_offset(writer: W, initial_offset: u64) -> Self;
     pub fn add_record(&mut self, payload: &[u8]) -> Result<usize>;
+    pub fn add_record_slices(&mut self, slices: &[&[u8]]) -> Result<usize>;
 }
 
 pub struct LogFrameReader<R: LogSource> { /* 流式重组缓冲区 */ }

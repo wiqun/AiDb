@@ -28,6 +28,33 @@ pub enum StallDecision {
     Stop(WriteStallKind),
 }
 
+impl StallDecision {
+    #[inline]
+    fn severity_rank(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Delay(WriteStallKind::PendingCompactionBytes) => 1,
+            Self::Delay(WriteStallKind::L0Files) => 2,
+            Self::Delay(WriteStallKind::WriteBufferManager) => 3,
+            Self::Delay(WriteStallKind::MemTable) => 4,
+            Self::Stop(WriteStallKind::PendingCompactionBytes) => 5,
+            Self::Stop(WriteStallKind::L0Files) => 6,
+            Self::Stop(WriteStallKind::WriteBufferManager) => 7,
+            Self::Stop(WriteStallKind::MemTable) => 8,
+        }
+    }
+
+    /// 合并多个 `ColumnFamily` 的压力决策, 保留最严格等级 (`Stop > Delay > None`).
+    #[inline]
+    pub fn max_severity(self, other: Self) -> Self {
+        if other.severity_rank() > self.severity_rank() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 struct TokenBucket {
     rate_bytes_per_sec: u64,
     tokens: f64,
@@ -106,6 +133,7 @@ impl WriteStallController {
     }
 
     /// 申请写入准入; `no_slowdown = true` 遇背压立即返回 `Error::Busy`.
+    #[cfg(test)]
     pub fn acquire_permission<F>(
         &self,
         bytes: usize,
@@ -116,12 +144,30 @@ impl WriteStallController {
     where
         F: FnMut() -> StallPressure,
     {
+        self.acquire_permission_with_decision(
+            bytes,
+            no_slowdown,
+            || Self::evaluate(&sample_pressure()),
+            check_bg_error,
+        )
+    }
+
+    /// 基于直接聚合的 `StallDecision` 申请写入准入 (适用于多 `ColumnFamily` 独立评估归约).
+    pub fn acquire_permission_with_decision<F>(
+        &self,
+        bytes: usize,
+        no_slowdown: bool,
+        mut sample_decision: F,
+        check_bg_error: impl Fn() -> Option<Error>,
+    ) -> Result<()>
+    where
+        F: FnMut() -> StallDecision,
+    {
         loop {
             if let Some(bg_err) = check_bg_error() {
                 return Err(bg_err);
             }
-            let pressure = sample_pressure();
-            match Self::evaluate(&pressure) {
+            match sample_decision() {
                 StallDecision::None => return Ok(()),
                 StallDecision::Stop(kind) => {
                     if no_slowdown {
@@ -135,7 +181,7 @@ impl WriteStallController {
                     {
                         let mut guard = self.stop_lock.lock();
                         if check_bg_error().is_none()
-                            && matches!(Self::evaluate(&sample_pressure()), StallDecision::Stop(_))
+                            && matches!(sample_decision(), StallDecision::Stop(_))
                         {
                             self.stop_cv.wait(&mut guard);
                         }
@@ -333,5 +379,22 @@ mod tests {
         let snap = stats.snapshot();
         assert_eq!(snap.write_stall_delayed_bytes, 512);
         assert!(snap.write_stall_counts[WriteStallKind::L0Files as usize] >= 1);
+    }
+
+    #[test]
+    fn stall_decision_max_severity_preserves_strictest_priority() {
+        let none = StallDecision::None;
+        let delay_pending = StallDecision::Delay(WriteStallKind::PendingCompactionBytes);
+        let delay_l0 = StallDecision::Delay(WriteStallKind::L0Files);
+        let stop_pending = StallDecision::Stop(WriteStallKind::PendingCompactionBytes);
+        let stop_l0 = StallDecision::Stop(WriteStallKind::L0Files);
+        let stop_mem = StallDecision::Stop(WriteStallKind::MemTable);
+
+        assert_eq!(none.max_severity(delay_pending), delay_pending);
+        assert_eq!(delay_pending.max_severity(delay_l0), delay_l0);
+        assert_eq!(delay_l0.max_severity(stop_pending), stop_pending);
+        assert_eq!(stop_pending.max_severity(stop_l0), stop_l0);
+        assert_eq!(stop_l0.max_severity(stop_mem), stop_mem);
+        assert_eq!(stop_l0.max_severity(none), stop_l0);
     }
 }

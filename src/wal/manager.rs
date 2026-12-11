@@ -9,7 +9,7 @@ use crate::common::{
     FileSystem, LOG_HEADER_SIZE, LogFrameWriter, SequenceNumber, Statistics, WritableFile,
     error::{Error, Result},
 };
-use crate::wal::record::{BatchOpRef, encode_batch_header, encode_batch_iter, encode_batch_refs};
+use crate::wal::record::{BatchOpRef, encode_batch_header, encode_batch_refs};
 
 /// 生成 `wal_{file_number:06}.log` 路径.
 pub fn wal_path(dir: &Path, file_number: u64) -> PathBuf {
@@ -123,7 +123,6 @@ pub struct WALManager {
     archived_bytes: u64,
     unsynced_archived: VecDeque<PendingSyncWal>,
     dir_needs_sync: bool,
-    encode_buf: Vec<u8>,
     stats: Option<Arc<Statistics>>,
     live_metrics: Arc<WalLiveMetrics>,
 }
@@ -161,7 +160,6 @@ impl WALManager {
             archived_bytes,
             unsynced_archived: VecDeque::new(),
             dir_needs_sync: true,
-            encode_buf: Vec::with_capacity(64 * 1024),
             stats,
             live_metrics: Arc::new(WalLiveMetrics::default()),
         };
@@ -202,33 +200,9 @@ impl WALManager {
         ops: &[BatchOpRef<'_>],
         sync: bool,
     ) -> Result<AppendOutcome> {
-        self.encode_buf.clear();
-        self.encode_buf.resize(LOG_HEADER_SIZE, 0);
-        encode_batch_refs(first_seq, ops, &mut self.encode_buf)?;
-        let mut encoded = std::mem::take(&mut self.encode_buf);
-        let res = self.append_encoded_in_place(&mut encoded, sync);
-        self.encode_buf = encoded;
-        res
-    }
-
-    /// 流式编码并写入 `WAL` (复用内部编码缓冲与预留帧头, 零二次拷贝).
-    pub fn append_batch_iter<'a, I>(
-        &mut self,
-        first_seq: SequenceNumber,
-        op_count: usize,
-        ops: I,
-        sync: bool,
-    ) -> Result<AppendOutcome>
-    where
-        I: IntoIterator<Item = BatchOpRef<'a>>,
-    {
-        self.encode_buf.clear();
-        self.encode_buf.resize(LOG_HEADER_SIZE, 0);
-        encode_batch_iter(first_seq, op_count, ops, &mut self.encode_buf)?;
-        let mut encoded = std::mem::take(&mut self.encode_buf);
-        let res = self.append_encoded_in_place(&mut encoded, sync);
-        self.encode_buf = encoded;
-        res
+        let mut encoded = vec![0u8; LOG_HEADER_SIZE];
+        encode_batch_refs(first_seq, ops, &mut encoded)?;
+        self.append_encoded_in_place(&mut encoded, sync)
     }
 
     fn append_encoded_in_place(
@@ -237,12 +211,6 @@ impl WALManager {
         sync: bool,
     ) -> Result<AppendOutcome> {
         let bytes_written = self.writer.add_record_in_place(buf_with_header)?;
-        self.finish_append(bytes_written, sync)
-    }
-
-    /// 将已编码 `BatchRecord` 载荷写入 `WAL`.
-    pub fn append_encoded(&mut self, encoded_batch: &[u8], sync: bool) -> Result<AppendOutcome> {
-        let bytes_written = self.writer.add_record(encoded_batch)?;
         self.finish_append(bytes_written, sync)
     }
 

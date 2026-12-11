@@ -8,7 +8,7 @@ superseded_by: 0015-blackbox-db-bench-and-python-orchestrator
 reason:
 ---
 
-# ADR-0003: 通用标准基准扩展, 分级执行与半可压缩载荷对齐
+# ADR-0014: 通用标准基准扩展, 分级执行与半可压缩载荷对齐
 
 ## 1. 问题与背景
 

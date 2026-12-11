@@ -36,7 +36,7 @@
 | `VersionEdit` | 版本变更记录 | 描述单次原子元数据变更的增量记录, 承载文件增删, 列族变更与恢复水位推进 | `MetaEdit`, `ManifestOp` |
 | `VersionSet` | 版本集合管理器 | 维护全部 `ColumnFamily` 当前 `Version` 与活跃 `Manifest` 写入状态的元数据协调器 | `MetaManager`, `Catalog` |
 | `Manifest` | 元数据日志 | 持久化全部 `VersionEdit` 的日志流, 由 `CURRENT` 原子文件指针定位当前活跃文件 | `MetaLog`, `Descriptor` |
-| `SuperVersion` | 超级视图 | 某 `ColumnFamily` 原子发布的不可变一致读视图, 聚合活跃与不可变 `MemTable`, `Version` 与范围墓碑视图 | `ReadView`, `DbView` |
+| `SuperVersion` | 超级视图 | 某 `ColumnFamily` 原子发布的不可变一致读视图, 聚合活跃与不可变 `MemTable` 及 `Version` | `ReadView`, `DbView` |
 | `Snapshot` | 一致性快照 | 锁定创建时刻 `CommittedSequence` 的只读逻辑时间点, 保护对应版本数据不被压实提前丢弃 | `ReadPoint`, `PointInTime` |
 | `BlockCache` | 分级块缓存 | 实例可注入的并发块缓存, 区分高优元数据区与普通数据区以抵抗范围扫描污染 | `PageCache`, `DataCache` |
 | `TableCache` | 文件句柄缓存 | 容量有界的已打开 `SSTable` 底层随机读文件句柄缓存 | `FdCache`, `FileCache` |

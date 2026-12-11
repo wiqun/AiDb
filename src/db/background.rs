@@ -424,6 +424,15 @@ impl<'a> FlushDedupState<'a> {
     }
 }
 
+/// 手动范围压实规格 (在持锁加载权威 `Version` 后才执行拾取, 消除 TOCTOU).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ManualCompactionSpec<'a> {
+    pub(crate) input_level: usize,
+    pub(crate) output_level: usize,
+    pub(crate) start: Option<&'a [u8]>,
+    pub(crate) end: Option<&'a [u8]>,
+}
+
 /// 单次 Compaction 调度结果.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompactionStep {
@@ -431,11 +440,11 @@ pub(crate) enum CompactionStep {
     Done { in_place: bool },
 }
 
-/// 为指定 `ColumnFamily` 执行一次 Compaction (`manual_task` 非空时直接执行手动任务).
+/// 为指定 `ColumnFamily` 执行一次 Compaction (`manual_spec` 非空时在锁内拾取手动任务).
 pub(crate) fn execute_compaction_one(
     db: &Arc<DbInner>,
     cf_id: u32,
-    manual_task: Option<CompactionTask>,
+    manual_spec: Option<ManualCompactionSpec<'_>>,
 ) -> Result<CompactionStep> {
     let Some(cf) = db.cf_registry.get_raw(cf_id) else {
         return Ok(CompactionStep::Idle);
@@ -445,33 +454,31 @@ pub(crate) fn execute_compaction_one(
     }
 
     let now = unix_now_secs();
-    let (task, version) = {
+    let (task, version, acquired_range) = {
         let mut busy = db.file_lifecycle.lock_compacting();
         let version = Arc::clone(&cf.load_super_version().version);
-        let picked = match manual_task {
-            Some(t) => {
-                let all_present_and_free = t
-                    .input_files
-                    .iter()
-                    .chain(t.output_level_files.iter())
-                    .all(|f| {
-                        !busy.contains(&f.file_number) && version.contains_file(f.file_number)
-                    });
-                if all_present_and_free { Some(t) } else { None }
+        let picked = match manual_spec {
+            Some(spec) => CompactionPicker::pick_manual_compaction(
+                cf_id,
+                &version,
+                &cf.options,
+                spec.input_level,
+                spec.output_level,
+                spec.start,
+                spec.end,
+                &busy.files,
+            ),
+            None => {
+                CompactionPicker::pick_compaction(cf_id, &version, &cf.options, &busy.files, now)
             }
-            None => CompactionPicker::pick_compaction(cf_id, &version, &cf.options, &busy, now),
         };
         let Some(task) = picked else {
             return Ok(CompactionStep::Idle);
         };
-        for f in task
-            .input_files
-            .iter()
-            .chain(task.output_level_files.iter())
-        {
-            busy.insert(f.file_number);
-        }
-        (task, version)
+        let Some(range) = busy.try_acquire(&task) else {
+            return Ok(CompactionStep::Idle);
+        };
+        (task, version, range)
     };
 
     let in_place = task.input_level == task.output_level;
@@ -483,7 +490,8 @@ pub(crate) fn execute_compaction_one(
         .collect();
 
     let res = run_compaction_job(db, &cf, task, version, now);
-    db.file_lifecycle.release_compacting(&task_files);
+    db.file_lifecycle
+        .release_compacting(&task_files, acquired_range.as_ref());
 
     let output = res?;
     db.refresh_stall_fast_flag();

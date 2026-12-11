@@ -334,10 +334,28 @@ impl<T, P> WriteThread<T, P> {
         }
 
         let slot = WriteSlot::acquire_reusable(cached_slot, payload, sync, disable_wal);
+        let res = self.submit_queued_slot(&slot, sync, group_fn, parallel_fn, finalize_fn);
+        release_cached_slot_payload(slot, cached_slot);
+        res
+    }
+
+    fn submit_queued_slot<FG, FP, FF>(
+        &self,
+        slot: &Arc<WriteSlot<T, P>>,
+        sync: bool,
+        group_fn: FG,
+        parallel_fn: FP,
+        finalize_fn: FF,
+    ) -> Result<()>
+    where
+        FG: FnOnce(&[Arc<WriteSlot<T, P>>]) -> GroupPlan<P>,
+        FP: FnOnce(&WriteSlot<T, P>, &P) -> Result<()>,
+        FF: FnOnce(&P) -> Result<()>,
+    {
         let mut is_leader = false;
         {
             let mut guard = self.inner.lock();
-            guard.queue.push_back(Arc::clone(&slot));
+            guard.queue.push_back(Arc::clone(slot));
             if !guard.leader_active && guard.queue.len() == 1 {
                 guard.leader_active = true;
                 self.leader_active_hint.store(true, Ordering::Relaxed);
@@ -348,13 +366,13 @@ impl<T, P> WriteThread<T, P> {
         }
 
         if !is_leader {
-            let st = self.await_state(&slot, MASK_LEADER_OR_WORK_OR_DONE, !sync);
+            let st = self.await_state(slot, MASK_LEADER_OR_WORK_OR_DONE, !sync);
             match st {
                 STATE_DONE_OK => return Ok(()),
-                STATE_DONE_ERR => return take_slot_result(&slot, st),
+                STATE_DONE_ERR => return take_slot_result(slot, st),
                 STATE_PARALLEL_WORK => {
                     return if let Some(dispatch) = slot.parallel_dispatch.lock().take() {
-                        self.run_parallel_slot(&slot, dispatch, parallel_fn, finalize_fn)
+                        self.run_parallel_slot(slot, dispatch, parallel_fn, finalize_fn)
                     } else {
                         Err(Error::InvalidState("missing parallel task arg".into()))
                     };
@@ -368,7 +386,7 @@ impl<T, P> WriteThread<T, P> {
             return self.execute_as_leader(parallel_fn, finalize_fn, group_fn);
         }
 
-        self.await_done(&slot, !sync)
+        self.await_done(slot, !sync)
     }
 
     fn execute_as_leader<FG, FP, FF>(
@@ -726,6 +744,20 @@ fn blocking_await_state<T, P>(slot: &WriteSlot<T, P>, goal_mask: u8) -> u8 {
             return actual;
         }
         slot.wait_cv.wait(&mut g);
+    }
+}
+
+fn release_cached_slot_payload<T, P>(
+    slot: Arc<WriteSlot<T, P>>,
+    cached_slot: &mut Option<Arc<WriteSlot<T, P>>>,
+) {
+    drop(slot);
+    if let Some(slot_arc) = cached_slot.as_mut() {
+        if let Some(s) = Arc::get_mut(slot_arc) {
+            s.payload = None;
+        } else {
+            *cached_slot = None;
+        }
     }
 }
 

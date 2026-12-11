@@ -59,6 +59,7 @@ impl DbInner {
     pub(super) fn apply_ops_to_cf_mems<'a, I>(
         &self,
         first_seq: SequenceNumber,
+        last_seq: SequenceNumber,
         ops: I,
         cfs_guard: &BTreeMap<u32, Arc<ColumnFamilyData>>,
         cf_mems: &mut Vec<(u32, Arc<ColumnFamilyData>, Arc<MemTable>)>,
@@ -66,22 +67,22 @@ impl DbInner {
     where
         I: IntoIterator<Item = (u32, MemBatchOp<'a>)>,
     {
-        let mut accs: Vec<CfStatsAcc> = Vec::with_capacity(4);
-        for (cur_seq, (cid, mem_op)) in (first_seq..).zip(ops) {
-            let pos = if let Some(p) = cf_mems.iter().position(|(id, _, _)| *id == cid) {
-                p
-            } else if let Some(cf) = cfs_guard.get(&cid) {
+        let ops: Vec<(u32, MemBatchOp<'a>)> = ops.into_iter().collect();
+        for &(cid, _) in &ops {
+            if cf_mems.iter().any(|(id, _, _)| *id == cid) {
+                continue;
+            }
+            if let Some(cf) = cfs_guard.get(&cid) {
                 let mem = Arc::clone(&cf.super_version.load().active_mem);
+                mem.ensure_writable_range(first_seq, last_seq)?;
                 cf_mems.push((cid, Arc::clone(cf), mem));
-                accs.push(CfStatsAcc::new());
-                cf_mems.len() - 1
-            } else {
+            }
+        }
+        let mut accs = vec![CfStatsAcc::new(); cf_mems.len()];
+        for (cur_seq, (cid, mem_op)) in (first_seq..).zip(ops) {
+            let Some(pos) = cf_mems.iter().position(|(id, _, _)| *id == cid) else {
                 continue;
             };
-            while accs.len() <= pos {
-                accs.push(CfStatsAcc::new());
-            }
-            cf_mems[pos].2.ensure_writable_range(cur_seq, cur_seq)?;
             let (p, r, d) = cf_mems[pos].2.insert_unchecked_op(cur_seq, mem_op);
             accs[pos].record(cur_seq, p, r, d);
         }
@@ -108,42 +109,55 @@ impl DbInner {
         &self,
         slots: &[Arc<WriteSlot<WritePayload, ParallelMemGroup>>],
     ) -> Result<Vec<Result<()>>> {
-        let cfs_guard = self.cf_registry.read_cfs();
+        let mut target_cfs: Vec<Arc<ColumnFamilyData>> = Vec::with_capacity(4);
         let mut total_ops = 0u64;
         let mut wal_count = 0usize;
+        let mut logical_bytes = 0u64;
         let mut any_sync = false;
         let mut results = Vec::with_capacity(slots.len());
         let mut valid_slots = Vec::with_capacity(slots.len());
 
-        for s in slots {
-            any_sync |= s.sync;
-            let Some(payload) = s.payload.as_ref() else {
-                results.push(Ok(()));
-                valid_slots.push(false);
-                continue;
-            };
-            let mut bad: Option<Error> = None;
-            for (cid, _) in payload.iter_mem_ops() {
-                if !cfs_guard.get(&cid).is_some_and(|c| !c.is_dropped()) {
-                    bad = Some(Error::ColumnFamilyDropped(cid));
-                    break;
+        {
+            let cfs_guard = self.cf_registry.read_cfs();
+            for s in slots {
+                any_sync |= s.sync;
+                let Some(payload) = s.payload.as_ref() else {
+                    results.push(Ok(()));
+                    valid_slots.push(false);
+                    continue;
+                };
+                let mut bad: Option<Error> = None;
+                for (cid, _) in payload.iter_mem_ops() {
+                    if let Some(cf) = cfs_guard.get(&cid).filter(|c| !c.is_dropped()) {
+                        if !target_cfs.iter().any(|c| c.id == cid) {
+                            target_cfs.push(Arc::clone(cf));
+                        }
+                    } else {
+                        bad = Some(Error::ColumnFamilyDropped(cid));
+                        break;
+                    }
                 }
-            }
-            if let Some(err) = bad {
-                results.push(Err(err));
-                valid_slots.push(false);
-            } else {
-                total_ops += payload.len() as u64;
-                if !s.disable_wal {
-                    wal_count += payload.len();
+                if let Some(err) = bad {
+                    results.push(Err(err));
+                    valid_slots.push(false);
+                } else {
+                    total_ops += payload.len() as u64;
+                    logical_bytes += payload.logical_bytes();
+                    if !s.disable_wal {
+                        wal_count += payload.len();
+                    }
+                    results.push(Ok(()));
+                    valid_slots.push(true);
                 }
-                results.push(Ok(()));
-                valid_slots.push(true);
             }
         }
 
         if total_ops == 0 {
             return Ok(results);
+        }
+
+        for cf in &target_cfs {
+            let _ = self.ensure_active_mem_ready_for_wal(cf, any_sync)?;
         }
 
         let first_seq = self.next_seq.fetch_add(total_ops, Ordering::Relaxed);
@@ -153,13 +167,16 @@ impl DbInner {
         }
 
         self.write_thread.wait_mem_stage_idle();
+        let cfs_guard = self.cf_registry.read_cfs();
         let mut cf_mems = Vec::new();
         let ops = slots
             .iter()
             .enumerate()
             .filter(|&(i, _)| valid_slots[i])
             .flat_map(|(_, s)| slot_payload_iter_mem(s));
-        let total_delta = self.apply_ops_to_cf_mems(first_seq, ops, &cfs_guard, &mut cf_mems)?;
+        let total_delta =
+            self.apply_ops_to_cf_mems(first_seq, last_seq, ops, &cfs_guard, &mut cf_mems)?;
+        self.record_logical_write_bytes(logical_bytes);
         self.finish_mem_commit(last_seq, total_delta, &cf_mems, any_sync)?;
         Ok(results)
     }
@@ -170,11 +187,13 @@ impl DbInner {
     ) -> GroupPlan<ParallelMemGroup> {
         let mut total_ops = 0u64;
         let mut wal_count = 0usize;
+        let mut logical_bytes = 0u64;
         let mut any_sync = false;
         for s in slots {
             any_sync |= s.sync;
             if let Some(p) = s.payload.as_ref() {
                 total_ops += p.len() as u64;
+                logical_bytes += p.logical_bytes();
                 if !s.disable_wal {
                     wal_count += p.len();
                 }
@@ -200,7 +219,7 @@ impl DbInner {
 
         if slots.len() >= 2 && total_ops >= PARALLEL_MEMTABLE_MIN_OPS as u64 {
             let targets = ParallelTargets::Single(active_mem);
-            return build_parallel_plan(slots, targets, first_seq, last_seq);
+            return build_parallel_plan(slots, targets, first_seq, last_seq, logical_bytes);
         }
 
         self.write_thread.wait_mem_stage_idle();
@@ -212,6 +231,7 @@ impl DbInner {
             Ok(d) => d,
             Err(e) => return GroupPlan::SerialAll(Err(e)),
         };
+        self.record_logical_write_bytes(logical_bytes);
         if let Err(e) =
             self.finish_single_cf_commit(last_seq, total_delta, default_cf, &active_mem, any_sync)
         {
@@ -226,6 +246,7 @@ impl DbInner {
     ) -> GroupPlan<ParallelMemGroup> {
         let mut total_ops = 0u64;
         let mut wal_count = 0usize;
+        let mut logical_bytes = 0u64;
         let mut any_sync = false;
         let mut cf_mems: Vec<(u32, Arc<ColumnFamilyData>, Arc<MemTable>)> = Vec::with_capacity(4);
         let cfs_guard = self.cf_registry.read_cfs();
@@ -245,6 +266,7 @@ impl DbInner {
                 }
             }
             total_ops += payload.len() as u64;
+            logical_bytes += payload.logical_bytes();
             if !s.disable_wal {
                 wal_count += payload.len();
             }
@@ -258,16 +280,11 @@ impl DbInner {
         }
         let first_seq = self.next_seq.fetch_add(total_ops, Ordering::Relaxed);
         let last_seq = first_seq + total_ops - 1;
-        for (_, cf, _) in &mut cf_mems {
-            let ready = match self.ensure_active_mem_ready_for_wal(cf, any_sync) {
+        for (_, cf, mem) in &mut cf_mems {
+            *mem = match self.ensure_active_mem_ready_for_wal(cf, any_sync) {
                 Ok(m) => m,
                 Err(e) => return GroupPlan::Serial(Err(e)),
             };
-            // 更新目标 mem 引用
-            let _ = ready;
-        }
-        for (_, cf, mem) in &mut cf_mems {
-            *mem = Arc::clone(&cf.super_version.load().active_mem);
         }
         if self.db_options.use_wal
             && wal_count > 0
@@ -276,7 +293,13 @@ impl DbInner {
             return GroupPlan::Serial(Err(e));
         }
         drop(cfs_guard);
-        build_parallel_plan(slots, ParallelTargets::Multi(cf_mems), first_seq, last_seq)
+        build_parallel_plan(
+            slots,
+            ParallelTargets::Multi(cf_mems),
+            first_seq,
+            last_seq,
+            logical_bytes,
+        )
     }
 
     pub fn run_parallel_mem_task(
@@ -308,6 +331,7 @@ impl DbInner {
     pub fn finalize_parallel_mem_task(&self, group: &ParallelMemGroup) -> Result<()> {
         let total_delta = group.total_delta.load(Ordering::Relaxed);
         self.reserve_mem_delta(total_delta);
+        self.record_logical_write_bytes(group.logical_bytes);
         self.committed_seq.store(group.last_seq, Ordering::Release);
         let needs_freeze = match &group.targets {
             ParallelTargets::Single(mem) => {
@@ -329,6 +353,7 @@ fn build_parallel_plan(
     targets: ParallelTargets,
     first_seq: SequenceNumber,
     last_seq: SequenceNumber,
+    logical_bytes: u64,
 ) -> GroupPlan<ParallelMemGroup> {
     let mut cur_seq = first_seq;
     for s in slots {
@@ -341,6 +366,7 @@ fn build_parallel_plan(
             targets,
             last_seq,
             total_delta: AtomicUsize::new(0),
+            logical_bytes,
         },
     }
 }
@@ -350,13 +376,19 @@ fn apply_slot_multi_cf(
     start_seq: SequenceNumber,
     payload: &WritePayload,
 ) -> Result<usize> {
+    if payload.is_empty() {
+        return Ok(0);
+    }
+    let last_seq = start_seq + payload.len() as u64 - 1;
+    for (_, _, mem) in cf_mems {
+        mem.ensure_writable_range(start_seq, last_seq)?;
+    }
     let mut accs = vec![CfStatsAcc::new(); cf_mems.len()];
     for (idx, (cid, mem_op)) in payload.iter_mem_ops().enumerate() {
         let cur_seq = start_seq + idx as u64;
         let Some(pos) = cf_mems.iter().position(|(id, _, _)| *id == cid) else {
             continue;
         };
-        cf_mems[pos].2.ensure_writable_range(cur_seq, cur_seq)?;
         let (p, r, d) = cf_mems[pos].2.insert_unchecked_op(cur_seq, mem_op);
         accs[pos].record(cur_seq, p, r, d);
     }

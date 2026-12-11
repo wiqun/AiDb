@@ -4,7 +4,7 @@
 
 ## 1. 测试代码位置与运行命令
 
-- **代码位置**: `src/sstable/{reader,reader_cache,iterator}.rs` 底部 `#[cfg(test)] mod tests`.
+- **代码位置**: `src/sstable/{reader,reader_cache,iterator}.rs` 底部 `#[cfg(test)] mod tests` 及 `src/sstable/reader_tests.rs`.
 - **按需执行命令**:
 
 ```sh
@@ -23,3 +23,4 @@ cargo test sstable::
 | `[W] `SstReaderCache` 命中, 驱逐与容量淘汰` | 重复打开同一文件号, 调用 `evict`, 以及写入超过 `max_open_files` 的文件集合 | 命中复用同一 `Arc<SSTableReader>`; `evict` 精确移除; 超限触发有界淘汰 |
 | `[W] 双向 `SSTableIterator` 跨块遍历` | 构造至少跨 `5` 个 `DataBlock` 的数据集执行全量正反扫描与随机 `seek`/`seek_for_prev` | 所有遍历方向与定位结果与预期有序序列 100% 一致 |
 | `[W] 顺序预读与 `FaultFs` 损坏回退` | 大文件前向顺序扫描触发预读, 并在块读取或后半段注入 `FaultFs` 错误/损坏 | 正常段完整产出, 损坏块准确暴露 `Error::Corruption` 且 `status()` 返回非 `Ok` |
+| `[W] `BlockIterator` 懒重启点与二次查找语义` `[Regression]` | 连续前向 `next()` 与同块回溯 `seek` / `seek_for_prev` | 懒更新 `restart_index` 在任意正向/反向重定位后与基线二分结果完全一致 |

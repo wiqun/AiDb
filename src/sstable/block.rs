@@ -578,13 +578,6 @@ impl BlockIterator {
         }
         Ok(left)
     }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn value_bytes(&self) -> Bytes {
-        self.block.data.slice(self.value_start..self.value_end)
-    }
 }
 
 impl InternalIterator for BlockIterator {

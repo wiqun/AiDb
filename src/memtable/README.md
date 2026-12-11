@@ -22,6 +22,6 @@
 
 ## 4. 关联决策与详细契约导航
 
-- 关联决策: [ADR-0002](../../.agents/adr/0002-multi-instance-and-column-family.md), [ADR-0006](../../.agents/adr/0006-superversion-cache-and-group-commit.md), [ADR-0009](../../.agents/adr/0009-adaptive-write-thread-and-nonblocking-write-path.md).
+- 关联决策: [多实例/CF ADR-0002](../../.agents/adr/0002-multi-instance-and-column-family.md), [SuperVersion ADR-0006](../../.agents/adr/0006-superversion-cache-and-group-commit.md), [并发写路径 ADR-0009](../../.agents/adr/0009-adaptive-write-thread-and-nonblocking-write-path.md), [内联键与合并刷盘 ADR-0016](../../.agents/adr/0016-pipelined-write-wal-wire-format-and-flush-merge.md).
 - 并发内存表, 冻结与多版本点查规约: [specs/memtable-and-lookup.md](./specs/memtable-and-lookup.md) | 对应组件白盒: [specs/memtable-and-lookup-test.md](./specs/memtable-and-lookup-test.md)
 - 双向内部迭代器规约: [specs/iterator.md](./specs/iterator.md) | 对应组件白盒: [specs/iterator-test.md](./specs/iterator-test.md)

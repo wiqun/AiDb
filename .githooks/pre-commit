@@ -21,26 +21,32 @@ if echo "$staged" | grep -q '^src/' && ! echo "$staged" | grep -q '\.md$'; then
     echo "Notice: 本次提交修改了 src/ 源码但未包含 .md 文档变更, 请确认是否需要同步更新组件 specs/ 契约或 GLOSSARY.md."
 fi
 
-# 3. 按项目语言触发代码格式化与静态检查 (示例: Rust Cargo 项目自动检测)
+# 3. 源码单文件 <= 800 行门禁
+oversized_rs="$(echo "$staged" | grep -E '^(src|bench)/.*\.rs$' || true)"
+if [ -n "$oversized_rs" ]; then
+    while IFS= read -r f; do
+        [ -f "$f" ] || continue
+        lines=$(wc -l < "$f" | tr -d ' ')
+        if [ "$lines" -gt 800 ]; then
+            echo "ERROR: 单文件超过 800 行上限 ($lines 行): $f (请先拆分后再提交)" >&2
+            exit 1
+        fi
+    done <<< "$oversized_rs"
+fi
+
+# 4. 按项目语言触发代码格式化与静态检查 (与 CI 对齐: 默认 + --all-features)
 if [ -f "Cargo.toml" ] && echo "$staged" | grep -qE '(\.rs$|Cargo\.(toml|lock)$)'; then
     cargo fmt --check
+    cargo clippy --all-targets -- -D warnings
     cargo clippy --all-targets --all-features -- -D warnings
 fi
 
-if [ -f ".agents/tests/Cargo.toml" ] && echo "$staged" | grep -qE '^\.agents/tests/.*(\.rs$|Cargo\.(toml|lock)$)'; then
-    if [ "$(uname -s)" = "Darwin" ]; then
-        if [ -f "/Library/Developer/CommandLineTools/usr/lib/libclang.dylib" ]; then
-            export LIBCLANG_PATH="${LIBCLANG_PATH:-/Library/Developer/CommandLineTools/usr/lib}"
-            export DYLD_FALLBACK_LIBRARY_PATH="${DYLD_FALLBACK_LIBRARY_PATH:-/Library/Developer/CommandLineTools/usr/lib}"
-            cargo clippy --manifest-path .agents/tests/Cargo.toml --all-targets -- -D warnings
-        elif [ -n "${LIBCLANG_PATH:-}" ]; then
-            cargo clippy --manifest-path .agents/tests/Cargo.toml --all-targets -- -D warnings
-        else
-            echo "Warning: macOS 未检测到 libclang.dylib, 跳过 rocksdb 后端改为 --no-default-features 检查."
-            cargo clippy --manifest-path .agents/tests/Cargo.toml --no-default-features --all-targets -- -D warnings
-        fi
+# 5. Python 基准编排器单元测试
+if echo "$staged" | grep -qE '^\.agents/tests/benchmark/'; then
+    if command -v uv >/dev/null 2>&1; then
+        uv run python -m unittest discover -s .agents/tests/benchmark/tests
     else
-        cargo clippy --manifest-path .agents/tests/Cargo.toml --all-targets -- -D warnings
+        python3 -m unittest discover -s .agents/tests/benchmark/tests
     fi
 fi
 

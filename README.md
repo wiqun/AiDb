@@ -21,13 +21,13 @@
 ### 环境依赖
 
 - Rust >= 1.100 (最新稳定版)
-- Python >= 3.15 与 `uv` >= 0.13 (用于文档门禁与工程看板脚本)
+- Python >= 3.12 与 `uv` >= 0.13 (用于文档门禁与工程看板脚本)
 
 ### 构建与测试
 
 ```sh
 cargo build --release
-cargo test --all-features
+cargo test --lib --all-features
 ```
 
 ## 架构目录导航

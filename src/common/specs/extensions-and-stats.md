@@ -21,7 +21,7 @@ sequenceDiagram
 ```
 
 - **执行时序不变量**: 归并热路径先执行 `MergeOperator` 折叠, 仅对产出的最终 `Put` 调用 `CompactionFilter::filter_with_reader`; `CompactionRemovalListener` 严格延后至 `SuperVersion` 原子切换之后在 `db` 层触发, 确保监听器内点查看到最新视图.
-- **实例级指标隔离**: `Statistics` 按 `DB` 实例创建或注入, 全热路径仅做 `AtomicU64` 原子操作, 不引入 OTel 或 Prometheus SDK 依赖.
+- **实例级指标隔离**: `Statistics` 按 `DB` 实例创建或注入, 全热路径采用分片无锁原子计数 (`op_counts`) 与 `1/64` 采样门控 (`(count & 63) == 0`) 采集 `op_durations` 直方图, 不引入 OTel 或 Prometheus SDK 依赖.
 
 ## 2. 扩展接口定义
 

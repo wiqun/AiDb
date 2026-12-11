@@ -286,6 +286,13 @@ def _check_adr_dir(root: Path, adr_dir: Path, cfg: dict) -> list[str]:
             for req in required_headings:
                 if req not in headings:
                     errors.append(f"ADR 缺少必填章节: {rel} 缺少 `{req}`")
+            h1 = next((line for line in prose_lines if line.startswith("# ")), "")
+            m_h1 = re.match(r"^#\s+ADR-(\d{4}):", h1)
+            m_fn = re.match(r"^(\d{4})-", p.name)
+            if m_fn and (not m_h1 or m_h1.group(1) != m_fn.group(1)):
+                errors.append(
+                    f"ADR 标题编号与文件名不一致: {rel} (文件名 {m_fn.group(1)}, H1 `{h1}`)"
+                )
     return errors
 
 
@@ -446,7 +453,7 @@ def check_architecture_adr_list(root: Path, manifest: dict) -> list[str]:
     if not cfg.get("forbid_adr_list", True):
         return []
     targets = [cfg.get("file", "ARCHITECTURE.md"), ".agents/tests/README.md"]
-    adr_link_re = re.compile(r"\]\([^)]*(?:\.agents/(?:tests/)?|\./|\.\./)adr/[0-9]{4}-[^)]+\.md\)")
+    adr_link_re = re.compile(r"\]\([^)]*(?:\.agents/|\./|\.\./)adr/[0-9]{4}-[^)]+\.md\)")
     errors: list[str] = []
     for rel_path in dict.fromkeys(targets):
         target = root / rel_path

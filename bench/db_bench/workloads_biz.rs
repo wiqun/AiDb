@@ -240,11 +240,18 @@ pub fn run_bulk_ingest(
     let sst_path = cfg.db_path.join("bulk_ingest_tmp.sst");
     let pool = ValuePool::new(cfg.seed ^ 0x424B, cfg.value_size, cfg.compression_ratio);
     let mut val_cursor = pool.initial_cursor(0);
-    let opts = SSTableBuilderOptions {
+    let cf_for_ingest = ColumnFamilyOptions {
         block_size: cfg.block_size,
         compression: cfg.compression,
-        ..SSTableBuilderOptions::default()
+        bloom_false_positive_rate: if cfg.bloom_bits > 0 {
+            let ln2 = std::f64::consts::LN_2;
+            (-(cfg.bloom_bits as f64) * ln2 * ln2).exp()
+        } else {
+            0.0
+        },
+        ..ColumnFamilyOptions::default()
     };
+    let opts = SSTableBuilderOptions::from_cf_options(0, 0, &cf_for_ingest, 0);
     let before = stats.snapshot();
     let start = Instant::now();
     let mut rec = LatencyRecorder::new();
