@@ -485,15 +485,8 @@ impl BlockIterator {
         }
 
         let offset = self.current_offset;
-        let slice = &self.block.data[offset..data_end];
-        let (shared, n1) = decode_varint32(slice)?;
-        let (non_shared, n2) = decode_varint32(&slice[n1..])?;
-        let (val_len, n3) = decode_varint32(&slice[n1 + n2..])?;
-
-        let shared = shared as usize;
-        let non_shared = non_shared as usize;
-        let val_len = val_len as usize;
-        let header_len = n1 + n2 + n3;
+        let (shared, non_shared, val_len, header_len) =
+            decode_entry_header(&self.block.data[offset..data_end])?;
 
         if shared > self.key.len() || offset + header_len + non_shared + val_len > data_end {
             return Err(Error::Corruption("corrupted block entry length".into()));
@@ -509,14 +502,6 @@ impl BlockIterator {
         self.apply_global_seqno_to_key();
         self.value_start = val_start;
         self.value_end = val_end;
-
-        while self.restart_index + 1 < self.block.num_restarts {
-            if self.block.restart_offset(self.restart_index + 1)? <= offset {
-                self.restart_index += 1;
-            } else {
-                break;
-            }
-        }
         Ok(true)
     }
 
@@ -719,19 +704,35 @@ impl InternalIterator for BlockIterator {
             return;
         }
         let original = self.current_offset;
-        while match self.block.restart_offset(self.restart_index) {
-            Ok(off) => off >= original,
+        if self.block.num_restarts == 0 || original == 0 {
+            self.invalidate();
+            return;
+        }
+        let first_off = match self.block.restart_offset(0) {
+            Ok(off) => off,
             Err(e) => {
                 self.set_error(e);
                 return;
             }
-        } {
-            if self.restart_index == 0 {
-                self.invalidate();
-                return;
-            }
-            self.restart_index -= 1;
+        };
+        if first_off >= original {
+            self.invalidate();
+            return;
         }
+        let mut left = 0usize;
+        let mut right = self.block.num_restarts - 1;
+        while left < right {
+            let mid = (left + right).div_ceil(2);
+            match self.block.restart_offset(mid) {
+                Ok(off) if off < original => left = mid,
+                Ok(_) => right = mid - 1,
+                Err(e) => {
+                    self.set_error(e);
+                    return;
+                }
+            }
+        }
+        self.restart_index = left;
 
         if let Err(e) = self
             .seek_to_restart_point(self.restart_index)
