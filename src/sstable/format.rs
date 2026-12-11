@@ -198,6 +198,12 @@ pub fn read_block(
         .checked_add(BLOCK_TRAILER_SIZE)
         .ok_or_else(|| Error::Corruption("block total size overflow".into()))?;
 
+    const STACK_BLOCK_LIMIT: usize = 8192;
+    if total_len <= STACK_BLOCK_LIMIT {
+        let mut stack_buf = [0u8; STACK_BLOCK_LIMIT];
+        file.read_exact_at(handle.offset, &mut stack_buf[..total_len])?;
+        return decode_raw_block(&stack_buf[..total_len], handle.offset, verify_checksums);
+    }
     let mut raw_buf = vec![0u8; total_len];
     file.read_exact_at(handle.offset, &mut raw_buf)?;
     decode_raw_block(&raw_buf, handle.offset, verify_checksums)

@@ -228,13 +228,14 @@ impl DbInner {
                 self.write_wal_iter(first_seq, payload.len(), payload.iter_wal_refs(), sync)?;
             }
             let default_cf = self.cf_registry.default_cf();
-            let active_mem = Arc::clone(&default_cf.super_version.load().active_mem);
+            let sv = default_cf.super_version.load();
+            let active_mem = &sv.active_mem;
             let delta = active_mem.apply_batch(
                 first_seq,
                 payload.len(),
                 payload.iter_mem_ops().map(|(_, op)| op),
             )?;
-            return self.finish_single_cf_commit(last_seq, delta, default_cf, &active_mem, sync);
+            return self.finish_single_cf_commit(last_seq, delta, default_cf, active_mem, sync);
         }
 
         // 存在额外列族或跨列族写时走标准多 CF 路径

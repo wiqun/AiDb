@@ -200,6 +200,30 @@ impl<'a> SstReadEnv<'a> {
         )
         .with_reader_cache(Arc::clone(self.reader_cache))
     }
+
+    /// 命中 `SstReaderCache` 时零 `PathBuf`/`FilterPolicy` 堆分配地借用 `&SSTableReader`.
+    pub fn with_sst_reader<R, F>(
+        &self,
+        file_number: u64,
+        global_seqno: SequenceNumber,
+        cf_options: &ColumnFamilyOptions,
+        use_reader: F,
+    ) -> Result<R>
+    where
+        F: FnOnce(&crate::sstable::SSTableReader) -> Result<R>,
+    {
+        self.reader_cache.get_or_open_with(
+            file_number,
+            || {
+                let path = crate::sstable::sst_path(self.db_dir, file_number);
+                let opts = self
+                    .base_open_options(cf_options)
+                    .with_file(file_number, global_seqno);
+                crate::sstable::SSTableReader::open(self.fs.as_ref(), &path, opts)
+            },
+            use_reader,
+        )
+    }
 }
 
 enum StepOutcome {
@@ -356,10 +380,12 @@ fn lookup_single_sst(
     merge_op: Option<&dyn MergeOperator>,
     operands_newest_first: &mut Vec<Bytes>,
 ) -> Result<StepOutcome> {
-    let opener = env.opener(&sv.cf_options);
-    let lookup = opener.with_reader(meta.file_number, meta.global_seqno, |reader| {
-        reader.get(read_opts, user_key, read_seq)
-    })?;
+    let lookup = env.with_sst_reader(
+        meta.file_number,
+        meta.global_seqno,
+        &sv.cf_options,
+        |reader| reader.get(read_opts, user_key, read_seq),
+    )?;
     apply_point_lookup(lookup, user_key, merge_op, operands_newest_first)
 }
 
