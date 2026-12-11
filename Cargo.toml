@@ -46,3 +46,7 @@ path = "bench/db_bench/main.rs"
 
 [lints.clippy]
 all = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

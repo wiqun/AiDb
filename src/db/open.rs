@@ -69,6 +69,7 @@ pub(crate) fn open_db(
     let manifest_cfg = ManifestConfig {
         max_manifest_size: opts.max_manifest_size,
         default_max_levels,
+        use_fsync: opts.use_fsync,
     };
 
     let mut vs = if exists {
@@ -278,6 +279,7 @@ pub(crate) fn list_cfs(path: impl AsRef<Path>, opts: &DbOptions) -> Result<Vec<S
         ManifestConfig {
             max_manifest_size: opts.max_manifest_size,
             default_max_levels: 7,
+            use_fsync: opts.use_fsync,
         },
     )?;
     Ok(vs

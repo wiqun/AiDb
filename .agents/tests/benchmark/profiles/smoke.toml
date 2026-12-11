@@ -9,6 +9,7 @@ threads = 1
 value_size = 256
 compression_type = "lz4"
 cache_size = 16777216
+max_write_buffer_number = 4
 max_background_jobs = 6
 level_compaction_dynamic_level_bytes = true
 
@@ -29,5 +30,6 @@ value_size = 256
 compression_type = "lz4"
 cache_size = 16777216
 bloom_bits = 10
+max_write_buffer_number = 4
 max_background_jobs = 6
 level_compaction_dynamic_level_bytes = true

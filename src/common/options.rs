@@ -67,6 +67,7 @@ pub struct DbOptions {
     pub max_background_flushes: usize,
     pub max_background_compactions: usize,
     pub delayed_write_rate_bytes_per_sec: u64,
+    pub use_fsync: bool,
     #[serde(skip)]
     pub fs: Option<Arc<dyn FileSystem>>,
     #[serde(skip)]
@@ -93,6 +94,7 @@ impl fmt::Debug for DbOptions {
                 "delayed_write_rate_bytes_per_sec",
                 &self.delayed_write_rate_bytes_per_sec,
             )
+            .field("use_fsync", &self.use_fsync)
             .finish()
     }
 }
@@ -111,6 +113,7 @@ impl Default for DbOptions {
             max_background_flushes: 2,
             max_background_compactions: 4,
             delayed_write_rate_bytes_per_sec: (16 * MIB) as u64,
+            use_fsync: false,
             fs: None,
             statistics: None,
         }

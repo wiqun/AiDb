@@ -125,11 +125,11 @@ pub(crate) fn append_encoded_block(
     offset: u64,
 ) -> Result<(BlockHandle, CompressionType)> {
     compression.validate_supported()?;
-    let actual_comp = compress_into_buf(raw, compression, compress_buf)?;
+    let (actual_comp, comp_len) = compress_into_buf(raw, compression, compress_buf)?;
     let payload: &[u8] = if actual_comp == CompressionType::None {
         raw
     } else {
-        compress_buf.as_slice()
+        &compress_buf[..comp_len]
     };
 
     let frame_start = out.len();
@@ -225,25 +225,28 @@ fn compress_into_buf(
     raw: &[u8],
     compression: CompressionType,
     out: &mut Vec<u8>,
-) -> Result<CompressionType> {
+) -> Result<(CompressionType, usize)> {
     if compression == CompressionType::None || raw.is_empty() {
-        return Ok(CompressionType::None);
+        return Ok((CompressionType::None, 0));
     }
     match compression {
-        CompressionType::None => Ok(CompressionType::None),
+        CompressionType::None => Ok((CompressionType::None, 0)),
         CompressionType::Lz4 => {
             let raw_len = u32::try_from(raw.len())
                 .map_err(|_| Error::InvalidArgument("block exceeds u32::MAX for lz4".into()))?;
             let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
-            out.resize(4 + max_out, 0);
+            let needed = 4 + max_out;
+            if out.len() < needed {
+                out.resize(needed, 0);
+            }
             out[..4].copy_from_slice(&raw_len.to_le_bytes());
-            let written = lz4_flex::block::compress_into(raw, &mut out[4..])
+            let written = lz4_flex::block::compress_into(raw, &mut out[4..needed])
                 .map_err(|e| Error::InvalidState(format!("lz4 compress failed: {e}")))?;
-            out.truncate(4 + written);
-            if out.len() < raw.len() {
-                Ok(CompressionType::Lz4)
+            let total = 4 + written;
+            if total < raw.len() {
+                Ok((CompressionType::Lz4, total))
             } else {
-                Ok(CompressionType::None)
+                Ok((CompressionType::None, 0))
             }
         }
         CompressionType::Snappy => {
@@ -251,19 +254,21 @@ fn compress_into_buf(
                 .compress_vec(raw)
                 .map_err(|e| Error::InvalidState(format!("snappy compress failed: {e}")))?;
             if compressed.len() < raw.len() {
+                let len = compressed.len();
                 *out = compressed;
-                Ok(CompressionType::Snappy)
+                Ok((CompressionType::Snappy, len))
             } else {
-                Ok(CompressionType::None)
+                Ok((CompressionType::None, 0))
             }
         }
         CompressionType::Zstd => {
             let compressed = compress_zstd(raw)?;
             if compressed.len() < raw.len() {
+                let len = compressed.len();
                 *out = compressed;
-                Ok(CompressionType::Zstd)
+                Ok((CompressionType::Zstd, len))
             } else {
-                Ok(CompressionType::None)
+                Ok((CompressionType::None, 0))
             }
         }
     }

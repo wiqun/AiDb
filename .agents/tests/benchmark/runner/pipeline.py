@@ -172,9 +172,8 @@ class BenchPipeline:
                 if not skip_warmup and spec.warmup_mode == "in_process":
                     warm_bms = spec.warmup_benchmarks or ["readtocache"]
                     warmup_info = {"mode": "in_process", "windows": len(warm_bms), "converged": True}
-                    mid = ["resetstats"] if getattr(self._exec, "engine", "aidb") == "rocksdb" else []
                     measured = self._exec.run(
-                        benchmarks=[*warm_bms, *mid, *spec.benchmarks],
+                        benchmarks=[*warm_bms, *spec.benchmarks],
                         db_dir=self._db_dir,
                         params=spec.params,
                         use_existing_db=use_existing or bool(spec.seed_benchmarks),
@@ -201,10 +200,9 @@ class BenchPipeline:
                 if logical_dataset_bytes > 0 and disk_bytes > 0:
                     sa = disk_bytes / logical_dataset_bytes
                     for w in workloads:
-                        if w.get("space_amplification") is None:
-                            w["space_amplification"] = sa
+                        w["space_amplification"] = sa
                 stats_snap = dict(measured.get("stats_snapshot", {}))
-                if disk_bytes > 0 and "disk_bytes" not in stats_snap:
+                if disk_bytes > 0:
                     stats_snap["disk_bytes"] = disk_bytes
 
                 if measured.get("alignment_notes") and not notes:

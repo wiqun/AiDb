@@ -40,6 +40,7 @@ pub struct SSTableBuilderOptions {
     pub prefix_extractor: Option<Arc<dyn SliceTransform>>,
     pub creation_time: u64,
     pub oldest_key_time: u64,
+    pub use_fsync: bool,
 }
 
 impl Default for SSTableBuilderOptions {
@@ -54,11 +55,18 @@ impl Default for SSTableBuilderOptions {
             prefix_extractor: None,
             creation_time: 0,
             oldest_key_time: 0,
+            use_fsync: false,
         }
     }
 }
 
 impl SSTableBuilderOptions {
+    /// 设置落盘时是否使用 `sync_all` (`fsync`), 默认 `false` (`sync_data` / `fdatasync`).
+    pub fn with_use_fsync(mut self, use_fsync: bool) -> Self {
+        self.use_fsync = use_fsync;
+        self
+    }
+
     /// 从 `ColumnFamilyOptions` 与目标层号构造 `SSTableBuilderOptions`.
     pub fn from_cf_options(
         cf_id: u32,
@@ -86,6 +94,7 @@ impl SSTableBuilderOptions {
             prefix_extractor: cf.prefix_extractor.clone(),
             creation_time: now_secs,
             oldest_key_time: now_secs,
+            use_fsync: false,
         }
     }
 }
@@ -116,6 +125,11 @@ pub struct SSTableBuilder {
     filter_key_ends: Vec<usize>,
     prefix_key_buf: Vec<u8>,
     prefix_key_ends: Vec<usize>,
+    filter_hashes: Vec<(u64, u64)>,
+    prefix_hashes: Vec<(u64, u64)>,
+    last_prefix: Vec<u8>,
+    use_streaming_filter: bool,
+    ik_scratch: Vec<u8>,
     range_tombstones: Vec<RangeTombstone>,
     smallest_key: Option<Vec<u8>>,
     largest_key: Option<Vec<u8>>,
@@ -149,6 +163,10 @@ impl SSTableBuilder {
             ..SstProperties::default()
         };
 
+        let use_streaming_filter = options
+            .filter_policy
+            .as_ref()
+            .is_some_and(|p| p.hash_key_for_filter(&[]).is_some());
         Ok(Self {
             writer,
             data_block: BlockBuilder::new(
@@ -165,6 +183,11 @@ impl SSTableBuilder {
             filter_key_ends: Vec::new(),
             prefix_key_buf: Vec::new(),
             prefix_key_ends: Vec::new(),
+            filter_hashes: Vec::new(),
+            prefix_hashes: Vec::new(),
+            last_prefix: Vec::new(),
+            use_streaming_filter,
+            ik_scratch: Vec::with_capacity(64),
             range_tombstones: Vec::new(),
             smallest_key: None,
             largest_key: None,
@@ -187,6 +210,25 @@ impl SSTableBuilder {
 
     pub fn num_entries(&self) -> u64 {
         self.properties.num_entries
+    }
+
+    /// 零分配组装 `(user_key, seq, vtype)` 追加一条严格递增记录.
+    pub fn add_parts(
+        &mut self,
+        user_key: &[u8],
+        seq: SequenceNumber,
+        vtype: ValueType,
+        value: &[u8],
+    ) -> Result<()> {
+        let mut ik = std::mem::take(&mut self.ik_scratch);
+        ik.clear();
+        ik.reserve(user_key.len() + 8);
+        ik.extend_from_slice(user_key);
+        let packed = (!(seq << 8) & !0xff) | u64::from(vtype as u8);
+        ik.extend_from_slice(&packed.to_be_bytes());
+        let res = self.add(&ik, value);
+        self.ik_scratch = ik;
+        res
     }
 
     /// 追加一条严格递增的 `InternalKey` 记录.
@@ -232,16 +274,20 @@ impl SSTableBuilder {
 
         if self.options.filter_policy.is_some() {
             let user_key = extract_user_key(internal_key);
-            append_dedup_key(
-                &mut self.filter_key_buf,
-                &mut self.filter_key_ends,
-                user_key,
-            );
-            if let Some(extractor) = &self.options.prefix_extractor
-                && extractor.in_domain(user_key)
-            {
-                let prefix = extractor.transform(user_key);
-                append_dedup_key(&mut self.prefix_key_buf, &mut self.prefix_key_ends, prefix);
+            if self.use_streaming_filter {
+                self.record_streaming_filter(user_key);
+            } else {
+                append_dedup_key(
+                    &mut self.filter_key_buf,
+                    &mut self.filter_key_ends,
+                    user_key,
+                );
+                if let Some(extractor) = &self.options.prefix_extractor
+                    && extractor.in_domain(user_key)
+                {
+                    let prefix = extractor.transform(user_key);
+                    append_dedup_key(&mut self.prefix_key_buf, &mut self.prefix_key_ends, prefix);
+                }
             }
         }
 
@@ -319,7 +365,11 @@ impl SSTableBuilder {
 
         self.flush_write_buf()?;
         self.writer.flush()?;
-        self.writer.sync_all()?;
+        if self.options.use_fsync {
+            self.writer.sync_all()?;
+        } else {
+            self.writer.sync_data()?;
+        }
 
         Ok(SstBuildOutput {
             file_size: self.offset,
@@ -388,19 +438,28 @@ impl SSTableBuilder {
     fn write_meta_blocks(&mut self) -> Result<BlockHandle> {
         let mut meta_entries: Vec<(String, BlockHandle)> = Vec::new();
 
-        if let Some(policy) = self.options.filter_policy.clone()
-            && !self.filter_key_ends.is_empty()
-        {
-            let filter_bytes =
-                build_filter_from_buf(&*policy, &self.filter_key_buf, &self.filter_key_ends);
-            let handle = self.write_encoded_block(&filter_bytes, CompressionType::None)?;
-            self.properties.filter_size = handle.size;
-            meta_entries.push((format!("{FILTER_BLOCK_PREFIX}{}", policy.name()), handle));
-
-            if !self.prefix_key_ends.is_empty() {
-                let pf_bytes =
-                    build_filter_from_buf(&*policy, &self.prefix_key_buf, &self.prefix_key_ends);
-                let pf_handle = self.write_encoded_block(&pf_bytes, CompressionType::None)?;
+        if let Some(policy) = self.options.filter_policy.clone() {
+            let f_bytes = build_filter_payload(
+                policy.as_ref(),
+                self.use_streaming_filter,
+                &self.filter_hashes,
+                &self.filter_key_buf,
+                &self.filter_key_ends,
+            );
+            if let Some(bytes) = f_bytes {
+                let handle = self.write_encoded_block(&bytes, CompressionType::None)?;
+                self.properties.filter_size = handle.size;
+                meta_entries.push((format!("{FILTER_BLOCK_PREFIX}{}", policy.name()), handle));
+            }
+            let pf_bytes = build_filter_payload(
+                policy.as_ref(),
+                self.use_streaming_filter,
+                &self.prefix_hashes,
+                &self.prefix_key_buf,
+                &self.prefix_key_ends,
+            );
+            if let Some(bytes) = pf_bytes {
+                let pf_handle = self.write_encoded_block(&bytes, CompressionType::None)?;
                 self.properties.filter_size += pf_handle.size;
                 meta_entries.push((
                     format!("{PREFIX_FILTER_BLOCK_PREFIX}{}", policy.name()),
@@ -463,6 +522,28 @@ impl SSTableBuilder {
         self.note_seqno(seq);
     }
 
+    fn record_streaming_filter(&mut self, user_key: &[u8]) {
+        let Some(policy) = self.options.filter_policy.as_deref() else {
+            return;
+        };
+        let is_dup = !self.last_key.is_empty() && extract_user_key(&self.last_key) == user_key;
+        if !is_dup && let Some(h) = policy.hash_key_for_filter(user_key) {
+            self.filter_hashes.push(h);
+        }
+        if let Some(extractor) = &self.options.prefix_extractor
+            && extractor.in_domain(user_key)
+        {
+            let prefix = extractor.transform(user_key);
+            if self.prefix_hashes.is_empty() || self.last_prefix.as_slice() != prefix {
+                self.last_prefix.clear();
+                self.last_prefix.extend_from_slice(prefix);
+                if let Some(h) = policy.hash_key_for_filter(prefix) {
+                    self.prefix_hashes.push(h);
+                }
+            }
+        }
+    }
+
     fn record_entry_stats(&mut self, internal_key: &[u8], value: &[u8], vtype: ValueType) {
         self.properties.num_entries += 1;
         self.properties.raw_key_size += internal_key.len() as u64;
@@ -489,14 +570,28 @@ fn append_dedup_key(buf: &mut Vec<u8>, ends: &mut Vec<usize>, key: &[u8]) {
     }
 }
 
-fn build_filter_from_buf(policy: &dyn FilterPolicy, buf: &[u8], ends: &[usize]) -> Vec<u8> {
-    let mut refs: Vec<&[u8]> = Vec::with_capacity(ends.len());
-    let mut start = 0usize;
-    for &end in ends {
-        refs.push(&buf[start..end]);
-        start = end;
+fn build_filter_payload(
+    policy: &dyn FilterPolicy,
+    streaming: bool,
+    hashes: &[(u64, u64)],
+    buf: &[u8],
+    ends: &[usize],
+) -> Option<Vec<u8>> {
+    if streaming {
+        (!hashes.is_empty())
+            .then(|| policy.create_filter_from_hashes(hashes))
+            .flatten()
+    } else if !ends.is_empty() {
+        let mut refs: Vec<&[u8]> = Vec::with_capacity(ends.len());
+        let mut start = 0usize;
+        for &end in ends {
+            refs.push(&buf[start..end]);
+            start = end;
+        }
+        Some(policy.create_filter(&refs))
+    } else {
+        None
     }
-    policy.create_filter(&refs)
 }
 
 /// 外部批量导入生成的 SST 文件元信息 (`seq = 0`).
@@ -582,163 +677,5 @@ impl SstFileWriter {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use tempfile::TempDir;
-
-    use super::*;
-    use crate::common::{FaultFs, FaultRule, PosixFs, ReadOptions};
-    use crate::sstable::reader::{SSTableOpenOptions, SSTableReader, SstLookup};
-
-    #[test]
-    fn builder_rejects_out_of_order_or_duplicate_keys() {
-        let dir = TempDir::new().expect("tempdir");
-        let path = dir.path().join("order.sst");
-        let fs = PosixFs;
-        let writer = fs.create_writable(&path).expect("open");
-        let mut builder =
-            SSTableBuilder::new(writer, SSTableBuilderOptions::default()).expect("builder");
-
-        let kb10 = encode_internal_key(b"b", 10, ValueType::Put);
-        builder.add(&kb10, b"v1").expect("add b@10");
-
-        let ka10 = encode_internal_key(b"a", 10, ValueType::Put);
-        assert!(matches!(
-            builder.add(&ka10, b"v"),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            builder.add(&kb10, b"v"),
-            Err(Error::InvalidArgument(_))
-        ));
-
-        let kb9 = encode_internal_key(b"b", 9, ValueType::Put);
-        builder.add(&kb9, b"v2").expect("add b@9");
-        let out = builder.finish().expect("finish");
-        assert_eq!(out.num_entries, 2);
-    }
-
-    #[test]
-    fn builder_empty_table_and_state_machine_guards() {
-        let dir = TempDir::new().expect("tempdir");
-        let path = dir.path().join("empty.sst");
-        let fs = PosixFs;
-        let writer = fs.create_writable(&path).expect("open");
-        let builder =
-            SSTableBuilder::new(writer, SSTableBuilderOptions::default()).expect("builder");
-        let out = builder.finish().expect("empty finish");
-        assert_eq!(out.num_entries, 0);
-        assert!(out.file_size >= 48);
-
-        let reader =
-            SSTableReader::open(&fs, &path, SSTableOpenOptions::default()).expect("open empty sst");
-        assert_eq!(reader.properties().num_entries, 0);
-    }
-
-    #[test]
-    fn builder_range_tombstone_expands_key_bounds() {
-        let dir = TempDir::new().expect("tempdir");
-        let path = dir.path().join("rt.sst");
-        let fs = PosixFs;
-        let writer = fs.create_writable(&path).expect("open");
-        let mut builder =
-            SSTableBuilder::new(writer, SSTableBuilderOptions::default()).expect("builder");
-
-        builder
-            .add(&encode_internal_key(b"m", 10, ValueType::Put), b"vm")
-            .expect("add m");
-        builder
-            .add(&encode_internal_key(b"n", 11, ValueType::Put), b"vn")
-            .expect("add n");
-        builder
-            .add_range_tombstone(RangeTombstone {
-                start: Bytes::from_static(b"a"),
-                end: Bytes::from_static(b"z"),
-                sequence: 20,
-            })
-            .expect("add rt");
-
-        let out = builder.finish().expect("finish");
-        assert_eq!(
-            out.smallest_key.as_deref().map(extract_user_key),
-            Some(b"a".as_slice())
-        );
-        assert_eq!(
-            out.largest_key.as_deref().map(extract_user_key),
-            Some(b"z".as_slice())
-        );
-        assert_eq!(out.properties.num_range_deletions, 1);
-    }
-
-    #[test]
-    fn sst_file_writer_generates_seq_zero_sst() {
-        let dir = TempDir::new().expect("tempdir");
-        let path = dir.path().join("ext.sst");
-        let fs = PosixFs;
-        let mut writer = SstFileWriter::open(
-            &fs,
-            &path,
-            SSTableBuilderOptions {
-                block_size: 128,
-                ..SSTableBuilderOptions::default()
-            },
-        )
-        .expect("open");
-
-        writer.put(b"k001", b"v1").expect("put k001");
-        assert!(matches!(
-            writer.put(b"k001", b"dup"),
-            Err(Error::InvalidArgument(_))
-        ));
-        writer.delete(b"k002").expect("del k002");
-        for i in 3..40u32 {
-            writer
-                .put(format!("k{i:03}").as_bytes(), b"payload-value")
-                .expect("put");
-        }
-        let info = writer.finish().expect("finish");
-        assert_eq!(info.num_entries, 39);
-        assert_eq!(info.smallest_user_key, Some(Bytes::from_static(b"k001")));
-
-        let reader = SSTableReader::open(
-            &fs,
-            &path,
-            SSTableOpenOptions {
-                global_seqno: Some(42),
-                ..SSTableOpenOptions::default()
-            },
-        )
-        .expect("open reader");
-        assert_eq!(
-            reader
-                .get(&ReadOptions::default(), b"k001", 42)
-                .expect("get k001"),
-            SstLookup::Found(Bytes::from_static(b"v1"))
-        );
-        assert_eq!(
-            reader
-                .get(&ReadOptions::default(), b"k001", 41)
-                .expect("get k001 old"),
-            SstLookup::NotFound
-        );
-    }
-
-    #[test]
-    fn builder_propagates_fault_fs_sync_error() {
-        let dir = TempDir::new().expect("tempdir");
-        let path = dir.path().join("fault.sst");
-        let fault_fs = FaultFs::new(Arc::new(PosixFs));
-        fault_fs.set_rules(vec![FaultRule::FailOnSync {
-            path_prefix: path.clone(),
-        }]);
-        let writer = fault_fs.create_writable(&path).expect("open");
-        let mut builder =
-            SSTableBuilder::new(writer, SSTableBuilderOptions::default()).expect("builder");
-        builder
-            .add(&encode_internal_key(b"a", 1, ValueType::Put), b"v")
-            .expect("add");
-        let err = builder.finish().expect_err("must fail sync");
-        assert!(matches!(err, Error::Io(_)));
-    }
-}
+#[path = "builder_tests.rs"]
+mod tests;
