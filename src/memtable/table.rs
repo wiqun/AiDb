@@ -10,11 +10,10 @@ use parking_lot::RwLock;
 
 use crate::common::{
     Error, FragmentedRangeTombstones, RangeTombstone, Result, SequenceNumber, ValueType,
-    check_sequence, encode_internal_key_buffered, extract_sequence, extract_user_key,
-    extract_value_type, range_covers,
+    check_sequence, range_covers,
 };
 use crate::memtable::iterator::MemTableIterator;
-use crate::memtable::mem_key::{MemKey, MemKeyLike, MemKeyLookup};
+use crate::memtable::mem_key::{MemKey, MemKeyLike, MemKeyLookupParts};
 
 /// 跳表单个节点开销估算 (指针 + 节点头近似值).
 const SKIPLIST_NODE_OVERHEAD: usize = 64;
@@ -99,47 +98,39 @@ impl MemTableCore {
         max_seq: SequenceNumber,
         rt_max_seq: Option<u64>,
     ) -> MemLookup {
+        let seek = MemKeyLookupParts::new(user_key, max_seq, ValueType::Put);
+        let bound: &dyn MemKeyLike = &seek;
+        let mut cur = self
+            .map
+            .lower_bound::<dyn MemKeyLike>(Bound::Included(bound));
         let mut operands = Vec::new();
         let mut terminated_by_rt = false;
-        let mut result: Option<MemLookup> = None;
 
-        encode_internal_key_buffered(user_key, max_seq, ValueType::Put, |seek_key| {
-            let bound: &dyn MemKeyLike = &MemKeyLookup(seek_key);
-            for entry in self
-                .map
-                .range::<dyn MemKeyLike, _>((Bound::Included(bound), Bound::Unbounded))
-            {
-                let raw_key = entry.key().as_bytes();
-                if extract_user_key(raw_key) != user_key {
-                    break;
-                }
-                let Ok(seq) = extract_sequence(raw_key) else {
-                    break;
-                };
-                if rt_max_seq.is_some_and(|rt| rt >= seq) {
-                    terminated_by_rt = true;
-                    break;
-                }
-                let Ok(vtype) = extract_value_type(raw_key) else {
-                    break;
-                };
-                match vtype {
-                    ValueType::Merge => operands.push(entry.value().clone()),
-                    ValueType::Put => {
-                        result = Some(build_put_lookup(entry.value().clone(), &mut operands));
-                        break;
-                    }
-                    ValueType::Delete | ValueType::RangeDelete => {
-                        result = Some(build_delete_lookup(&mut operands));
-                        break;
-                    }
-                }
+        while let Some(entry) = cur {
+            let mk = entry.key();
+            if mk.user_key() != user_key {
+                break;
             }
-        });
-
-        if let Some(res) = result {
-            return res;
+            let seq = mk.sequence();
+            if rt_max_seq.is_some_and(|rt| rt >= seq) {
+                terminated_by_rt = true;
+                break;
+            }
+            match ValueType::try_from(mk.value_type_raw()) {
+                Ok(ValueType::Put) => {
+                    return build_put_lookup(entry.value().clone(), &mut operands);
+                }
+                Ok(ValueType::Delete | ValueType::RangeDelete) => {
+                    return build_delete_lookup(&mut operands);
+                }
+                Ok(ValueType::Merge) => {
+                    operands.push(entry.value().clone());
+                    cur = entry.next();
+                }
+                Err(_) => break,
+            }
         }
+
         if !operands.is_empty() {
             operands.reverse();
             return if terminated_by_rt || rt_max_seq.is_some() {

@@ -325,15 +325,44 @@ impl DB {
             )?;
         }
 
-        self.inner.write_thread.submit_adaptive(
-            payload,
-            opts.sync,
-            opts.disable_wal,
-            |p, sync, disable_wal| self.inner.execute_single_write(p, sync, disable_wal),
-            |slots| self.inner.execute_write_group_adaptive(slots),
-            |slot, task| self.inner.run_parallel_mem_task(slot, task),
-            |task| self.inner.finalize_parallel_mem_task(task),
-        )
+        thread_local! {
+            static WRITE_SLOT_CACHE: std::cell::RefCell<
+                Option<Arc<crate::db::write_thread::WriteSlot<
+                    crate::db::write_batch::WritePayload,
+                    crate::db::inner::ParallelMemTask,
+                >>>,
+            > = const { std::cell::RefCell::new(None) };
+        }
+
+        let res = WRITE_SLOT_CACHE.try_with(|cell| {
+            if let Ok(mut cached) = cell.try_borrow_mut() {
+                return self.inner.write_thread.submit_adaptive_with_slot(
+                    &mut cached,
+                    payload,
+                    opts.sync,
+                    opts.disable_wal,
+                    |p, sync, disable_wal| self.inner.execute_single_write(p, sync, disable_wal),
+                    |slots| self.inner.execute_write_group_adaptive(slots),
+                    |slot, task| self.inner.run_parallel_mem_task(slot, task),
+                    |task| self.inner.finalize_parallel_mem_task(task),
+                );
+            }
+            self.inner.write_thread.submit_adaptive(
+                payload,
+                opts.sync,
+                opts.disable_wal,
+                |p, sync, disable_wal| self.inner.execute_single_write(p, sync, disable_wal),
+                |slots| self.inner.execute_write_group_adaptive(slots),
+                |slot, task| self.inner.run_parallel_mem_task(slot, task),
+                |task| self.inner.finalize_parallel_mem_task(task),
+            )
+        });
+        match res {
+            Ok(inner_res) => inner_res,
+            Err(_) => Err(Error::InvalidState(
+                "thread-local write slot cache access error".into(),
+            )),
+        }
     }
 
     // ---- 读取与快照原语 ----

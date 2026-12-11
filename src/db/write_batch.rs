@@ -46,7 +46,33 @@ pub(crate) enum WritePayload {
 impl WritePayload {
     #[inline]
     pub(crate) fn single_put(cf_id: u32, key: &[u8], value: &[u8]) -> Self {
-        let mut buf = BytesMut::with_capacity(key.len() + value.len());
+        const SLAB_CAP: usize = 64 * 1024;
+        const SLAB_MAX_ENTRY: usize = 8 * 1024;
+        let total = key.len() + value.len();
+        if total <= SLAB_MAX_ENTRY {
+            thread_local! {
+                static VALUE_SLAB: std::cell::RefCell<BytesMut> =
+                    std::cell::RefCell::new(BytesMut::with_capacity(SLAB_CAP));
+            }
+            if let Ok(Some(buf)) = VALUE_SLAB.try_with(|cell| {
+                let Ok(mut slab) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                if slab.capacity() < total {
+                    *slab = BytesMut::with_capacity(SLAB_CAP);
+                }
+                slab.put_slice(key);
+                slab.put_slice(value);
+                Some(slab.split().freeze())
+            }) {
+                return Self::SinglePut {
+                    cf_id,
+                    key_len: key.len(),
+                    buf,
+                };
+            }
+        }
+        let mut buf = BytesMut::with_capacity(total);
         buf.put_slice(key);
         buf.put_slice(value);
         Self::SinglePut {
@@ -351,5 +377,55 @@ impl WriteBatch {
             split: end,
             end,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_slab_splits_across_64k_boundary_and_bypasses_large_values() {
+        let mut payloads = Vec::with_capacity(210);
+        for i in 0..200u32 {
+            let key = format!("slab_key_{i:04}");
+            let val = vec![(i % 251) as u8; 1024];
+            payloads.push((
+                key.clone(),
+                val.clone(),
+                WritePayload::single_put(0, key.as_bytes(), &val),
+            ));
+        }
+        let big_key = b"big_key".to_vec();
+        let big_val = vec![0xABu8; 16 * 1024];
+        payloads.push((
+            String::from("big_key"),
+            big_val.clone(),
+            WritePayload::single_put(0, &big_key, &big_val),
+        ));
+
+        for (expected_k, expected_v, p) in &payloads {
+            let wal_ops: Vec<_> = p.iter_wal_refs().collect();
+            assert_eq!(wal_ops.len(), 1);
+            match wal_ops[0] {
+                BatchOpRef::Put { cf_id, key, value } => {
+                    assert_eq!(cf_id, 0);
+                    assert_eq!(key, expected_k.as_bytes());
+                    assert_eq!(value, expected_v.as_slice());
+                }
+                _ => panic!("expected Put"),
+            }
+
+            let mem_ops: Vec<_> = p.iter_mem_ops().collect();
+            assert_eq!(mem_ops.len(), 1);
+            match &mem_ops[0] {
+                (cf_id, MemBatchOp::Put(key, value)) => {
+                    assert_eq!(*cf_id, 0);
+                    assert_eq!(*key, expected_k.as_bytes());
+                    assert_eq!(value.as_ref(), expected_v.as_slice());
+                }
+                _ => panic!("expected MemBatchOp::Put"),
+            }
+        }
     }
 }

@@ -66,10 +66,34 @@ impl<T, P> WriteSlot<T, P> {
             wait_cv: Condvar::new(),
         })
     }
+
+    pub(crate) fn acquire_reusable(
+        cache: &mut Option<Arc<Self>>,
+        payload: T,
+        sync: bool,
+        disable_wal: bool,
+    ) -> Arc<Self> {
+        if let Some(slot_arc) = cache.as_mut()
+            && let Some(slot) = Arc::get_mut(slot_arc)
+        {
+            slot.payload = Some(payload);
+            slot.sync = sync;
+            slot.disable_wal = disable_wal;
+            slot.exclusive = false;
+            *slot.state.get_mut() = STATE_QUEUED;
+            *slot.parallel_dispatch.get_mut() = None;
+            *slot.err.get_mut() = None;
+            return Arc::clone(slot_arc);
+        }
+        let fresh = Self::new(Some(payload), sync, disable_wal, false);
+        *cache = Some(Arc::clone(&fresh));
+        fresh
+    }
 }
 
-/// 组提交执行计划: 串行结果列表或由 `WriteThread` 内部扇出并聚合的并行任务列表.
+/// 组提交执行计划: 全组共享结果, 逐槽串行结果, 或由 `WriteThread` 内部扇出并聚合的并行任务列表.
 pub enum GroupPlan<P> {
+    SerialAll(Result<()>),
     Serial(Result<Vec<Result<()>>>),
     Parallel { tasks: Vec<P> },
 }
@@ -101,6 +125,7 @@ impl<T, P> Drop for LeaderGuard<'_, T, P> {
 struct QueueState<T, P> {
     leader_active: bool,
     queue: VecDeque<Arc<WriteSlot<T, P>>>,
+    batch_buf: Vec<Arc<WriteSlot<T, P>>>,
 }
 
 /// 纯 Safe Rust 批合并写线程协调器.
@@ -143,6 +168,7 @@ impl<T, P> WriteThread<T, P> {
             inner: Mutex::new(QueueState {
                 leader_active: false,
                 queue: VecDeque::new(),
+                batch_buf: Vec::with_capacity(16),
             }),
             batch_cv: Condvar::new(),
             leader_active_hint: AtomicBool::new(false),
@@ -200,6 +226,38 @@ impl<T, P> WriteThread<T, P> {
         FP: FnOnce(&WriteSlot<T, P>, &P) -> Result<()>,
         FF: FnOnce(&P) -> Result<()>,
     {
+        let mut no_cache = None;
+        self.submit_adaptive_with_slot(
+            &mut no_cache,
+            payload,
+            sync,
+            disable_wal,
+            single_fn,
+            group_fn,
+            parallel_fn,
+            finalize_fn,
+        )
+    }
+
+    /// 带线程本地复用槽位缓存的自适应提交通道.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_adaptive_with_slot<FS, FG, FP, FF>(
+        &self,
+        cached_slot: &mut Option<Arc<WriteSlot<T, P>>>,
+        payload: T,
+        sync: bool,
+        disable_wal: bool,
+        single_fn: FS,
+        group_fn: FG,
+        parallel_fn: FP,
+        finalize_fn: FF,
+    ) -> Result<()>
+    where
+        FS: FnOnce(T, bool, bool) -> Result<()>,
+        FG: FnOnce(&[Arc<WriteSlot<T, P>>]) -> GroupPlan<P>,
+        FP: FnOnce(&WriteSlot<T, P>, &P) -> Result<()>,
+        FF: FnOnce(&P) -> Result<()>,
+    {
         if self.group_commit_batch_us == 0 && !self.leader_active_hint.load(Ordering::Relaxed) {
             let mut guard = self.inner.lock();
             if !guard.leader_active && guard.queue.is_empty() {
@@ -211,7 +269,7 @@ impl<T, P> WriteThread<T, P> {
             }
         }
 
-        let slot = WriteSlot::new(Some(payload), sync, disable_wal, false);
+        let slot = WriteSlot::acquire_reusable(cached_slot, payload, sync, disable_wal);
         let mut is_leader = false;
         {
             let mut guard = self.inner.lock();
@@ -243,64 +301,109 @@ impl<T, P> WriteThread<T, P> {
         }
 
         if is_leader {
-            let batch = self.drain_leader_batch();
-            let mut lg = LeaderGuard::new(self);
-            match group_fn(&batch) {
-                GroupPlan::Parallel { tasks } => {
-                    if tasks.len() != batch.len() {
-                        drop(lg);
-                        let err = Error::InvalidState("parallel task count mismatch".into());
-                        for s in batch.iter().skip(1) {
-                            Self::complete_slot_err(s, err.clone_error());
-                        }
-                        return Err(err);
-                    }
-                    let join = Arc::new(ParallelJoin {
-                        slots: batch.clone(),
-                        remaining: AtomicUsize::new(batch.len()),
-                        first_err: Mutex::new(None),
-                    });
-                    lg.disarm();
-                    let mut iter = tasks.into_iter().enumerate();
-                    let Some((_, leader_arg)) = iter.next() else {
-                        self.release_leadership();
-                        return Ok(());
-                    };
-                    for (idx, arg) in iter {
-                        *batch[idx].parallel_dispatch.lock() = Some(ParallelDispatch {
-                            join: Arc::clone(&join),
-                            arg,
-                            slot_idx: idx,
-                        });
-                        set_slot_state(&batch[idx], STATE_PARALLEL_WORK);
-                    }
-                    return self.run_parallel_slot(
-                        &batch[0],
-                        ParallelDispatch {
-                            join,
-                            arg: leader_arg,
-                            slot_idx: 0,
-                        },
-                        parallel_fn,
-                        finalize_fn,
-                    );
-                }
-                GroupPlan::Serial(outcome) => {
-                    drop(lg);
-                    let mut results = normalize_group_outcome(&batch, outcome);
-                    for (s, res) in batch.iter().zip(results.iter_mut()).skip(1) {
-                        let r = std::mem::replace(res, Ok(()));
-                        match r {
-                            Ok(()) => Self::complete_slot_ok(s),
-                            Err(e) => Self::complete_slot_err(s, e),
-                        }
-                    }
-                    return results.into_iter().next().unwrap_or(Ok(()));
-                }
-            }
+            return self.execute_as_leader(parallel_fn, finalize_fn, group_fn);
         }
 
         self.await_done(&slot, !sync)
+    }
+
+    fn execute_as_leader<FG, FP, FF>(
+        &self,
+        parallel_fn: FP,
+        finalize_fn: FF,
+        group_fn: FG,
+    ) -> Result<()>
+    where
+        FG: FnOnce(&[Arc<WriteSlot<T, P>>]) -> GroupPlan<P>,
+        FP: FnOnce(&WriteSlot<T, P>, &P) -> Result<()>,
+        FF: FnOnce(&P) -> Result<()>,
+    {
+        let mut batch = self.drain_leader_batch();
+        let mut lg = LeaderGuard::new(self);
+        match group_fn(&batch) {
+            GroupPlan::Parallel { tasks } => {
+                if tasks.len() != batch.len() {
+                    drop(lg);
+                    let err = Error::InvalidState("parallel task count mismatch".into());
+                    for s in batch.iter().skip(1) {
+                        Self::complete_slot_err(s, err.clone_error());
+                    }
+                    return Err(err);
+                }
+                let join = Arc::new(ParallelJoin {
+                    slots: batch,
+                    remaining: AtomicUsize::new(tasks.len()),
+                    first_err: Mutex::new(None),
+                });
+                lg.disarm();
+                let mut iter = tasks.into_iter().enumerate();
+                let Some((_, leader_arg)) = iter.next() else {
+                    self.release_leadership();
+                    return Ok(());
+                };
+                for (idx, arg) in iter {
+                    *join.slots[idx].parallel_dispatch.lock() = Some(ParallelDispatch {
+                        join: Arc::clone(&join),
+                        arg,
+                        slot_idx: idx,
+                    });
+                    set_slot_state(&join.slots[idx], STATE_PARALLEL_WORK);
+                }
+                let leader_slot = Arc::clone(&join.slots[0]);
+                self.run_parallel_slot(
+                    &leader_slot,
+                    ParallelDispatch {
+                        join,
+                        arg: leader_arg,
+                        slot_idx: 0,
+                    },
+                    parallel_fn,
+                    finalize_fn,
+                )
+            }
+            GroupPlan::SerialAll(outcome) => {
+                drop(lg);
+                let leader_res = match &outcome {
+                    Ok(()) => {
+                        for s in batch.iter().skip(1) {
+                            Self::complete_slot_ok(s);
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        for s in batch.iter().skip(1) {
+                            Self::complete_slot_err(s, e.clone_error());
+                        }
+                        Err(e.clone_error())
+                    }
+                };
+                batch.clear();
+                if let Some(mut g) = self.inner.try_lock()
+                    && g.batch_buf.capacity() < batch.capacity()
+                {
+                    g.batch_buf = batch;
+                }
+                leader_res
+            }
+            GroupPlan::Serial(outcome) => {
+                drop(lg);
+                let mut results = normalize_group_outcome(&batch, outcome);
+                for (s, res) in batch.iter().zip(results.iter_mut()).skip(1) {
+                    let r = std::mem::replace(res, Ok(()));
+                    match r {
+                        Ok(()) => Self::complete_slot_ok(s),
+                        Err(e) => Self::complete_slot_err(s, e),
+                    }
+                }
+                batch.clear();
+                if let Some(mut g) = self.inner.try_lock()
+                    && g.batch_buf.capacity() < batch.capacity()
+                {
+                    g.batch_buf = batch;
+                }
+                results.into_iter().next().unwrap_or(Ok(()))
+            }
+        }
     }
 
     fn run_parallel_slot<FP, FF>(
@@ -460,7 +563,8 @@ impl<T, P> WriteThread<T, P> {
                 Duration::from_micros(self.group_commit_batch_us),
             );
         }
-        let mut batch = Vec::with_capacity(guard.queue.len());
+        let mut batch = std::mem::take(&mut guard.batch_buf);
+        batch.clear();
         while let Some(front) = guard.queue.front() {
             if front.exclusive {
                 break;
