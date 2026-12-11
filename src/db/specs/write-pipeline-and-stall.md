@@ -37,5 +37,6 @@ flowchart TD
   3. `prepare_group` 预校验批内所有目标 `ColumnFamily` 存在且未删除, 为整组操作分配连续单调 `SequenceNumber`, 并精确按各操作键值净长度累加 `logical_write_bytes` (不混入 WAL 物理帧头字节);
   4. 在写 `WAL` 前检查并预冻结已超 `write_buffer_size` 的目标活跃 `MemTable` (必要时通过 `Stage1Context::drain_mem_stage` 排空 Stage 2), 保证组内全部操作落盘后可原子写入统一目标内存表集合;
   5. 若 `use_wal = true` 且组内存在非 `disable_wal` 请求, 调用 `WALManager::append_preencoded_slices` (前置 12B `BatchRecord` 头并经 `write_all_vectored` 一次提交预编码切片) 写入, 并按组内最高 `sync` 要求执行一次 `sync_data`;
+     - **约束**: `WAL` 追加后若 `WAL` 总量超过 `max_total_wal_size` 而冻结了当前活跃 `MemTable`, 组内应用前必须重新读取最新 `SuperVersion` 的活跃 `MemTable`, 不得沿用写 `WAL` 之前抓取的旧表, 否则返回 `MemTable is frozen`.
   6. 当组内槽位 `>= 2` 且总操作 `>= 16` (`PARALLEL_MEMTABLE_MIN_OPS = 16`) 且无部分列族错误时派发 Stage 2 并行写入, 否则由 `WriteThread` 自动排空 Stage 2 后进入 `apply_serial` 写入活跃 `MemTable`, 合并计入 `WriteBufferManager::reserve_mem`;
   7. `Release` 推进 `committed_sequence`, 触发达 `write_buffer_size` 或全局水位 `should_flush()` 的 CF 冻结切换新 `MemTable` (`sync=false` 前台冻结轮转 `WAL` 剥离 `sync_all()`), 发布新 `SuperVersion`, 并在退出前按 `freeze_needed` 执行空闲冻结检查.

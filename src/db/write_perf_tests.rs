@@ -632,3 +632,48 @@ fn parallel_write_group_crossing_buffer_limit_freezes_without_followup_write() {
         }
     }
 }
+
+#[test]
+fn grouped_write_after_wal_limit_freeze_uses_new_memtable() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut db_opts = DbOptions::for_testing();
+    db_opts.group_commit_batch_us = 50_000;
+    db_opts.max_total_wal_size = 32 * 1024;
+    let mut cf_opts = ColumnFamilyOptions::for_testing();
+    cf_opts.write_buffer_size = 32 * 1024 * 1024;
+    let db = Arc::new(
+        DB::open_cf(
+            dir.path(),
+            db_opts,
+            vec![ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, cf_opts)],
+        )
+        .expect("open"),
+    );
+
+    // 8 线程并发 Put 8 KiB: WAL 总量超限冻结后, 同组写入必须落到新 MemTable
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let handles: Vec<_> = (0..8usize)
+        .map(|tid| {
+            let db_c = Arc::clone(&db);
+            let bar_c = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let val = vec![b'x'; 8 * 1024];
+                bar_c.wait();
+                db_c.put(&WriteOptions::default(), format!("k{tid}").as_bytes(), &val)
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join()
+            .expect("join")
+            .expect("put must not hit frozen MemTable");
+    }
+    let ro = ReadOptions::default();
+    for tid in 0..8usize {
+        assert!(
+            db.get(&ro, format!("k{tid}").as_bytes())
+                .expect("get")
+                .is_some()
+        );
+    }
+}
