@@ -169,16 +169,20 @@ impl WritePipeline {
         if !self.freeze_needed.load(Ordering::Acquire) {
             return Ok(());
         }
+        let wal_pending = inner.wal_limit_freeze_pending.load(Ordering::Acquire);
         if !inner.cf_registry.has_extra_cfs() {
             let default_cf = inner.cf_registry.default_cf();
             let needs = {
                 let sv = default_cf.super_version.load();
                 inner.should_freeze_mem(default_cf, &sv.active_mem)
             };
-            if needs {
+            if needs || wal_pending {
                 let _ = self.write_thread.try_run_when_idle(|| {
-                    let active_mem = Arc::clone(&default_cf.super_version.load().active_mem);
-                    inner.maybe_freeze_cf(default_cf, &active_mem, sync_wal)?;
+                    if needs {
+                        let active_mem = Arc::clone(&default_cf.super_version.load().active_mem);
+                        inner.maybe_freeze_cf(default_cf, &active_mem, sync_wal)?;
+                    }
+                    inner.maybe_freeze_for_wal_limit(sync_wal);
                     self.freeze_needed.store(false, Ordering::Release);
                     Ok(())
                 })?;
@@ -196,16 +200,19 @@ impl WritePipeline {
                 }
             }
         });
-        if any_full {
+        if any_full || wal_pending {
             let _ = self.write_thread.try_run_when_idle(|| {
                 let mut res = Ok(());
-                inner.cf_registry.for_each_live(|cf| {
-                    if res.is_ok() {
-                        let active_mem = Arc::clone(&cf.super_version.load().active_mem);
-                        res = inner.maybe_freeze_cf(cf, &active_mem, sync_wal);
-                    }
-                });
+                if any_full {
+                    inner.cf_registry.for_each_live(|cf| {
+                        if res.is_ok() {
+                            let active_mem = Arc::clone(&cf.super_version.load().active_mem);
+                            res = inner.maybe_freeze_cf(cf, &active_mem, sync_wal);
+                        }
+                    });
+                }
                 if res.is_ok() {
+                    inner.maybe_freeze_for_wal_limit(sync_wal);
                     self.freeze_needed.store(false, Ordering::Release);
                 }
                 res
@@ -387,7 +394,7 @@ impl WriteGroupHandler for DbWriteHandler<'_> {
                 .iter()
                 .any(|(_, cf, mem)| inner.should_freeze_mem(cf, mem)),
         };
-        if needs_freeze {
+        if needs_freeze || inner.wal_limit_freeze_pending.load(Ordering::Acquire) {
             inner
                 .write_pipeline
                 .freeze_needed
