@@ -8,9 +8,9 @@ use crate::db::inner::DbInner;
 use crate::db::super_version::ColumnFamilyData;
 use crate::db::write_batch::WritePayload;
 use crate::db::write_batch_apply::{
-    ParallelMemGroup, ParallelTargets, SerialGroupPlan, apply_ops_to_cf_mems, apply_slot_multi_cf,
-    ensure_mem_ready_for_wal, execute_multi_cf_single, prepare_default_cf_group,
-    prepare_multi_cf_group, slot_payload_iter_mem,
+    ParallelMemGroup, ParallelTargets, SerialGroupPlan, apply_ops_to_resolved_cf_mems,
+    apply_slot_multi_cf, ensure_mem_ready_for_wal, execute_multi_cf_single,
+    prepare_default_cf_group, prepare_multi_cf_group, slot_payload_iter_mem,
 };
 use crate::db::write_stall::{StallDecision, StallPressure, WriteStallController};
 use crate::db::write_thread::{
@@ -318,26 +318,22 @@ impl WriteGroupHandler for DbWriteHandler<'_> {
                 ))
             }
             SerialGroupPlan::MultiCf {
+                cf_mems,
                 results,
                 valid_slots,
                 first_seq,
                 last_seq,
+                total_ops,
                 logical_bytes,
                 any_sync,
             } => {
-                let cfs_guard = inner.cf_registry.read_cfs();
-                let mut cf_mems = Vec::new();
                 let ops = slots
                     .iter()
                     .enumerate()
                     .filter(|&(i, _)| valid_slots[i])
                     .flat_map(|(_, s)| slot_payload_iter_mem(s));
-                let total_delta = match apply_ops_to_cf_mems(
-                    first_seq,
-                    last_seq,
-                    ops,
-                    &cfs_guard,
-                    &mut cf_mems,
+                let total_delta = match apply_ops_to_resolved_cf_mems(
+                    first_seq, last_seq, total_ops, ops, &cf_mems,
                 ) {
                     Ok(d) => d,
                     Err(e) => return SerialOutcome::Each(Err(e)),

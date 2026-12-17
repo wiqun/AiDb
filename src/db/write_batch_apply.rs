@@ -1,5 +1,6 @@
 //! 写组预处理与多 `ColumnFamily` `MemTable` 批量应用辅助.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,10 +36,12 @@ pub(super) enum SerialGroupPlan {
         any_sync: bool,
     },
     MultiCf {
+        cf_mems: Vec<(u32, Arc<ColumnFamilyData>, Arc<MemTable>)>,
         results: Vec<Result<()>>,
         valid_slots: Vec<bool>,
         first_seq: SequenceNumber,
         last_seq: SequenceNumber,
+        total_ops: usize,
         logical_bytes: u64,
         any_sync: bool,
     },
@@ -212,10 +215,12 @@ pub(super) fn prepare_multi_cf_group(
         ));
     }
     GroupStage1::Serial(SerialGroupPlan::MultiCf {
+        cf_mems,
         results,
         valid_slots,
         first_seq,
         last_seq,
+        total_ops: total_ops as usize,
         logical_bytes,
         any_sync,
     })
@@ -227,41 +232,55 @@ pub(super) fn execute_multi_cf_single(
     sync: bool,
     disable_wal: bool,
 ) -> Result<()> {
-    let mut target_cfs: Vec<Arc<ColumnFamilyData>> = Vec::with_capacity(4);
-    {
-        let cfs_guard = inner.cf_registry.read_cfs();
-        for (cid, _) in payload.iter_mem_ops() {
-            let Some(cf) = cfs_guard.get(&cid).filter(|c| !c.is_dropped()) else {
-                return Err(Error::ColumnFamilyDropped(cid));
-            };
-            if !target_cfs.iter().any(|c| c.id == cid) {
-                target_cfs.push(Arc::clone(cf));
-            }
-        }
-    }
-    let total_ops = payload.len() as u64;
+    let total_ops = payload.len();
     if total_ops == 0 {
         return Ok(());
     }
-    for cf in &target_cfs {
-        let _ = ensure_mem_ready_for_wal(inner, cf, sync, None)?;
+    let mut cf_mems: Vec<(u32, Arc<ColumnFamilyData>, Arc<MemTable>)> = Vec::with_capacity(4);
+    {
+        let cfs_guard = inner.cf_registry.read_cfs();
+        for (cid, _) in payload.iter_mem_ops() {
+            if cf_mems.iter().any(|(id, _, _)| *id == cid) {
+                continue;
+            }
+            let Some(cf) = cfs_guard.get(&cid).filter(|c| !c.is_dropped()) else {
+                return Err(Error::ColumnFamilyDropped(cid));
+            };
+            let mem = Arc::clone(&cf.super_version.load().active_mem);
+            cf_mems.push((cid, Arc::clone(cf), mem));
+        }
+    }
+    for (_, cf, mem) in &mut cf_mems {
+        *mem = ensure_mem_ready_for_wal(inner, cf, sync, None)?;
     }
     let logical_bytes = payload.logical_bytes();
-    let first_seq = inner.next_seq.fetch_add(total_ops, Ordering::Relaxed);
-    let last_seq = first_seq + total_ops - 1;
+    let ops_u64 = total_ops as u64;
+    let first_seq = inner.next_seq.fetch_add(ops_u64, Ordering::Relaxed);
+    let last_seq = first_seq + ops_u64 - 1;
     if inner.db_options.use_wal && !disable_wal {
-        inner.write_wal_payloads(first_seq, payload.len(), std::iter::once(&payload), sync)?;
+        inner.write_wal_payloads(first_seq, total_ops, std::iter::once(&payload), sync)?;
     }
-    let cfs_guard = inner.cf_registry.read_cfs();
-    let mut cf_mems = Vec::new();
-    let total_delta = apply_ops_to_cf_mems(
+    // WAL 追加可能触发总量超限冻结, 必须重读最新活跃表
+    for (_, cf, mem) in &mut cf_mems {
+        *mem = Arc::clone(&cf.super_version.load().active_mem);
+    }
+    let total_delta = apply_ops_to_resolved_cf_mems(
         first_seq,
         last_seq,
+        total_ops,
         payload.iter_mem_ops(),
-        &cfs_guard,
-        &mut cf_mems,
+        &cf_mems,
     )?;
     inner.record_logical_write_bytes(logical_bytes);
+    if cf_mems.len() == 1 {
+        return inner.finish_single_cf_commit(
+            last_seq,
+            total_delta,
+            &cf_mems[0].1,
+            &cf_mems[0].2,
+            sync,
+        );
+    }
     inner.finish_mem_commit(last_seq, total_delta, &cf_mems, sync)
 }
 
@@ -322,6 +341,7 @@ fn commit_cf_accs(
     total_delta
 }
 
+#[cfg(test)]
 pub(super) fn apply_ops_to_cf_mems<'a, I>(
     first_seq: SequenceNumber,
     last_seq: SequenceNumber,
@@ -342,6 +362,48 @@ where
             mem.ensure_writable_range(first_seq, last_seq)?;
             cf_mems.push((cid, Arc::clone(cf), mem));
         }
+    }
+    let mut accs = vec![CfStatsAcc::new(); cf_mems.len()];
+    for (cur_seq, (cid, mem_op)) in (first_seq..).zip(ops) {
+        let Some(pos) = cf_mems.iter().position(|(id, _, _)| *id == cid) else {
+            continue;
+        };
+        let (p, r, d) = cf_mems[pos].2.insert_unchecked_op(cur_seq, mem_op);
+        accs[pos].record(cur_seq, p, r, d);
+    }
+    Ok(commit_cf_accs(cf_mems, &accs))
+}
+
+/// 复用 WAL 前已解析且刷新的活跃 `MemTable` 句柄集合直接流式应用多 CF 操作, 零二次 `read_cfs()` 锁与 `Vec` 收集.
+pub(super) fn apply_ops_to_resolved_cf_mems<'a, I>(
+    first_seq: SequenceNumber,
+    last_seq: SequenceNumber,
+    total_ops: usize,
+    ops: I,
+    cf_mems: &[(u32, Arc<ColumnFamilyData>, Arc<MemTable>)],
+) -> Result<usize>
+where
+    I: IntoIterator<Item = (u32, MemBatchOp<'a>)>,
+{
+    if cf_mems.len() == 1 {
+        return cf_mems[0]
+            .2
+            .apply_batch(first_seq, total_ops, ops.into_iter().map(|(_, op)| op));
+    }
+    for (_, _, mem) in cf_mems {
+        mem.ensure_writable_range(first_seq, last_seq)?;
+    }
+    if cf_mems.len() <= 8 {
+        let mut accs = [CfStatsAcc::new(); 8];
+        let accs_slice = &mut accs[..cf_mems.len()];
+        for (cur_seq, (cid, mem_op)) in (first_seq..).zip(ops) {
+            let Some(pos) = cf_mems.iter().position(|(id, _, _)| *id == cid) else {
+                continue;
+            };
+            let (p, r, d) = cf_mems[pos].2.insert_unchecked_op(cur_seq, mem_op);
+            accs_slice[pos].record(cur_seq, p, r, d);
+        }
+        return Ok(commit_cf_accs(cf_mems, accs_slice));
     }
     let mut accs = vec![CfStatsAcc::new(); cf_mems.len()];
     for (cur_seq, (cid, mem_op)) in (first_seq..).zip(ops) {

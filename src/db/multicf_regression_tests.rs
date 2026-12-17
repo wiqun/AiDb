@@ -5,6 +5,7 @@ use std::sync::Arc;
 use tempfile::TempDir;
 
 use crate::common::{DbOp, Error, ReadOptions, WriteOptions};
+use crate::db::WriteBatch;
 use crate::db::db_impl::DB;
 use crate::db::options::ColumnFamilyDescriptor;
 use crate::db::regression_tests::{open_test_db, test_cf_opts, test_db_opts};
@@ -450,4 +451,131 @@ fn multicf_write_stall_stop_is_not_masked_by_looser_cf() {
         .expect_err("strict CF Stop must reject no_slowdown write");
     assert!(matches!(err, Error::Busy(_)));
     drop(_hold_compact);
+}
+
+/// `[Regression]`: 3 列族复用预解析 `cf_mems` 与无收集流式应用 (单写与并发组提交跨 WAL 冻结恢复).
+#[test]
+fn multicf_three_cf_single_and_grouped_wal_freeze_streaming_apply() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut db_opts = test_db_opts();
+    db_opts.max_total_wal_size = 32 * 1024;
+    db_opts.group_commit_batch_us = 10_000;
+
+    let db = Arc::new(
+        DB::open_cf(
+            dir.path(),
+            db_opts.clone(),
+            vec![
+                ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, test_cf_opts()),
+                ColumnFamilyDescriptor::new("subkey", test_cf_opts()),
+                ColumnFamilyDescriptor::new("raft_meta", test_cf_opts()),
+            ],
+        )
+        .expect("open 3 cf"),
+    );
+    let subkey = db.cf_handle("subkey").expect("subkey");
+    let raft_meta = db.cf_handle("raft_meta").expect("raft_meta");
+    let wo = WriteOptions::default();
+
+    // 1. 单列族非 default 快速路径 + 三列族单批原子提交
+    let mut single_non_default = WriteBatch::new();
+    single_non_default.put_cf(&subkey, b"s0", b"v0");
+    db.write(&wo, single_non_default)
+        .expect("single non-default");
+
+    let mut tri_batch = WriteBatch::new();
+    tri_batch.put(b"d0", b"vd0");
+    tri_batch.put_cf(&subkey, b"s1", b"vs1");
+    tri_batch.put_cf(&raft_meta, b"r0", b"vr0");
+    db.write(&wo, tri_batch).expect("tri batch");
+
+    // 2. 8 线程并发三列族写入跨 max_total_wal_size 冻结
+    let val = vec![b'x'; 2048];
+    let mut handles = Vec::with_capacity(8);
+    for tid in 0..8usize {
+        let db_c = Arc::clone(&db);
+        let sub_c = subkey.clone();
+        let meta_c = raft_meta.clone();
+        let v_c = val.clone();
+        handles.push(std::thread::spawn(move || {
+            for round in 0..6usize {
+                let mut wb = WriteBatch::new();
+                let tag = format!("t{tid}_r{round}");
+                wb.put(tag.as_bytes(), &v_c);
+                wb.put_cf(&sub_c, tag.as_bytes(), &v_c);
+                wb.put_cf(&meta_c, tag.as_bytes(), b"applied");
+                db_c.write(&WriteOptions::default(), wb)
+                    .expect("concurrent tri cf write");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("join");
+    }
+    drop(db);
+
+    let reopened = DB::open_cf(
+        dir.path(),
+        db_opts,
+        vec![
+            ColumnFamilyDescriptor::new(DEFAULT_CF_NAME, test_cf_opts()),
+            ColumnFamilyDescriptor::new("subkey", test_cf_opts()),
+            ColumnFamilyDescriptor::new("raft_meta", test_cf_opts()),
+        ],
+    )
+    .expect("reopen 3 cf");
+    let sub2 = reopened.cf_handle("subkey").expect("subkey2");
+    let meta2 = reopened.cf_handle("raft_meta").expect("raft_meta2");
+    assert_eq!(
+        reopened
+            .get(&ReadOptions::default(), b"d0")
+            .expect("d0")
+            .as_deref(),
+        Some(b"vd0".as_slice())
+    );
+    assert_eq!(
+        reopened
+            .get_cf(&ReadOptions::default(), &sub2, b"s0")
+            .expect("s0")
+            .as_deref(),
+        Some(b"v0".as_slice())
+    );
+    assert_eq!(
+        reopened
+            .get_cf(&ReadOptions::default(), &sub2, b"s1")
+            .expect("s1")
+            .as_deref(),
+        Some(b"vs1".as_slice())
+    );
+    assert_eq!(
+        reopened
+            .get_cf(&ReadOptions::default(), &meta2, b"r0")
+            .expect("r0")
+            .as_deref(),
+        Some(b"vr0".as_slice())
+    );
+    for tid in 0..8usize {
+        for round in 0..6usize {
+            let tag = format!("t{tid}_r{round}");
+            assert!(
+                reopened
+                    .get(&ReadOptions::default(), tag.as_bytes())
+                    .expect("get def")
+                    .is_some()
+            );
+            assert!(
+                reopened
+                    .get_cf(&ReadOptions::default(), &sub2, tag.as_bytes())
+                    .expect("get sub")
+                    .is_some()
+            );
+            assert_eq!(
+                reopened
+                    .get_cf(&ReadOptions::default(), &meta2, tag.as_bytes())
+                    .expect("get meta")
+                    .as_deref(),
+                Some(b"applied".as_slice())
+            );
+        }
+    }
 }
