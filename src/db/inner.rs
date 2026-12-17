@@ -49,6 +49,7 @@ pub(crate) struct DbInner {
     pub(crate) file_lifecycle: FileLifecycle,
     pub bg_error: Mutex<Option<Error>>,
     pub has_bg_error: AtomicBool,
+    pub wal_limit_freeze_pending: AtomicBool,
     pub shutting_down: AtomicBool,
     pub scheduler: Mutex<Option<BackgroundScheduler>>,
     pub dir_lock: Mutex<Option<Box<dyn FileLock>>>,
@@ -199,7 +200,9 @@ impl DbInner {
     ) -> Result<()> {
         self.reserve_mem_delta(delta);
         self.committed_seq.store(last_seq, Ordering::Release);
-        self.maybe_freeze_cf(cf, active_mem, sync)
+        self.maybe_freeze_cf(cf, active_mem, sync)?;
+        self.maybe_freeze_for_wal_limit(sync);
+        Ok(())
     }
 
     pub(super) fn finish_mem_commit(
@@ -214,6 +217,7 @@ impl DbInner {
         for (_, cf, active_mem) in cf_mems {
             self.maybe_freeze_cf(cf, active_mem, any_sync)?;
         }
+        self.maybe_freeze_for_wal_limit(any_sync);
         Ok(())
     }
 
@@ -329,22 +333,30 @@ impl DbInner {
             }
         }
         if outcome.exceeds_total_wal_limit {
-            drop(wal_guard);
-            if self.cf_registry.has_extra_cfs() {
-                if let Some((cold_cf, _)) = self.version_set.lock().coldest_cf_for_wal()
-                    && let Ok(cf) = self.cf_registry.get_live(cold_cf)
-                    && Self::should_freeze_for_wal_limit(&cf, true)
-                    && let Err(e) = self.freeze_cf_data(&cf, true, sync)
-                {
-                    self.set_background_error(e);
-                }
-            } else {
-                let default_cf = self.cf_registry.default_cf();
-                if Self::should_freeze_for_wal_limit(default_cf, false)
-                    && let Err(e) = self.freeze_cf_data(default_cf, true, sync)
-                {
-                    self.set_background_error(e);
-                }
+            // 延后至 MemTable 应用之后再触发跨 CF 冻结, 确保新 MemTable 的 log_number 不超前于本批 WAL
+            self.wal_limit_freeze_pending.store(true, Ordering::Release);
+        }
+    }
+
+    /// 在本批操作已落入 `MemTable` 后, 响应总 WAL 超限标记冻结最冷列族以回收旧 WAL.
+    pub(super) fn maybe_freeze_for_wal_limit(&self, sync: bool) {
+        if !self.wal_limit_freeze_pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if self.cf_registry.has_extra_cfs() {
+            if let Some((cold_cf, _)) = self.version_set.lock().coldest_cf_for_wal()
+                && let Ok(cf) = self.cf_registry.get_live(cold_cf)
+                && Self::should_freeze_for_wal_limit(&cf, true)
+                && let Err(e) = self.freeze_cf_data(&cf, true, sync)
+            {
+                self.set_background_error(e);
+            }
+        } else {
+            let default_cf = self.cf_registry.default_cf();
+            if Self::should_freeze_for_wal_limit(default_cf, false)
+                && let Err(e) = self.freeze_cf_data(default_cf, true, sync)
+            {
+                self.set_background_error(e);
             }
         }
     }

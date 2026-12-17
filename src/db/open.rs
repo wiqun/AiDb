@@ -190,6 +190,7 @@ pub(crate) fn open_db(
         file_lifecycle,
         bg_error: Mutex::new(None),
         has_bg_error: AtomicBool::new(false),
+        wal_limit_freeze_pending: AtomicBool::new(false),
         shutting_down: AtomicBool::new(false),
         scheduler: Mutex::new(None),
         dir_lock: Mutex::new(Some(dir_lock)),
