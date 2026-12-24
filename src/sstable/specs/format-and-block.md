@@ -32,7 +32,7 @@ flowchart LR
   - `None (0)`: 原样存储.
   - `Lz4 (1)`: 使用 `lz4_flex::block::compress_prepend_size` / `decompress_size_prepended`.
   - `Snappy (2)`: 使用 `snap::raw::Encoder` / `Decoder`.
-  - `Zstd (3)`: 仅在启用 `zstd` feature 时可用; 未启用时 `CompressionType::validate_supported()` 或读写路径返回 `Error::InvalidArgument`.
+  - `Zstd (3)`: 仅在启用 `zstd` feature 时可用; 未启用时 `CompressionType::validate_supported()` 或读写路径返回 `Error::InvalidArgument`. 编解码通过线程局部惰性复用的 `zstd::bulk::Compressor` / `Decompressor` 完成, 压缩输出复用调用方 `compress_buf`; 解压优先读取帧头 content size 后一次 `try_reserve_exact` 并调用 `decompress_to_buffer`, 避免 `zstd::stream::decode_all` 每块分配 `128 KiB BufReader` 与流式输出增长; 缺少 content size 的兼容帧回退至 `Decoder::with_buffer` 路径, 帧头异常或超大 content size 返回 `Error::Corruption` 或 `Error::InvalidArgument`, 磁盘块格式与压缩字节兼容性保持不变.
 - 压缩回退策略: 若配置了压缩算法但压缩后字节长度 `>= raw_payload.len()`, 构建阶段自动回退为 `CompressionType::None` 存储, 并在 Trailer 写入 `0`.
 
 ## 3. DataBlock 前缀压缩与可选块内 Hash Index

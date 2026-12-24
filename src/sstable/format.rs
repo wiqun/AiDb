@@ -302,13 +302,21 @@ fn compress_into_buf(
             }
         }
         CompressionType::Zstd => {
-            let compressed = compress_zstd(raw)?;
-            if compressed.len() < raw.len() {
-                let len = compressed.len();
-                *out = compressed;
-                Ok((CompressionType::Zstd, len))
-            } else {
-                Ok((CompressionType::None, 0))
+            #[cfg(feature = "zstd")]
+            {
+                let len = compress_zstd_into(raw, out)?;
+                if len < raw.len() {
+                    Ok((CompressionType::Zstd, len))
+                } else {
+                    out.clear();
+                    Ok((CompressionType::None, 0))
+                }
+            }
+            #[cfg(not(feature = "zstd"))]
+            {
+                Err(Error::InvalidArgument(
+                    "CompressionType::Zstd requires cargo feature `zstd`".into(),
+                ))
             }
         }
     }
@@ -329,23 +337,104 @@ fn decompress_payload(payload: &[u8], compression: CompressionType) -> Result<By
 }
 
 #[cfg(feature = "zstd")]
-fn compress_zstd(raw: &[u8]) -> Result<Vec<u8>> {
-    zstd::bulk::compress(raw, 3)
-        .map_err(|e| Error::InvalidState(format!("zstd compress failed: {e}")))
+const ZSTD_COMPRESSION_LEVEL: i32 = 3;
+
+#[cfg(feature = "zstd")]
+thread_local! {
+    static ZSTD_COMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { std::cell::RefCell::new(None) };
+    static ZSTD_DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(not(feature = "zstd"))]
-fn compress_zstd(_raw: &[u8]) -> Result<Vec<u8>> {
-    Err(Error::InvalidArgument(
-        "CompressionType::Zstd requires cargo feature `zstd`".into(),
-    ))
+#[cfg(feature = "zstd")]
+fn with_zstd_compressor<T>(
+    f: impl FnOnce(&mut zstd::bulk::Compressor<'static>) -> Result<T>,
+) -> Result<T> {
+    ZSTD_COMPRESSOR
+        .try_with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(
+                    zstd::bulk::Compressor::new(ZSTD_COMPRESSION_LEVEL)
+                        .map_err(|e| Error::InvalidState(format!("zstd compress failed: {e}")))?,
+                );
+            }
+            let compressor = slot
+                .as_mut()
+                .ok_or_else(|| Error::InvalidState("zstd compressor unavailable".into()))?;
+            f(compressor)
+        })
+        .map_err(|_| Error::InvalidState("zstd thread-local compressor unavailable".into()))?
+}
+
+#[cfg(feature = "zstd")]
+fn with_zstd_decompressor<T>(
+    f: impl FnOnce(&mut zstd::bulk::Decompressor<'static>) -> Result<T>,
+) -> Result<T> {
+    ZSTD_DECOMPRESSOR
+        .try_with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(
+                    zstd::bulk::Decompressor::new()
+                        .map_err(|e| Error::Corruption(format!("zstd decompress failed: {e}")))?,
+                );
+            }
+            let decompressor = slot
+                .as_mut()
+                .ok_or_else(|| Error::Corruption("zstd decompressor unavailable".into()))?;
+            f(decompressor)
+        })
+        .map_err(|_| Error::Corruption("zstd thread-local decompressor unavailable".into()))?
+}
+
+#[cfg(feature = "zstd")]
+fn compress_zstd_into(raw: &[u8], out: &mut Vec<u8>) -> Result<usize> {
+    let bound = zstd::zstd_safe::compress_bound(raw.len());
+    out.clear();
+    if out.capacity() < bound {
+        out.reserve(bound);
+    }
+    with_zstd_compressor(|compressor| {
+        compressor
+            .compress_to_buffer(raw, out)
+            .map_err(|e| Error::InvalidState(format!("zstd compress failed: {e}")))
+    })
 }
 
 #[cfg(feature = "zstd")]
 fn decompress_zstd(payload: &[u8]) -> Result<Bytes> {
-    zstd::stream::decode_all(payload)
-        .map(Bytes::from)
-        .map_err(|e| Error::Corruption(format!("zstd decompress failed: {e}")))
+    if let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(payload) {
+        let capacity = usize::try_from(size)
+            .map_err(|_| Error::Corruption("zstd content size exceeds usize".into()))?;
+        if capacity > isize::MAX as usize {
+            return Err(Error::Corruption("zstd content size too large".into()));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(capacity)
+            .map_err(|e| Error::Corruption(format!("zstd output allocation failed: {e}")))?;
+        with_zstd_decompressor(|decompressor| {
+            decompressor
+                .decompress_to_buffer(payload, &mut out)
+                .map_err(|e| Error::Corruption(format!("zstd decompress failed: {e}")))
+        })?;
+        if out.len() != capacity {
+            return Err(Error::Corruption(format!(
+                "zstd decompressed size mismatch: expected {capacity}, got {}",
+                out.len()
+            )));
+        }
+        return Ok(Bytes::from(out));
+    }
+
+    // 兼容不含 content size 的外部 zstd 帧: 用无 128 KiB BufReader 预分配的缓冲解码器.
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(payload)
+        .map_err(|e| Error::Corruption(format!("zstd decompress failed: {e}")))?;
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut decoder, &mut out)
+        .map_err(|e| Error::Corruption(format!("zstd decompress failed: {e}")))?;
+    Ok(Bytes::from(out))
 }
 
 #[cfg(not(feature = "zstd"))]
@@ -538,5 +627,51 @@ mod tests {
                 .expect("zstd supported");
             roundtrip_compression(CompressionType::Zstd);
         }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_bulk_roundtrip_reuse_unknown_size_and_corruption() {
+        let mut comp_buf = Vec::new();
+        let payloads = [
+            vec![b'A'; 1024],
+            (0..8192).map(|i| (i % 251) as u8).collect(),
+            vec![b'B'; 65536],
+        ];
+        for payload in payloads {
+            let (comp, len) = compress_into_buf(&payload, CompressionType::Zstd, &mut comp_buf)
+                .expect("compress zstd");
+            assert_eq!(comp, CompressionType::Zstd);
+            assert!(len < payload.len());
+            for _ in 0..3 {
+                let decoded = decompress_payload(&comp_buf[..len], CompressionType::Zstd)
+                    .expect("decode zstd");
+                assert_eq!(decoded.as_ref(), payload.as_slice());
+            }
+        }
+
+        // 不含 content size 的流式帧走兼容回退路径
+        let payload = vec![b'C'; 4096];
+        let mut frame = Vec::new();
+        {
+            let mut encoder = zstd::stream::write::Encoder::new(&mut frame, 3).expect("encoder");
+            encoder
+                .include_contentsize(false)
+                .expect("disable content size");
+            std::io::Write::write_all(&mut encoder, &payload).expect("write frame");
+            encoder.finish().expect("finish frame");
+        }
+        assert!(matches!(
+            zstd::zstd_safe::get_frame_content_size(&frame),
+            Ok(None) | Err(_)
+        ));
+        let decoded =
+            decompress_payload(&frame, CompressionType::Zstd).expect("decode unknown size");
+        assert_eq!(decoded.as_ref(), payload.as_slice());
+
+        assert!(matches!(
+            decompress_payload(b"not a zstd frame", CompressionType::Zstd),
+            Err(Error::Corruption(_))
+        ));
     }
 }
