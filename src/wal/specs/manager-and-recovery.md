@@ -15,6 +15,7 @@ flowchart LR
 ```
 
 - **职责与边界**: `wal` **不持有数据目录独占 `LOCK`** (由 `db` 持有), 不私自分配全局文件号; `WALManager::open` 与 `rotate` 均由上层传入递增的 `file_number`, 避免与 `SSTable` / `MANIFEST` 编号冲突.
+- **预零预分配与后台备文件**: 启用 `preallocate_size` 时新活跃 WAL 以 `set_len` + 零填充 + `sync_all` 写入已写 extent; `WALManager` 在 open/rotate 后启动后台线程预构造隐藏临时备文件 (`create_writable` + `allocate`), 轮转优先 `rename` 接管就绪备文件并发起下一轮预构造, 备文件不可用时同步降级创建; `open` 清理遗留 `.wal_spare_*.tmp`, `close`/`Drop` join 线程并清理临时文件.
 - **优雅轮转与显式补刷不变量**: `WALManager::rotate_with_sync(new_file_number, sync_old)` 在切换新文件前若启用预分配 (`preallocate_size > 0`) 则执行 `truncate(written_bytes)` (否则 `flush()`), 仅当 `sync_old || sync_on_write` 时对旧文件执行 `sync_all()`; 若跳过旧文件同步, 则将其登记为待补刷归档文件, 后续调用 `WALManager::sync()` 或 `close()` 时依次补刷仍存活的未同步归档 `WAL`, 刷盘当前活跃 `WAL` (其中 `close()` 先截断预分配空洞并 `sync_all()`) 并按需 `sync_dir()`. `rotate(new_file_number)` 等价于 `rotate_with_sync(..., true)`.
 - **多 CF 回收与总量水位**: `take_obsolete(min_log_number)` 仅在内存中摘除编号 `< min_log_number` 的已归档元数据并扣减 `archived_bytes` (不做文件 I/O, 供上层在锁外执行 `remove_file`); `purge_obsolete(min_log_number)` 组合摘除并立即删除对应文件 (绝不删除当前活跃 `WAL`). 当 `total_wal_bytes` 超过 `max_total_wal_size` 时, `AppendOutcome.exceeds_total_wal_limit = true` 触发上层对钉住最老 `WAL` 的冷 CF 执行强制 Flush. `metrics_handle()` 返回 `WalMetricsHandle` 只读原子句柄, 供上层无锁读取存活 `total_wal_bytes()` 与 `wal_file_count()`.
 - **流式恢复与完整性红线**: `WalRecoveryIter` 按批流式输出, 不将历史 `WAL` 全量物化进 `Vec`; 仅在**最后一个 `WAL` 文件**末尾遇到 `TruncatedTail` 时执行截断自愈, 非末尾文件的截断或任何位置的损坏块一律返回 `Error::Corruption`.

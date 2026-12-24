@@ -65,6 +65,7 @@ pub enum CompressionType {
 | `use_wal` | `bool` | `true` | 是否启用 `WAL` 持久化 |
 | `max_wal_size` | `u64` | `64 MiB` | 单 `WAL` 文件轮转阈值, `0` 表示禁用单文件大小轮转 |
 | `max_total_wal_size` | `u64` | `512 MiB` | 未回收 `WAL` 总上限, 超限触发冷 CF 自动 Flush (`0` 表示按 `write_buffer_size` 倍数推导) |
+| `wal_preallocate_size` | `u64` | `0` | 活跃 WAL 预分配并零填充字节数 (`0` 禁用); 非 0 时必须 `<= max_wal_size` |
 | `group_commit_batch_us` | `u64` | `0` | Group Commit Leader 额外聚合等待微秒数 |
 | `max_manifest_size` | `usize` | `64 MiB` | `MANIFEST` 轮转阈值, 必须 `>= 64 KiB` |
 | `max_background_flushes` | `usize` | `2` | 默认独立 Flush 线程数, 必须 `>= 1` |

@@ -224,3 +224,27 @@ fn posix_write_all_vectored_handles_empty_leading_and_multi_slices() {
     expected.extend_from_slice(&s3);
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn posix_allocate_prezeros_region_and_preserves_write_cursor() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fs = PosixFs::new();
+    let path = dir.path().join("prealloc.bin");
+    let len = 128 * 1024u64;
+    let mut wf = fs.create_writable(&path).unwrap();
+    wf.allocate(len).unwrap();
+    // allocate 使用 pwrite 零填充, 文件游标必须保持在 0, 后续顺序写从头覆盖
+    wf.write_all(b"header").unwrap();
+    wf.sync_all().unwrap();
+    drop(wf);
+
+    let meta = std::fs::metadata(&path).unwrap();
+    assert_eq!(meta.len(), len);
+    assert_eq!(fs.metadata_len(&path).unwrap(), len);
+    assert!(meta.blocks().saturating_mul(512) >= len);
+    let raw = std::fs::read(&path).unwrap();
+    assert_eq!(&raw[..6], b"header");
+    assert!(raw[6..].iter().all(|&b| b == 0));
+}
