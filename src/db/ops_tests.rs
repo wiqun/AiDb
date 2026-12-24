@@ -338,3 +338,64 @@ fn db_storage_metrics_wal_bytes_grows_reclaims_and_zero_when_disabled() {
     assert_eq!(m_no_wal.total_wal_bytes, 0);
     assert_eq!(m_no_wal.wal_file_count, 0);
 }
+
+#[test]
+fn flush_cfs_barrier_persists_targets_and_reports_flushed_sequence() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut opts = DbOptions::for_testing();
+    opts.use_wal = false;
+    let cf_opts = ColumnFamilyOptions::for_testing();
+    let descriptors = vec![
+        ColumnFamilyDescriptor::new("default", cf_opts.clone()),
+        ColumnFamilyDescriptor::new("aux", cf_opts),
+    ];
+    {
+        let db = DB::open_cf(dir.path(), opts.clone(), descriptors.clone()).expect("open");
+        let default_cf = db.default_cf_handle();
+        let aux_cf = db.cf_handle("aux").expect("aux handle");
+        let wo = WriteOptions::default();
+        assert_eq!(db.flushed_sequence_cf(&default_cf).expect("seq0"), 0);
+        assert_eq!(db.flushed_sequence_cf(&aux_cf).expect("aux seq0"), 0);
+
+        for i in 0..4u32 {
+            db.put(&wo, format!("k{i}").as_bytes(), b"default-val")
+                .expect("put default");
+            db.put_cf(&wo, &aux_cf, format!("a{i}").as_bytes(), b"aux-val")
+                .expect("put aux");
+        }
+        db.flush_cfs(&[&default_cf, &aux_cf])
+            .expect("flush barrier");
+        let s1 = db.flushed_sequence_cf(&default_cf).expect("seq1");
+        let s2 = db.flushed_sequence_cf(&aux_cf).expect("aux seq1");
+        assert!(s1 > 0 && s2 > 0, "both CFs must advance flushed_seq");
+        assert!(db.durable_sequence() >= s1.max(s2));
+
+        db.put(&wo, b"after_barrier", b"still-in-mem")
+            .expect("put after barrier");
+        db.flush_all_cfs().expect("flush all cfs");
+        assert!(
+            db.flushed_sequence_cf(&default_cf).expect("seq2")
+                >= db.storage_metrics().latest_sequence
+        );
+    }
+
+    let db2 = DB::open_cf(dir.path(), opts, descriptors).expect("reopen");
+    let ro = ReadOptions::default();
+    let aux_cf = db2.cf_handle("aux").expect("aux handle");
+    for i in 0..4u32 {
+        assert_eq!(
+            db2.get(&ro, format!("k{i}").as_bytes())
+                .expect("get default"),
+            Some(b"default-val".to_vec())
+        );
+        assert_eq!(
+            db2.get_cf(&ro, &aux_cf, format!("a{i}").as_bytes())
+                .expect("get aux"),
+            Some(b"aux-val".to_vec())
+        );
+    }
+    assert_eq!(
+        db2.get(&ro, b"after_barrier").expect("get after"),
+        Some(b"still-in-mem".to_vec())
+    );
+}

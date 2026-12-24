@@ -17,6 +17,7 @@
   - 打开阶段加载并解析 `Footer`, `MetaIndexBlock`, `IndexBlock`, 可选 `Filter` 块, `RangeTombstone` 块与 `SstProperties`.
   - `IndexBlock` 与 `Filter` (`filter.*` / `prefix_filter.*`) 块优先通过 `BlockCache::get_pinned` / `insert_pinned(..., BlockPriority::High)` 常驻缓存并持有 `PinGuard`, 避免高频点查反复解码索引和布隆过滤器; `SSTableReader` 根据 `SstProperties.filter_policy_name` 自动兼容解码 `aidb.BlockedBloom` 与 `aidb.BlockedBloom2`.
   - `DataBlock` 在 `ReadOptions::fill_cache = true` 时按 `BlockPriority::Data` 通过 `get_parsed` / `insert_parsed` 缓存已解析的 `Arc<Block>` 视图; `fill_cache = false` (如 Compaction 顺序扫) 绕过 `BlockCache` 写入, 防止污染热缓存.
+- **批量点查与预读数据块读取**: `SSTableReader::get_batched` 返回 `Ready(SstLookup)` 或携带已定位 `SstPreparedPoint`(数据块句柄, `target_packed`, `range_del_seq`) 的 `NeedsRead`; `BlockCache` 命中时直接解析, 缺失时只把 `BlockHandle` 与目标文件身份登记到 `DataBlockReadBatch`; 调用方以 `FileSystem::read_multi_at` 统一提交一轮跨文件 `ReadSpan`, 逐项按 `BlockHandle` 长度检查后通过 `decode_raw_block_owned` 先验 CRC32C 再解压 (`CompressionType::None` 复用已读 `Bytes` 缓冲) 并构造 `Block`, 按 `fill_cache` 语义回填已解析 `Arc<Block>`. 批量读回后调用方以保存的计划调用 `SSTableReader::get_batched_prepared`, 跳过 Bloom/Index 重扫并优先消费批次已解码结果或 `BlockCache` 命中; 游标续算直接定位已加载的 `LevelReaderTable` 槽位, 不回退完整多层遍历. 相同块在单批内去重; 单表 `Merge` 链沿多块收集时遇到缺块同样延迟到下一轮, 保持操作数从旧到新顺序与假阳性统计; 同步 `get` 路径保持原有逐块读取.
 - **`SstReaderCache` 无锁读缓存**:
   - 提供 16 分片, 读路径无锁的并发 `SSTableReader` 缓存 (`new(max_open_files)`, `get_or_open`, `get_or_open_with`, `evict(file_number)`).
   - 读热路径完全无互斥锁竞争并直接复用已解析的 `Footer`, `IndexBlock`, `Filter` 与 `RangeTombstone`; 仅缓存未命中时按分片锁打开并按有界容量淘汰.
@@ -58,7 +59,7 @@ flowchart TD
 - `SSTableIterator` 实现 `crate::common::InternalIterator`, 拥有 `Arc<SSTableReader>` 与当前 `DataBlock` 迭代器, 无借用生命周期 (`'static`).
 - 支持 `seek_to_first`, `seek_to_last`, `seek(target)`, `seek_for_prev(target)`, `next`, `prev`, `valid`, `key`, `value`, `status`.
 - 关键语义:
-  - 跨块前进 (`next`) 与后退 (`prev`) 时自动切换 `IndexBlock` 游标并加载相邻 `DataBlock`; 连续前向顺序跨块未命中 `BlockCache` 达 `2` 次时自动触发 `8 KiB -> 256 KiB` 自适应顺序预读, 非顺序定位 (`seek`/`prev`/`seek_to_last`/`seek_for_prev`) 重置计数, 预读 I/O 失败立即回退精确单块读;
+  - 跨块前进 (`next`) 与后退 (`prev`) 时自动切换 `IndexBlock` 游标并加载相邻 `DataBlock`; 连续前向顺序跨块未命中 `BlockCache` 达 `2` 次时按 `8 KiB -> 256 KiB` 自适应字节预算从 `IndexBlock` 收集当前及后续最多 `64` 个 `BlockHandle`, 以 `RandomAccessFile::read_multi_at` 一次提交多块读取并缓存原始块字节, 消费时逐块先验 CRC32C 再解压与按 `fill_cache` 回填; 非顺序定位 (`seek`/`prev`/`seek_to_last`/`seek_for_prev`) 重置计数并清空预读窗口, 预读请求缺失或 I/O 失败时回退精确单块读, 损坏块仍返回 `Error::Corruption`; 压实输入 (`fill_cache = false`) 复用同一预读路径且不写回 `BlockCache`;
   - 当 `global_seqno = Some(seq)` 时, `key()` 对原始 `seq == 0` 的条目透明替换其末尾 8B tag 中的序列号为 `seq` 并保持 `ValueType` 不变;
   - 遵循 `ReadOptions::verify_checksums` 与 `ReadOptions::fill_cache`;
   - 任何 I/O 或 CRC 校验错误都会使迭代器进入无效状态 (`valid() == false`), 并通过 `status() -> Result<()>` 向上层暴露完整错误.

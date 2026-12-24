@@ -6,11 +6,131 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use crate::common::error::{Error, Result};
+
+/// 单次批量读请求的偏移与长度描述.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReadSpan {
+    pub offset: u64,
+    pub len: usize,
+}
+
+impl ReadSpan {
+    pub const fn new(offset: u64, len: usize) -> Self {
+        Self { offset, len }
+    }
+}
+
+/// 跨文件批量读请求项 (显式绑定目标只读文件句柄).
+pub struct FileReadRequest<'a> {
+    pub file: &'a dyn RandomAccessFile,
+    pub span: ReadSpan,
+}
 
 /// 支持无状态并发随机读的文件句柄.
 pub trait RandomAccessFile: Send + Sync {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()>;
+
+    /// 批量读取多个不重叠或任意偏移区间, 逐项返回所有权缓冲并保留请求顺序.
+    ///
+    /// 默认实现按请求顺序逐项回退 `read_exact_at`; 外置适配器可覆盖以提交单次高队列深度 I/O.
+    fn read_multi_at(&self, spans: &[ReadSpan]) -> Vec<Result<Bytes>> {
+        struct PendingSpan {
+            idx: usize,
+            offset: u64,
+            len: usize,
+        }
+
+        let mut out: Vec<Option<Result<Bytes>>> = (0..spans.len()).map(|_| None).collect();
+        let mut pending = Vec::with_capacity(spans.len());
+        for (idx, span) in spans.iter().enumerate() {
+            if span.len == 0 {
+                out[idx] = Some(Ok(Bytes::new()));
+            } else {
+                pending.push(PendingSpan {
+                    idx,
+                    offset: span.offset,
+                    len: span.len,
+                });
+            }
+        }
+        pending.sort_unstable_by_key(|p| (p.offset, p.len));
+        let mut pos = 0usize;
+        while pos < pending.len() {
+            let group_start = pos;
+            let start = pending[pos].offset;
+            let mut end = match start.checked_add(pending[pos].len as u64) {
+                Some(v) => v,
+                None => {
+                    let p = &pending[pos];
+                    let mut buf = vec![0u8; p.len];
+                    out[p.idx] = Some(
+                        self.read_exact_at(p.offset, &mut buf)
+                            .map(|()| Bytes::from(buf)),
+                    );
+                    pos += 1;
+                    continue;
+                }
+            };
+            pos += 1;
+            while pos < pending.len() {
+                let next = &pending[pos];
+                let Some(next_end) = next.offset.checked_add(next.len as u64) else {
+                    break;
+                };
+                if next.offset > end {
+                    break;
+                }
+                if next_end > end {
+                    end = next_end;
+                }
+                pos += 1;
+            }
+            let group = &pending[group_start..pos];
+            let total_len = match usize::try_from(end - start) {
+                Ok(v) => v,
+                Err(_) => {
+                    for p in group {
+                        let mut buf = vec![0u8; p.len];
+                        out[p.idx] = Some(
+                            self.read_exact_at(p.offset, &mut buf)
+                                .map(|()| Bytes::from(buf)),
+                        );
+                    }
+                    continue;
+                }
+            };
+            let mut buf = vec![0u8; total_len];
+            match self.read_exact_at(start, &mut buf) {
+                Ok(()) => {
+                    let bytes = Bytes::from(buf);
+                    for p in group {
+                        let rel = (p.offset - start) as usize;
+                        out[p.idx] = Some(Ok(bytes.slice(rel..rel + p.len)));
+                    }
+                }
+                Err(_) => {
+                    for p in group {
+                        let mut single = vec![0u8; p.len];
+                        out[p.idx] = Some(
+                            self.read_exact_at(p.offset, &mut single)
+                                .map(|()| Bytes::from(single)),
+                        );
+                    }
+                }
+            }
+        }
+        out.into_iter()
+            .map(|slot| {
+                slot.unwrap_or_else(|| {
+                    Err(Error::InvalidState("missing coalesced read result".into()))
+                })
+            })
+            .collect()
+    }
+
     fn len(&self) -> Result<u64>;
     fn is_empty(&self) -> Result<bool> {
         Ok(self.len()? == 0)
@@ -59,6 +179,46 @@ pub trait FileSystem: Send + Sync {
     fn hard_link(&self, src: &Path, dst: &Path) -> Result<()>;
     fn sync_dir(&self, path: &Path) -> Result<()>;
     fn lock_exclusive(&self, path: &Path) -> Result<Box<dyn FileLock>>;
+
+    /// 跨文件批量读入口 (默认按底层文件句柄聚合后调用其 `read_multi_at`), 保持请求顺序返回逐项结果.
+    fn read_multi_at(&self, requests: &[FileReadRequest<'_>]) -> Vec<Result<Bytes>> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        if requests.len() == 1 {
+            return requests[0]
+                .file
+                .read_multi_at(std::slice::from_ref(&requests[0].span));
+        }
+        let first_file = (requests[0].file as *const dyn RandomAccessFile).cast::<()>() as usize;
+        let same_file = requests.iter().all(|req| {
+            (req.file as *const dyn RandomAccessFile).cast::<()>() as usize == first_file
+        });
+        if same_file {
+            let spans: Vec<ReadSpan> = requests.iter().map(|req| req.span).collect();
+            return requests[0].file.read_multi_at(&spans);
+        }
+        let mut groups: std::collections::BTreeMap<usize, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, req) in requests.iter().enumerate() {
+            let key = (req.file as *const dyn RandomAccessFile).cast::<()>() as usize;
+            groups.entry(key).or_default().push(idx);
+        }
+        let mut out: Vec<Option<Result<Bytes>>> = (0..requests.len()).map(|_| None).collect();
+        for indices in groups.into_values() {
+            let file = requests[indices[0]].file;
+            let spans: Vec<ReadSpan> = indices.iter().map(|&idx| requests[idx].span).collect();
+            let results = file.read_multi_at(&spans);
+            for (&idx, res) in indices.iter().zip(results) {
+                out[idx] = Some(res);
+            }
+        }
+        out.into_iter()
+            .map(|slot| {
+                slot.unwrap_or_else(|| Err(Error::InvalidState("missing batch read result".into())))
+            })
+            .collect()
+    }
 }
 
 /// 默认零开销 POSIX 同步文件系统实现.
@@ -75,6 +235,17 @@ struct PosixRandomAccessFile {
     file: File,
 }
 
+impl PosixRandomAccessFile {
+    fn read_span_owned(&self, span: ReadSpan) -> Result<Bytes> {
+        if span.len == 0 {
+            return Ok(Bytes::new());
+        }
+        let mut buf = vec![0u8; span.len];
+        self.read_exact_at(span.offset, &mut buf)?;
+        Ok(Bytes::from(buf))
+    }
+}
+
 impl RandomAccessFile for PosixRandomAccessFile {
     fn read_exact_at(&self, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
         while !buf.is_empty() {
@@ -89,6 +260,154 @@ impl RandomAccessFile for PosixRandomAccessFile {
             offset += n as u64;
         }
         Ok(())
+    }
+
+    fn read_multi_at(&self, spans: &[ReadSpan]) -> Vec<Result<Bytes>> {
+        if spans.is_empty() {
+            return Vec::new();
+        }
+        if spans.len() == 1 {
+            return vec![self.read_span_owned(spans[0])];
+        }
+        // 顺序迭代预读常见: 输入已按偏移递增且相邻/重叠, 合并为单次连续读并切片.
+        let mut ordered = spans.iter().all(|s| s.len > 0);
+        let mut start = 0u64;
+        let mut end = 0u64;
+        let mut prev_off = 0u64;
+        if ordered {
+            start = spans[0].offset;
+            if let Some(first_end) = start.checked_add(spans[0].len as u64) {
+                end = first_end;
+                prev_off = start;
+            } else {
+                ordered = false;
+            }
+            if ordered {
+                for span in &spans[1..] {
+                    let Some(span_end) = span.offset.checked_add(span.len as u64) else {
+                        ordered = false;
+                        break;
+                    };
+                    if span.offset < prev_off || span.offset > end {
+                        ordered = false;
+                        break;
+                    }
+                    if span_end > end {
+                        end = span_end;
+                    }
+                    prev_off = span.offset;
+                }
+            }
+        }
+        if ordered && let Ok(total_len) = usize::try_from(end - start) {
+            let mut buf = vec![0u8; total_len];
+            if self.read_exact_at(start, &mut buf).is_ok() {
+                let bytes = Bytes::from(buf);
+                return spans
+                    .iter()
+                    .map(|span| {
+                        let rel = (span.offset - start) as usize;
+                        Ok(bytes.slice(rel..rel + span.len))
+                    })
+                    .collect();
+            }
+            return spans
+                .iter()
+                .map(|&span| self.read_span_owned(span))
+                .collect();
+        }
+        struct PendingSpan {
+            idx: usize,
+            offset: u64,
+            len: usize,
+        }
+
+        let mut out: Vec<Option<Result<Bytes>>> = (0..spans.len()).map(|_| None).collect();
+        let mut pending = Vec::with_capacity(spans.len());
+        for (idx, span) in spans.iter().enumerate() {
+            if span.len == 0 {
+                out[idx] = Some(Ok(Bytes::new()));
+            } else {
+                pending.push(PendingSpan {
+                    idx,
+                    offset: span.offset,
+                    len: span.len,
+                });
+            }
+        }
+        pending.sort_unstable_by_key(|p| (p.offset, p.len));
+        let mut pos = 0usize;
+        while pos < pending.len() {
+            let group_start = pos;
+            let start = pending[pos].offset;
+            let mut end = match start.checked_add(pending[pos].len as u64) {
+                Some(v) => v,
+                None => {
+                    let p = &pending[pos];
+                    let mut buf = vec![0u8; p.len];
+                    out[p.idx] = Some(
+                        self.read_exact_at(p.offset, &mut buf)
+                            .map(|()| Bytes::from(buf)),
+                    );
+                    pos += 1;
+                    continue;
+                }
+            };
+            pos += 1;
+            while pos < pending.len() {
+                let next = &pending[pos];
+                let Some(next_end) = next.offset.checked_add(next.len as u64) else {
+                    break;
+                };
+                if next.offset > end {
+                    break;
+                }
+                if next_end > end {
+                    end = next_end;
+                }
+                pos += 1;
+            }
+            let group = &pending[group_start..pos];
+            let total_len = match usize::try_from(end - start) {
+                Ok(v) => v,
+                Err(_) => {
+                    for p in group {
+                        let mut buf = vec![0u8; p.len];
+                        out[p.idx] = Some(
+                            self.read_exact_at(p.offset, &mut buf)
+                                .map(|()| Bytes::from(buf)),
+                        );
+                    }
+                    continue;
+                }
+            };
+            let mut buf = vec![0u8; total_len];
+            match self.read_exact_at(start, &mut buf) {
+                Ok(()) => {
+                    let bytes = Bytes::from(buf);
+                    for p in group {
+                        let rel = (p.offset - start) as usize;
+                        out[p.idx] = Some(Ok(bytes.slice(rel..rel + p.len)));
+                    }
+                }
+                Err(_) => {
+                    for p in group {
+                        let mut single = vec![0u8; p.len];
+                        out[p.idx] = Some(
+                            self.read_exact_at(p.offset, &mut single)
+                                .map(|()| Bytes::from(single)),
+                        );
+                    }
+                }
+            }
+        }
+        out.into_iter()
+            .map(|slot| {
+                slot.unwrap_or_else(|| {
+                    Err(Error::InvalidState("missing coalesced read result".into()))
+                })
+            })
+            .collect()
     }
 
     fn len(&self) -> Result<u64> {
@@ -279,103 +598,5 @@ impl FileSystem for PosixFs {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::thread;
-
-    #[test]
-    fn posix_random_access_concurrent_and_eof() {
-        let dir = tempfile::tempdir().unwrap();
-        let fs = PosixFs::new();
-        let path = dir.path().join("data.bin");
-
-        let mut wf = fs.create_writable(&path).unwrap();
-        let payload: Vec<u8> = (0..16384u32).map(|i| (i & 0xff) as u8).collect();
-        wf.write_all(&payload).unwrap();
-        wf.sync_all().unwrap();
-        drop(wf);
-
-        let raf = fs.open_random_access(&path).unwrap();
-        assert_eq!(raf.len().unwrap(), 16384);
-
-        let handles: Vec<_> = (0..4)
-            .map(|t| {
-                let r = Arc::clone(&raf);
-                let expected = payload.clone();
-                thread::spawn(move || {
-                    let mut buf = vec![0u8; 1024];
-                    let off = (t * 4096) as u64;
-                    r.read_exact_at(off, &mut buf).unwrap();
-                    assert_eq!(buf, expected[off as usize..off as usize + 1024]);
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
-
-        let mut over = [0u8; 64];
-        assert!(matches!(
-            raf.read_exact_at(16350, &mut over),
-            Err(Error::Io(_))
-        ));
-    }
-
-    #[test]
-    fn posix_lock_exclusive_and_rename_hard_link() {
-        let dir = tempfile::tempdir().unwrap();
-        let fs = PosixFs::new();
-        let lock_path = dir.path().join("LOCK");
-
-        let guard = fs.lock_exclusive(&lock_path).unwrap();
-        assert!(matches!(fs.lock_exclusive(&lock_path), Err(Error::Busy(_))));
-        drop(guard);
-        assert!(fs.lock_exclusive(&lock_path).is_ok());
-
-        let tmp = dir.path().join("CURRENT.tmp");
-        let cur = dir.path().join("CURRENT");
-        let link = dir.path().join("CURRENT.link");
-        let mut wf = fs.create_writable(&tmp).unwrap();
-        wf.write_all(b"MANIFEST-000001\n").unwrap();
-        wf.sync_all().unwrap();
-        fs.rename(&tmp, &cur).unwrap();
-        fs.sync_dir(dir.path()).unwrap();
-        fs.hard_link(&cur, &link).unwrap();
-        fs.remove_file(&cur).unwrap();
-
-        let raf = fs.open_random_access(&link).unwrap();
-        let mut buf = vec![0u8; 16];
-        raf.read_exact_at(0, &mut buf).unwrap();
-        assert_eq!(&buf, b"MANIFEST-000001\n");
-    }
-
-    #[test]
-    fn posix_write_all_vectored_handles_empty_leading_and_multi_slices() {
-        let dir = tempfile::tempdir().unwrap();
-        let fs = PosixFs::new();
-        let path = dir.path().join("vectored.bin");
-
-        let s1 = vec![0x11u8; 1024];
-        let s2 = vec![0x22u8; 32 * 1024];
-        let s3 = vec![0x33u8; 9000];
-        let iov = [
-            IoSlice::new(&[]),
-            IoSlice::new(&s1),
-            IoSlice::new(&[]),
-            IoSlice::new(&s2),
-            IoSlice::new(&s3),
-        ];
-
-        let mut wf = fs.create_writable(&path).unwrap();
-        wf.write_all_vectored(&iov).unwrap();
-        wf.flush().unwrap();
-        drop(wf);
-
-        let actual = std::fs::read(&path).unwrap();
-        let mut expected = Vec::with_capacity(s1.len() + s2.len() + s3.len());
-        expected.extend_from_slice(&s1);
-        expected.extend_from_slice(&s2);
-        expected.extend_from_slice(&s3);
-        assert_eq!(actual, expected);
-    }
-}
+#[path = "fs_tests.rs"]
+mod tests;

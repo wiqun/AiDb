@@ -1,28 +1,29 @@
 //! `SSTableReader` 并发安全点查, 元数据常驻缓存与 `global_seqno` 透明映射.
 
-use std::cmp::Ordering;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 use bytes::Bytes;
 
-use crate::cache::{BlockCache, BlockPriority, CacheKey, PinGuard, TableCache, TableCacheKey};
+use crate::cache::{BlockCache, BlockPriority, CacheKey, PinGuard, TableCache};
 use crate::common::{
     Error, FileSystem, FragmentedRangeTombstones, InternalIterator, RandomAccessFile, ReadOptions,
-    Result, SequenceNumber, Statistics, ValueType, encode_internal_key_buffered, extract_sequence,
-    extract_user_key, extract_value_type,
+    ReadSpan, Result, SequenceNumber, Statistics, ValueType, encode_internal_key_buffered,
+    extract_sequence, extract_user_key, extract_value_type,
 };
 use crate::sstable::block::Block;
-use crate::sstable::filter::{BlockedBloom2FilterPolicy, BlockedBloomFilterPolicy, FilterPolicy};
+use crate::sstable::filter::{BlockedBloom2FilterPolicy, FilterPolicy};
 use crate::sstable::format::{
-    BlockHandle, FOOTER_ENCODED_LENGTH, Footer, decode_raw_block, read_block,
+    BlockHandle, FOOTER_ENCODED_LENGTH, Footer, checked_block_total_len, decode_raw_block_owned,
+    read_block,
 };
 use crate::sstable::iterator::SSTableIterator;
-use crate::sstable::properties::{
-    FILTER_BLOCK_PREFIX, PREFIX_FILTER_BLOCK_PREFIX, PROPERTIES_BLOCK_NAME, RANGE_DEL_BLOCK_NAME,
-    SstProperties, decode_range_dels,
+use crate::sstable::properties::SstProperties;
+use crate::sstable::readahead::{
+    INITIAL_READAHEAD_SIZE, MAX_READAHEAD_SIZE, READAHEAD_TRIGGER_COUNT, SeqReadahead,
 };
+use crate::sstable::reader_open::{load_high_pri_block, load_meta_blocks, open_sst_file};
 
 /// 点查返回值 (`PointLookup` 别名, `operands` 按写入从旧到新排列).
 pub type SstLookup = crate::common::PointLookup;
@@ -64,48 +65,6 @@ impl Default for SSTableOpenOptions {
             global_seqno: None,
             statistics: None,
         }
-    }
-}
-
-const INITIAL_READAHEAD_SIZE: usize = 8 * 1024;
-const MAX_READAHEAD_SIZE: usize = 256 * 1024;
-const READAHEAD_TRIGGER_COUNT: u8 = 2;
-
-/// 顺序迭代自适应前向预读窗口.
-pub(crate) struct SeqReadahead {
-    buf: Vec<u8>,
-    buf_start: u64,
-    buf_len: usize,
-    expected_next_offset: u64,
-    seq_misses: u8,
-    readahead_size: usize,
-}
-
-impl SeqReadahead {
-    pub(crate) fn new() -> Self {
-        Self {
-            buf: Vec::new(),
-            buf_start: 0,
-            buf_len: 0,
-            expected_next_offset: u64::MAX,
-            seq_misses: 0,
-            readahead_size: INITIAL_READAHEAD_SIZE,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn on_non_sequential(&mut self) {
-        self.seq_misses = 0;
-        self.readahead_size = INITIAL_READAHEAD_SIZE;
-    }
-
-    fn try_slice(&self, offset: u64, total_len: usize) -> Option<&[u8]> {
-        if self.buf_len == 0 || offset < self.buf_start {
-            return None;
-        }
-        let rel = usize::try_from(offset - self.buf_start).ok()?;
-        let end = rel.checked_add(total_len)?;
-        (end <= self.buf_len).then(|| &self.buf[rel..end])
     }
 }
 
@@ -263,15 +222,19 @@ impl SSTableReader {
         Ok(block)
     }
 
-    /// 带自适应顺序预读的 `DataBlock` 读取 (零影响点查热路径, 遇错回退精确单块读).
-    pub(crate) fn read_data_block_with_readahead(
+    /// 带自适应批量顺序预读的 `DataBlock` 读取 (零影响点查热路径, 遇错回退精确单块读).
+    pub(crate) fn read_data_block_with_readahead<F>(
         &self,
         handle: BlockHandle,
         read_opts: &ReadOptions,
         ra: &mut SeqReadahead,
-    ) -> Result<Arc<Block>> {
-        let total_len = usize::try_from(handle.total_disk_size())
-            .map_err(|_| Error::Corruption("block size exceeds usize".into()))?;
+        spans: &mut Vec<ReadSpan>,
+        collect_upcoming: F,
+    ) -> Result<Arc<Block>>
+    where
+        F: FnOnce(usize, &mut Vec<ReadSpan>),
+    {
+        let total_len = checked_block_total_len(handle)?;
         let next_off = handle.offset.saturating_add(handle.total_disk_size());
 
         let key = CacheKey {
@@ -293,13 +256,13 @@ impl SSTableReader {
             }
         }
 
-        if let Some(slice) = ra.try_slice(handle.offset, total_len) {
-            let raw = decode_raw_block(slice, handle.offset, read_opts.verify_checksums)?;
-            let block = Arc::new(Block::from_bytes(raw.clone())?);
+        if let Some(raw) = ra.take_prefetched(handle.offset, total_len) {
+            let payload = decode_raw_block_owned(raw, handle.offset, read_opts.verify_checksums)?;
+            let block = Arc::new(Block::from_bytes(payload.clone())?);
             if read_opts.fill_cache
                 && let Some(cache) = &self.block_cache
             {
-                cache.insert_parsed(key, raw, Arc::clone(&block), BlockPriority::Data);
+                cache.insert_parsed(key, payload, Arc::clone(&block), BlockPriority::Data);
             }
             ra.expected_next_offset = next_off;
             return Ok(block);
@@ -310,38 +273,39 @@ impl SSTableReader {
         } else {
             ra.seq_misses = 0;
             ra.readahead_size = INITIAL_READAHEAD_SIZE;
+            ra.clear_prefetched();
         }
-        ra.buf_len = 0;
 
         if ra.seq_misses >= READAHEAD_TRIGGER_COUNT {
-            let avail =
-                usize::try_from(self.file_size.saturating_sub(handle.offset)).unwrap_or(usize::MAX);
-            let fetch_len = ra.readahead_size.max(total_len).min(avail);
-            if fetch_len >= total_len {
-                ra.buf.resize(fetch_len, 0);
-                if self
-                    .file
-                    .read_exact_at(handle.offset, &mut ra.buf[..fetch_len])
-                    .is_ok()
+            let budget = ra.readahead_size.max(total_len);
+            collect_upcoming(budget, spans);
+            if spans.is_empty() {
+                spans.push(ReadSpan::new(handle.offset, total_len));
+            }
+            let results = self.file.read_multi_at(spans);
+            let mut any_ok = false;
+            for (result, &span) in results.into_iter().zip(spans.iter()) {
+                if let Ok(raw) = result
+                    && raw.len() == span.len
                 {
-                    ra.buf_start = handle.offset;
-                    ra.buf_len = fetch_len;
-                    ra.readahead_size = (ra.readahead_size * 2).min(MAX_READAHEAD_SIZE);
-                    if let Some(slice) = ra.try_slice(handle.offset, total_len) {
-                        let raw =
-                            decode_raw_block(slice, handle.offset, read_opts.verify_checksums)?;
-                        let block = Arc::new(Block::from_bytes(raw.clone())?);
-                        if read_opts.fill_cache
-                            && let Some(cache) = &self.block_cache
-                        {
-                            cache.insert_parsed(key, raw, Arc::clone(&block), BlockPriority::Data);
-                        }
-                        ra.expected_next_offset = next_off;
-                        return Ok(block);
-                    }
-                } else {
-                    ra.buf_len = 0;
+                    any_ok = true;
+                    ra.store_prefetched(span.offset, span.len, raw);
                 }
+            }
+            if any_ok {
+                ra.readahead_size = (ra.readahead_size * 2).min(MAX_READAHEAD_SIZE);
+            }
+            if let Some(raw) = ra.take_prefetched(handle.offset, total_len) {
+                let payload =
+                    decode_raw_block_owned(raw, handle.offset, read_opts.verify_checksums)?;
+                let block = Arc::new(Block::from_bytes(payload.clone())?);
+                if read_opts.fill_cache
+                    && let Some(cache) = &self.block_cache
+                {
+                    cache.insert_parsed(key, payload, Arc::clone(&block), BlockPriority::Data);
+                }
+                ra.expected_next_offset = next_off;
+                return Ok(block);
             }
         }
 
@@ -387,7 +351,7 @@ impl SSTableReader {
             return Ok(range_del_fallback(range_del_seq));
         };
 
-        enum PointHit {
+        enum GetPointHit {
             Done(SstLookup),
             Merge,
         }
@@ -397,26 +361,26 @@ impl SSTableReader {
             file_number: self.file_number,
             block_offset: handle.offset,
         };
-        let mut cached_res: Option<Result<Option<PointHit>>> = None;
-        let lookup_block = |data_block: &Block| -> Result<Option<PointHit>> {
+        let mut cached_res: Option<Result<Option<GetPointHit>>> = None;
+        let lookup_block = |data_block: &Block| -> Result<Option<GetPointHit>> {
             data_block.seek_internal_point_parts(
                 user_key,
                 target_packed,
                 self.global_seqno,
                 |k, v| {
                     if extract_user_key(k) != user_key {
-                        return Ok(PointHit::Done(range_del_fallback(range_del_seq)));
+                        return Ok(GetPointHit::Done(range_del_fallback(range_del_seq)));
                     }
                     let point_seq = extract_sequence(k)?;
                     if range_del_seq.is_some_and(|rseq| point_seq < rseq) {
-                        return Ok(PointHit::Done(SstLookup::Deleted));
+                        return Ok(GetPointHit::Done(SstLookup::Deleted));
                     }
                     match extract_value_type(k)? {
-                        ValueType::Put => Ok(PointHit::Done(SstLookup::Found(v))),
+                        ValueType::Put => Ok(GetPointHit::Done(SstLookup::Found(v))),
                         ValueType::Delete | ValueType::RangeDelete => {
-                            Ok(PointHit::Done(SstLookup::Deleted))
+                            Ok(GetPointHit::Done(SstLookup::Deleted))
                         }
-                        ValueType::Merge => Ok(PointHit::Merge),
+                        ValueType::Merge => Ok(GetPointHit::Merge),
                     }
                 },
             )
@@ -441,13 +405,13 @@ impl SSTableReader {
         };
 
         match hit {
-            Some(PointHit::Done(res)) => {
+            Some(GetPointHit::Done(res)) => {
                 if matches!(res, SstLookup::NotFound) {
                     self.record_bloom_fp();
                 }
                 Ok(res)
             }
-            Some(PointHit::Merge) => {
+            Some(GetPointHit::Merge) => {
                 self.collect_merge_chain(read_opts, user_key, read_seq, range_del_seq)
             }
             None => {
@@ -464,6 +428,23 @@ impl SSTableReader {
         read_seq: SequenceNumber,
         range_del_seq: Option<SequenceNumber>,
     ) -> Result<SstLookup> {
+        let result =
+            self.collect_merge_chain_with(user_key, read_seq, range_del_seq, |handle| {
+                Ok(Some(self.read_data_block(handle, read_opts)?))
+            })?;
+        result.ok_or_else(|| Error::InvalidState("merge chain deferred on sync path".into()))
+    }
+
+    fn collect_merge_chain_with<F>(
+        &self,
+        user_key: &[u8],
+        read_seq: SequenceNumber,
+        range_del_seq: Option<SequenceNumber>,
+        mut load_block: F,
+    ) -> Result<Option<SstLookup>>
+    where
+        F: FnMut(BlockHandle) -> Result<Option<Arc<Block>>>,
+    {
         let mut operands = Vec::new();
         let mut index_iter = self.index_block.iter(true, None);
         encode_internal_key_buffered(user_key, read_seq, ValueType::Put, |t| index_iter.seek(t));
@@ -472,7 +453,9 @@ impl SSTableReader {
         let mut first_block = true;
         while index_iter.valid() {
             let (handle, _) = BlockHandle::decode_from(index_iter.value())?;
-            let block = self.read_data_block(handle, read_opts)?;
+            let Some(block) = load_block(handle)? else {
+                return Ok(None);
+            };
             let mut data_iter = block.iter(true, self.global_seqno);
             if first_block {
                 encode_internal_key_buffered(user_key, read_seq, ValueType::Put, |t| {
@@ -488,7 +471,7 @@ impl SSTableReader {
                 let k = data_iter.key();
                 if extract_user_key(k) != user_key {
                     operands.reverse();
-                    return Ok(finish_merge_without_base(operands, range_del_seq));
+                    return Ok(Some(finish_merge_without_base(operands, range_del_seq)));
                 }
                 let seq = extract_sequence(k)?;
                 if seq > read_seq {
@@ -497,20 +480,20 @@ impl SSTableReader {
                 }
                 if range_del_seq.is_some_and(|r| seq < r) {
                     operands.reverse();
-                    return Ok(SstLookup::MergeWithDeletion { operands });
+                    return Ok(Some(SstLookup::MergeWithDeletion { operands }));
                 }
                 match extract_value_type(k)? {
                     ValueType::Merge => operands.push(Bytes::copy_from_slice(data_iter.value())),
                     ValueType::Put => {
                         operands.reverse();
-                        return Ok(SstLookup::MergeWithBase {
+                        return Ok(Some(SstLookup::MergeWithBase {
                             base: Bytes::copy_from_slice(data_iter.value()),
                             operands,
-                        });
+                        }));
                     }
                     ValueType::Delete | ValueType::RangeDelete => {
                         operands.reverse();
-                        return Ok(SstLookup::MergeWithDeletion { operands });
+                        return Ok(Some(SstLookup::MergeWithDeletion { operands }));
                     }
                 }
                 data_iter.next();
@@ -521,7 +504,7 @@ impl SSTableReader {
         index_iter.status()?;
 
         operands.reverse();
-        Ok(finish_merge_without_base(operands, range_del_seq))
+        Ok(Some(finish_merge_without_base(operands, range_del_seq)))
     }
 
     fn record_bloom_fp(&self) {
@@ -554,145 +537,9 @@ fn finish_merge_without_base(
     }
 }
 
-fn open_sst_file(
-    fs: &dyn FileSystem,
-    path: &Path,
-    opts: &SSTableOpenOptions,
-) -> Result<Arc<dyn RandomAccessFile>> {
-    if let Some(table_cache) = &opts.table_cache {
-        let key = TableCacheKey {
-            namespace_id: opts.table_cache_namespace,
-            file_number: opts.file_number,
-        };
-        table_cache.get_or_open(key, fs, path)
-    } else {
-        fs.open_random_access(path)
-    }
-}
-
-fn load_high_pri_block(
-    file: &dyn RandomAccessFile,
-    handle: BlockHandle,
-    verify_checksums: bool,
-    block_cache: Option<&Arc<BlockCache>>,
-    namespace_id: u64,
-    file_number: u64,
-) -> Result<(Bytes, Option<PinGuard>)> {
-    let key = CacheKey {
-        namespace_id,
-        file_number,
-        block_offset: handle.offset,
-    };
-    if let Some(cache) = block_cache
-        && let Some(guard) = cache.get_pinned(&key, BlockPriority::High)
-    {
-        return Ok((guard.as_bytes().clone(), Some(guard)));
-    }
-    let bytes = read_block(file, handle, verify_checksums)?;
-    if let Some(cache) = block_cache {
-        let guard = cache.insert_pinned(key, bytes.clone(), BlockPriority::High);
-        return Ok((bytes, Some(guard)));
-    }
-    Ok((bytes, None))
-}
-
-#[allow(clippy::type_complexity)]
-fn load_meta_blocks(
-    file: &dyn RandomAccessFile,
-    metaindex: &Block,
-    opts: &SSTableOpenOptions,
-) -> Result<(
-    SstProperties,
-    FragmentedRangeTombstones,
-    Option<Bytes>,
-    Option<PinGuard>,
-    Option<Bytes>,
-    Option<PinGuard>,
-    Option<Arc<dyn FilterPolicy>>,
-)> {
-    let mut properties = SstProperties::default();
-    if let Some(handle) = lookup_meta_handle(metaindex, PROPERTIES_BLOCK_NAME.as_bytes())? {
-        let bytes = read_block(file, handle, opts.verify_checksums)?;
-        properties = SstProperties::decode(&bytes)?;
-    }
-
-    let mut range_tombstones = FragmentedRangeTombstones::default();
-    if let Some(handle) = lookup_meta_handle(metaindex, RANGE_DEL_BLOCK_NAME.as_bytes())? {
-        let bytes = read_block(file, handle, opts.verify_checksums)?;
-        let mut raw_rt = decode_range_dels(&bytes)?;
-        if let Some(gseq) = opts.global_seqno.filter(|&g| g != 0) {
-            for rt in &mut raw_rt {
-                if rt.sequence == 0 {
-                    rt.sequence = gseq;
-                }
-            }
-        }
-        range_tombstones = FragmentedRangeTombstones::from_tombstones(raw_rt);
-    }
-
-    let effective_policy: Option<Arc<dyn FilterPolicy>> =
-        match (&opts.filter_policy, properties.filter_policy_name.as_str()) {
-            (None, _) => None,
-            (Some(p), name) if name.is_empty() || name == p.name() => Some(Arc::clone(p)),
-            (Some(_), "aidb.BlockedBloom") => Some(Arc::new(BlockedBloomFilterPolicy::default())),
-            (Some(_), "aidb.BlockedBloom2") => Some(Arc::new(BlockedBloom2FilterPolicy::default())),
-            (Some(p), _) => Some(Arc::clone(p)),
-        };
-
-    let mut filter_data = None;
-    let mut filter_pin = None;
-    let mut prefix_filter_data = None;
-    let mut prefix_filter_pin = None;
-    if let Some(policy) = &effective_policy {
-        let filter_key = format!("{FILTER_BLOCK_PREFIX}{}", policy.name());
-        if let Some(handle) = lookup_meta_handle(metaindex, filter_key.as_bytes())? {
-            let (bytes, pin) = load_high_pri_block(
-                file,
-                handle,
-                opts.verify_checksums,
-                opts.block_cache.as_ref(),
-                opts.block_cache_namespace,
-                opts.file_number,
-            )?;
-            filter_data = Some(bytes);
-            filter_pin = pin;
-        }
-        let pf_key = format!("{PREFIX_FILTER_BLOCK_PREFIX}{}", policy.name());
-        if let Some(handle) = lookup_meta_handle(metaindex, pf_key.as_bytes())? {
-            let (bytes, pin) = load_high_pri_block(
-                file,
-                handle,
-                opts.verify_checksums,
-                opts.block_cache.as_ref(),
-                opts.block_cache_namespace,
-                opts.file_number,
-            )?;
-            prefix_filter_data = Some(bytes);
-            prefix_filter_pin = pin;
-        }
-    }
-
-    Ok((
-        properties,
-        range_tombstones,
-        filter_data,
-        filter_pin,
-        prefix_filter_data,
-        prefix_filter_pin,
-        effective_policy,
-    ))
-}
-
-fn lookup_meta_handle(metaindex: &Block, name: &[u8]) -> Result<Option<BlockHandle>> {
-    let mut iter = metaindex.iter(false, None);
-    iter.seek(name);
-    iter.status()?;
-    if iter.valid() && iter.key().cmp(name) == Ordering::Equal {
-        let (handle, _) = BlockHandle::decode_from(iter.value())?;
-        return Ok(Some(handle));
-    }
-    Ok(None)
-}
+#[path = "reader_batch.rs"]
+mod batch;
+pub(crate) use batch::{BatchedSstGet, SstPreparedPoint};
 
 #[cfg(test)]
 #[path = "reader_tests.rs"]

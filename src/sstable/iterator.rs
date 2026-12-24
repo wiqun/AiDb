@@ -2,10 +2,36 @@
 
 use std::sync::Arc;
 
-use crate::common::{Error, InternalIterator, ReadOptions, Result};
+use crate::common::{Error, InternalIterator, ReadOptions, ReadSpan, Result};
 use crate::sstable::block::BlockIterator;
 use crate::sstable::format::BlockHandle;
-use crate::sstable::reader::{SSTableReader, SeqReadahead};
+use crate::sstable::readahead::SeqReadahead;
+use crate::sstable::reader::SSTableReader;
+
+const MAX_PREFETCH_BLOCKS: usize = 64;
+
+fn collect_upcoming_spans(index_iter: &BlockIterator, budget: usize, out: &mut Vec<ReadSpan>) {
+    out.clear();
+    let mut iter = index_iter.clone();
+    let mut bytes = 0usize;
+    while iter.valid() && out.len() < MAX_PREFETCH_BLOCKS {
+        let Ok((handle, _)) = BlockHandle::decode_from(iter.value()) else {
+            break;
+        };
+        let Ok(block_len) = usize::try_from(handle.total_disk_size()) else {
+            break;
+        };
+        if !out.is_empty() && bytes.saturating_add(block_len) > budget {
+            break;
+        }
+        out.push(ReadSpan::new(handle.offset, block_len));
+        bytes = bytes.saturating_add(block_len);
+        if bytes >= budget {
+            break;
+        }
+        iter.next();
+    }
+}
 
 /// SSTable 双向有序内部迭代器.
 pub struct SSTableIterator {
@@ -15,6 +41,7 @@ pub struct SSTableIterator {
     data_iter: Option<BlockIterator>,
     current_handle: Option<BlockHandle>,
     readahead: SeqReadahead,
+    prefetch_spans: Vec<ReadSpan>,
     err: Option<Error>,
 }
 
@@ -28,6 +55,7 @@ impl SSTableIterator {
             data_iter: None,
             current_handle: None,
             readahead: SeqReadahead::new(),
+            prefetch_spans: Vec::new(),
             err: None,
         }
     }
@@ -61,10 +89,17 @@ impl SSTableIterator {
         if self.current_handle == Some(handle) && self.data_iter.is_some() {
             return true;
         }
-        match self.reader.read_data_block_with_readahead(
+        let reader = &self.reader;
+        let read_opts = &self.read_opts;
+        let readahead = &mut self.readahead;
+        let spans = &mut self.prefetch_spans;
+        let index_iter = &self.index_iter;
+        match reader.read_data_block_with_readahead(
             handle,
-            &self.read_opts,
-            &mut self.readahead,
+            read_opts,
+            readahead,
+            spans,
+            |budget, out| collect_upcoming_spans(index_iter, budget, out),
         ) {
             Ok(block) => {
                 self.current_handle = Some(handle);
@@ -240,6 +275,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::common::test_util::RecordingFs;
     use crate::common::{
         FaultFs, FaultRule, FileSystem, PosixFs, ValueType, encode_internal_key, extract_sequence,
         extract_user_key,
@@ -491,5 +527,63 @@ mod tests {
         assert!(it.valid());
         assert_eq!(it.key(), expected[60].0.as_slice());
         assert!(it.status().is_ok());
+    }
+    #[test]
+    fn iterator_sequential_readahead_uses_batch_read_multi_at() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("batched_readahead.sst");
+        let posix: Arc<dyn FileSystem> = Arc::new(PosixFs);
+        let rec = Arc::new(RecordingFs::new(posix));
+        let counters = rec.state();
+        let writer = rec.create_writable(&path).expect("open");
+        let mut builder = SSTableBuilder::new(
+            writer,
+            SSTableBuilderOptions {
+                block_size: 256,
+                compression: crate::common::CompressionType::None,
+                ..SSTableBuilderOptions::default()
+            },
+        )
+        .expect("builder");
+        let val = vec![b'B'; 192];
+        for i in 0..120u32 {
+            let k = encode_internal_key(format!("br-{i:04}").as_bytes(), 10, ValueType::Put);
+            builder.add(&k, &val).expect("add");
+        }
+        builder.finish().expect("finish");
+        let reader =
+            SSTableReader::open(rec.as_ref(), &path, SSTableOpenOptions::default()).expect("open");
+        counters.reset();
+
+        let mut iter = reader.iter(ReadOptions {
+            fill_cache: false,
+            ..ReadOptions::default()
+        });
+        iter.seek_to_first();
+        let mut count = 0u32;
+        while iter.valid() {
+            assert_eq!(
+                extract_user_key(iter.key()),
+                format!("br-{count:04}").as_bytes()
+            );
+            count += 1;
+            iter.next();
+        }
+        assert_eq!(count, 120);
+        iter.status().expect("scan ok");
+        assert!(
+            counters
+                .ra_batch_calls
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0,
+            "forward readahead must submit file-level read_multi_at"
+        );
+        assert!(
+            counters
+                .ra_batch_max_spans
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 2,
+            "forward readahead must collect multiple block spans per batch"
+        );
     }
 }

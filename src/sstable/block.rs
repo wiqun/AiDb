@@ -442,6 +442,22 @@ pub struct BlockIterator {
     err: Option<Error>,
 }
 
+impl Clone for BlockIterator {
+    fn clone(&self) -> Self {
+        Self {
+            block: self.block.clone(),
+            is_internal: self.is_internal,
+            global_seqno: self.global_seqno,
+            current_offset: self.current_offset,
+            restart_index: self.restart_index,
+            key: self.key.clone(),
+            value_start: self.value_start,
+            value_end: self.value_end,
+            err: self.err.as_ref().map(Error::clone_error),
+        }
+    }
+}
+
 impl BlockIterator {
     pub(crate) fn reset(
         &mut self,

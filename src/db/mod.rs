@@ -1,6 +1,7 @@
 //! 顶层编排 (`DB`) 组件.
 
 pub(crate) mod background;
+pub(crate) mod batch_lookup;
 mod cf_registry;
 pub(crate) mod checkpoint_ingest;
 mod db_impl;
@@ -19,6 +20,8 @@ mod write_stall;
 mod write_thread;
 mod write_waiter;
 
+#[cfg(test)]
+mod batch_read_tests;
 #[cfg(test)]
 mod multicf_regression_tests;
 #[cfg(test)]

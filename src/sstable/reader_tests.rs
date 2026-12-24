@@ -3,7 +3,9 @@ use tempfile::TempDir;
 use super::*;
 use crate::cache::BlockCacheConfig;
 use crate::common::{FaultFs, FaultRule, PosixFs, RangeTombstone, encode_internal_key};
+use crate::sstable::batch_read::DataBlockReadBatch;
 use crate::sstable::builder::{SSTableBuilder, SSTableBuilderOptions};
+use crate::sstable::filter::BlockedBloomFilterPolicy;
 
 #[test]
 fn reader_get_snapshot_visibility_and_lookup_states() {
@@ -458,4 +460,61 @@ fn reader_get_miss_counts_single_block_cache_miss_and_lookup() {
     assert_eq!(after_nofill.lookups - after_hot.lookups, 1);
     assert_eq!(after_nofill.misses - after_hot.misses, 1);
     assert_eq!(after_nofill.insertions - after_hot.insertions, 0);
+}
+
+#[test]
+fn reader_get_batched_collects_merge_chain_blocks_across_rounds() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("batched_merge_chain.sst");
+    let fs = PosixFs;
+    let writer = fs.create_writable(&path).expect("open");
+    let mut builder = SSTableBuilder::new(
+        writer,
+        SSTableBuilderOptions {
+            block_size: 64,
+            ..SSTableBuilderOptions::default()
+        },
+    )
+    .expect("builder");
+    builder
+        .add(&encode_internal_key(b"a", 30, ValueType::Merge), b"m2")
+        .expect("m2");
+    builder
+        .add(&encode_internal_key(b"a", 20, ValueType::Merge), b"m1")
+        .expect("m1");
+    builder
+        .add(&encode_internal_key(b"a", 10, ValueType::Put), b"base")
+        .expect("base");
+    builder.finish().expect("finish");
+
+    let reader = SSTableReader::open(&fs, &path, SSTableOpenOptions::default()).expect("open");
+    let ro = ReadOptions::default();
+    let mut batch = DataBlockReadBatch::new();
+    let mut rounds = 0usize;
+    let lookup = loop {
+        rounds += 1;
+        match reader
+            .get_batched(b"a", 30, &mut batch)
+            .expect("get_batched")
+        {
+            BatchedSstGet::Ready(lookup) => break lookup,
+            BatchedSstGet::NeedsRead(_) => {
+                assert!(batch.has_pending());
+                batch.execute_pending(&fs, &ro);
+            }
+        }
+        assert!(rounds < 16, "merge chain batching must make progress");
+    };
+    assert!(
+        rounds >= 2,
+        "merge chain should require more than one block"
+    );
+    assert_eq!(
+        lookup,
+        SstLookup::MergeWithBase {
+            base: Bytes::from_static(b"base"),
+            operands: vec![Bytes::from_static(b"m1"), Bytes::from_static(b"m2")],
+        }
+    );
+    assert_eq!(reader.get(&ro, b"a", 30).expect("sync get"), lookup);
 }

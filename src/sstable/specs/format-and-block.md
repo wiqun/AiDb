@@ -27,6 +27,7 @@ flowchart LR
 - 物理布局: `[compressed_payload: N bytes][compression_type: 1 byte][masked_crc32c: 4 bytes LE]`.
 - CRC32C 计算范围覆盖 `compressed_payload` 与 `compression_type` 共 `N + 1` 字节, 并使用 `masked_crc32c` 掩码存储.
 - **先验校验再解压**: 读取块时若 `verify_checksums = true`, 必须先计算 `compressed_payload + compression_type` 的 CRC32C 并比对 Trailer; 校验失败直接返回 `Error::Corruption`, 严禁把损坏字节送入解压器.
+- **已读 `Bytes` 块帧零拷贝解码**: `decode_raw_block_owned` 对已读入 `Bytes` 块帧执行同等长度, CRC32C 与压缩类型检查; `CompressionType::None` 载荷通过 `Bytes::slice` 复用原缓冲不再拷贝, 压缩载荷按既有解压路径生成新 `Bytes`, 与 `decode_raw_block` 语义一致.
 - 压缩算法映射 (`CompressionType`):
   - `None (0)`: 原样存储.
   - `Lz4 (1)`: 使用 `lz4_flex::block::compress_prepend_size` / `decompress_size_prepended`.
