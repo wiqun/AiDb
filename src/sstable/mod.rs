@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub(crate) mod batch_read;
 pub mod block;
 mod block_builder;
 pub mod builder;
@@ -9,8 +10,10 @@ pub mod filter;
 pub mod format;
 pub mod iterator;
 pub mod properties;
+pub(crate) mod readahead;
 pub mod reader;
 pub mod reader_cache;
+pub(crate) mod reader_open;
 
 pub use builder::{
     ExternalSstInfo, SSTableBuilder, SSTableBuilderOptions, SstBuildOutput, SstFileWriter,

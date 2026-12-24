@@ -17,6 +17,7 @@ cargo test sstable::
 | :--- | :--- | :--- |
 | `[W] `Footer` 编解码与损坏拦截` | 有效 `metaindex_handle` / `index_handle` 编码, 或篡改载荷, 校验码, Magic 字节及截断长度 `< 48` | 正常输入精确还原 48B; 任意篡改或截断均返回 `Error::Corruption` |
 | `[W] 5B Trailer 先验校验与按层压缩` | `None`, `Lz4`, `Snappy` 压缩往返; 篡改压缩载荷中间字节 (`verify_checksums = true/false`) | `verify_checksums = true` 在解压前即返回 `Error::Corruption`; `false` 时跳过 CRC 校验 |
+| `[W] `Bytes` 块帧零拷贝解码与 CRC 校验` | 构造 `None` 与 `Lz4` 块帧调用 `decode_raw_block_owned`, 篡改帧首字节再次校验 | `None` 解码载荷指针复用输入 `Bytes` 且内容一致; `Lz4` 正确解压; 篡改帧返回 `Error::Corruption` |
 | `[W] 压缩不可缩回退与 `zstd` 门控` | 对高熵随机字节启用 `Lz4`/`Snappy`; 未启用与启用 `zstd` feature 校验 `CompressionType::Zstd` | 膨胀时自动回退存储为 `None`; 未启用 `zstd` 返回 `InvalidArgument`, 启用后正常往返 |
 | `[W] `DataBlock` 前缀压缩与双向定位` | 多组共享前缀 `InternalKey`, 分别以 `restart_interval = 4` 与 `16` 构建并正反遍历 | `seek_to_first`, `seek_to_last`, `seek`, `next`, `prev` 与原数据集严格一致 |
 | `[W] 块内 Hash Index 多版本与碰撞回退` | 同 `user_key` 多版本跨多 restart, 超 `253` restarts 大块, 以及碰撞桶样本 | 多版本精准命中目标序列; 超 `253` restarts 自动禁用; 碰撞桶自动回退 restarts 二分查找 |

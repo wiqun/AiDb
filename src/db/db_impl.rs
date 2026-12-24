@@ -8,10 +8,14 @@ use std::time::Instant;
 use bytes::Bytes;
 
 use crate::common::{
-    ColumnFamilyOptions, DbOp, DbOptions, Error, ReadOptions, Result, Statistics, WriteOptions,
+    ColumnFamilyOptions, DbOp, DbOptions, Error, ReadOptions, Result, SequenceNumber, Statistics,
+    WriteOptions,
 };
 use crate::db::background::{
     CompactionStep, ManualCompactionSpec, execute_compaction_one, execute_flush_one,
+};
+use crate::db::batch_lookup::{
+    BatchedLookupCursor, SuperVersionLookup, lookup_in_super_version_batched, resume_batched_lookup,
 };
 use crate::db::checkpoint_ingest::{Checkpoint, delete_files_in_range, ingest_external_files};
 use crate::db::inner::DbInner;
@@ -25,6 +29,7 @@ use crate::db::snapshot::Snapshot;
 use crate::db::super_version::{ColumnFamilyData, lookup_in_super_version};
 use crate::db::write_batch::{WriteBatch, WritePayload};
 use crate::manifest::{CreateColumnFamilyEdit, DEFAULT_CF_ID, DEFAULT_CF_NAME, VersionEdit};
+use crate::sstable::batch_read::DataBlockReadBatch;
 use crate::wal::BatchOp;
 
 /// 纯同步嵌入式 LSM-Tree 存储引擎顶层入口 (`DB`).
@@ -414,10 +419,74 @@ impl DB {
             .inner
             .cf_registry
             .with_live_sv(cf_id, |sv| -> Result<_> {
+                if keys.len() <= 1 {
+                    let mut out = Vec::with_capacity(keys.len());
+                    for &k in keys {
+                        let v = lookup_in_super_version(sv, &env, opts, k, seq)?.map(PinnableSlice);
+                        out.push(v);
+                    }
+                    return Ok(out);
+                }
+
+                enum KeyState {
+                    Pending(BatchedLookupCursor),
+                    Done(Option<Bytes>),
+                    Failed(Error),
+                }
+
+                let mut states: Vec<KeyState> = (0..keys.len())
+                    .map(|_| KeyState::Pending(BatchedLookupCursor::new()))
+                    .collect();
+                let mut batch = DataBlockReadBatch::new();
+                loop {
+                    let mut any_pending = false;
+                    for (idx, &k) in keys.iter().enumerate() {
+                        let step = match &mut states[idx] {
+                            KeyState::Pending(cursor) if cursor.has_prepared() => {
+                                resume_batched_lookup(sv, &env, k, seq, cursor, &mut batch)
+                            }
+                            KeyState::Pending(cursor) => lookup_in_super_version_batched(
+                                sv, &env, k, seq, cursor, &mut batch,
+                            ),
+                            KeyState::Done(_) | KeyState::Failed(_) => continue,
+                        };
+                        match step {
+                            Ok(SuperVersionLookup::Ready(v)) => states[idx] = KeyState::Done(v),
+                            Ok(SuperVersionLookup::NeedsRead) => any_pending = true,
+                            Err(err) => states[idx] = KeyState::Failed(err),
+                        }
+                    }
+                    if !any_pending {
+                        break;
+                    }
+                    if !batch.has_pending() {
+                        return Err(Error::InvalidState(
+                            "batched multi_get made no read progress".into(),
+                        ));
+                    }
+                    batch.execute_pending(env.fs.as_ref(), opts);
+                }
+
                 let mut out = Vec::with_capacity(keys.len());
-                for &k in keys {
-                    let v = lookup_in_super_version(sv, &env, opts, k, seq)?.map(PinnableSlice);
-                    out.push(v);
+                let mut first_err: Option<Error> = None;
+                for state in states {
+                    match state {
+                        KeyState::Done(v) => out.push(v.map(PinnableSlice)),
+                        KeyState::Failed(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                            out.push(None);
+                        }
+                        KeyState::Pending(_) => {
+                            return Err(Error::InvalidState(
+                                "pending batched multi_get key after convergence".into(),
+                            ));
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
                 }
                 Ok(out)
             })??;
@@ -488,20 +557,79 @@ impl DB {
         self.flush_cf(&self.default_cf_handle())
     }
 
+    /// 显式刷盘单个列族并等待其 `ImmutableMemTable` 落盘与 `Manifest` 持久化完成.
     pub fn flush_cf(&self, cf: &ColumnFamilyHandle) -> Result<()> {
         if let Some(err) = self.inner.get_bg_error() {
             return Err(err);
         }
         let cf_data = self.inner.cf_registry.get_live(cf.id())?;
-
         let target_mem_id = self
             .inner
             .write_pipeline
             .run_exclusive(|| self.inner.freeze_cf_data(&cf_data, false, false))?;
+        self.wait_flush_cf_to(&cf_data, target_mem_id)
+    }
+
+    /// 多列族刷盘屏障: 在单次写管线独占屏障内冻结全部目标列族活跃 `MemTable`, 再等待它们全部落盘并提交 `Manifest`.
+    ///
+    /// 调用返回后, 调用前已提交到任一目标列族的全部写入均位于持久化 `SSTable` 与 `Manifest` 中; 与调用并发的新写入可能进入新活跃 `MemTable`.
+    pub fn flush_cfs(&self, cfs: &[&ColumnFamilyHandle]) -> Result<()> {
+        if let Some(err) = self.inner.get_bg_error() {
+            return Err(err);
+        }
+        if cfs.is_empty() {
+            return Ok(());
+        }
+        let mut targets = Vec::with_capacity(cfs.len());
+        let mut seen_ids = Vec::with_capacity(cfs.len());
+        for cf in cfs {
+            if seen_ids.contains(&cf.id()) {
+                continue;
+            }
+            let cf_data = self.inner.cf_registry.get_live(cf.id())?;
+            seen_ids.push(cf.id());
+            targets.push(cf_data);
+        }
+        let target_ids = self.inner.write_pipeline.run_exclusive(|| {
+            let mut ids = Vec::with_capacity(targets.len());
+            for cf_data in &targets {
+                let id = self.inner.freeze_cf_data(cf_data, false, false)?;
+                ids.push(id);
+            }
+            Ok(ids)
+        })?;
+        for (cf_data, target_mem_id) in targets.iter().zip(target_ids) {
+            self.wait_flush_cf_to(cf_data, target_mem_id)?;
+        }
+        Ok(())
+    }
+
+    /// 刷盘全部存活列族 (含列族元数据与 `Manifest`), 供上层构造跨列族持久化屏障.
+    pub fn flush_all_cfs(&self) -> Result<()> {
+        let mut handles = Vec::new();
+        self.inner.cf_registry.for_each_live(|cf| {
+            handles.push(ColumnFamilyHandle::new(cf.id, cf.name.clone()));
+        });
+        let refs: Vec<&ColumnFamilyHandle> = handles.iter().collect();
+        self.flush_cfs(&refs)
+    }
+
+    /// 读取指定列族已通过 `Manifest` 持久化的刷盘序列号水位.
+    pub fn flushed_sequence_cf(&self, cf: &ColumnFamilyHandle) -> Result<SequenceNumber> {
+        let _cf_data = self.inner.cf_registry.get_live(cf.id())?;
+        let vs = self.inner.version_set.lock();
+        Ok(vs.cf_meta(cf.id()).map_or(0, |meta| meta.flushed_seq))
+    }
+
+    /// 读取当前 `Manifest` 已持久化的全局 `last_sequence` 上界.
+    pub fn durable_sequence(&self) -> SequenceNumber {
+        self.inner.version_set.lock().last_sequence()
+    }
+
+    fn wait_flush_cf_to(&self, cf_data: &Arc<ColumnFamilyData>, target_mem_id: u64) -> Result<()> {
         if target_mem_id == 0 {
             return Ok(());
         }
-
         loop {
             if let Some(err) = self.inner.get_bg_error() {
                 return Err(err);
@@ -528,7 +656,7 @@ impl DB {
                     continue;
                 }
             }
-            let _ = execute_flush_one(&self.inner, cf.id())?;
+            let _ = execute_flush_one(&self.inner, cf_data.id)?;
         }
         Ok(())
     }

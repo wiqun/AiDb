@@ -186,6 +186,46 @@ pub(crate) fn decode_raw_block(
     decompress_payload(&raw_with_trailer[..payload_len], compression)
 }
 
+/// 计算 `[payload || 5B Trailer]` 物理读长度并检查 `usize` 上界.
+#[inline]
+pub(crate) fn checked_block_total_len(handle: BlockHandle) -> Result<usize> {
+    let payload_len = usize::try_from(handle.size)
+        .map_err(|_| Error::Corruption("block size exceeds usize".into()))?;
+    payload_len
+        .checked_add(BLOCK_TRAILER_SIZE)
+        .ok_or_else(|| Error::Corruption("block total size overflow".into()))
+}
+
+/// 从已读 `Bytes` 块帧校验并解压: 未压缩载荷直接零拷贝切片复用底层缓冲.
+pub(crate) fn decode_raw_block_owned(
+    raw_with_trailer: Bytes,
+    offset: u64,
+    verify_checksums: bool,
+) -> Result<Bytes> {
+    if raw_with_trailer.len() < BLOCK_TRAILER_SIZE {
+        return Err(Error::Corruption("block shorter than 5B trailer".into()));
+    }
+    let payload_len = raw_with_trailer.len() - BLOCK_TRAILER_SIZE;
+    let comp_byte = raw_with_trailer[payload_len];
+    if verify_checksums {
+        let crc_bytes: [u8; 4] = raw_with_trailer[payload_len + 1..]
+            .try_into()
+            .map_err(|_| Error::Corruption("block trailer crc slice error".into()))?;
+        let stored_crc = u32::from_le_bytes(crc_bytes);
+        let computed_crc = masked_crc32c(&raw_with_trailer[..payload_len + 1]);
+        if stored_crc != computed_crc {
+            return Err(Error::Corruption(format!(
+                "block checksum mismatch at offset {offset}: stored {stored_crc:#x}, computed {computed_crc:#x}"
+            )));
+        }
+    }
+    let compression = decode_compression_type(comp_byte)?;
+    if compression == CompressionType::None {
+        return Ok(raw_with_trailer.slice(0..payload_len));
+    }
+    decompress_payload(&raw_with_trailer[..payload_len], compression)
+}
+
 /// 从 `file` 读取指定 `handle` 的块: 先验 CRC32C 再解压.
 pub fn read_block(
     file: &dyn RandomAccessFile,
@@ -383,6 +423,52 @@ mod tests {
         let rf = fs.open_random_access(&path).expect("open ra");
         let read_back = read_block(rf.as_ref(), handle, true).expect("read block");
         assert_eq!(read_back.as_ref(), payload.as_slice());
+    }
+
+    #[test]
+    fn owned_block_decode_is_zero_copy_for_uncompressed_and_checks_crc() {
+        let payload = vec![b'A'; 2048];
+        let mut uncompressed = Vec::new();
+        let mut comp_buf = Vec::new();
+        let (handle, actual) = append_encoded_block(
+            &payload,
+            CompressionType::None,
+            &mut comp_buf,
+            &mut uncompressed,
+            0,
+        )
+        .expect("encode none");
+        assert_eq!(actual, CompressionType::None);
+        assert_eq!(handle.size as usize, payload.len());
+        let raw = Bytes::from(uncompressed);
+        let decoded = decode_raw_block_owned(raw.clone(), 0, true).expect("decode none");
+        assert_eq!(decoded.as_ref(), payload.as_slice());
+        assert_eq!(
+            decoded.as_ptr(),
+            raw.as_ptr(),
+            "uncompressed payload must reuse raw Bytes"
+        );
+
+        let mut compressed = Vec::new();
+        let (_, actual) = append_encoded_block(
+            &payload,
+            CompressionType::Lz4,
+            &mut comp_buf,
+            &mut compressed,
+            0,
+        )
+        .expect("encode lz4");
+        assert_eq!(actual, CompressionType::Lz4);
+        let decoded_lz4 =
+            decode_raw_block_owned(Bytes::from(compressed.clone()), 0, true).expect("decode lz4");
+        assert_eq!(decoded_lz4.as_ref(), payload.as_slice());
+
+        let mut corrupted = compressed;
+        corrupted[0] ^= 0xff;
+        assert!(matches!(
+            decode_raw_block_owned(Bytes::from(corrupted), 0, true),
+            Err(Error::Corruption(_))
+        ));
     }
 
     #[test]

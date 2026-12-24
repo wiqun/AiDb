@@ -12,6 +12,9 @@ pub mod options;
 pub mod range_tombstone;
 pub mod statistics;
 
+#[cfg(test)]
+pub(crate) mod test_util;
+
 pub use codec::{
     crc32c, crc32c_extend, decode_varint32, decode_varint64, encode_varint32, encode_varint64,
     mask_crc, masked_crc32c, unmask_crc,
@@ -22,7 +25,10 @@ pub use extensions::{
     InternalIterator, MergeOperator, MergeOutput,
 };
 pub use fault_fs::{FaultFs, FaultRule};
-pub use fs::{FileLock, FileSystem, PosixFs, RandomAccessFile, SequentialFile, WritableFile};
+pub use fs::{
+    FileLock, FileReadRequest, FileSystem, PosixFs, RandomAccessFile, ReadSpan, SequentialFile,
+    WritableFile,
+};
 pub use key::{
     K_TYPE_SEEK, MAX_SEQUENCE, SEQUENCE_LIMIT, SequenceNumber, ValueType, check_sequence,
     compare_internal_key, decode_internal_key, encode_internal_key, encode_internal_key_buffered,

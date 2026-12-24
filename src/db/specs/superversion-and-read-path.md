@@ -24,6 +24,7 @@ flowchart LR
 - **全层操作数顺序保证**: 每层内部或跨层收集 `ValueType::Merge` 操作数时, 必须确保最终传给 `MergeOperator::full_merge(user_key, base, &operands)` 的 `operands` 严格按写入时间**从旧到新**排列.
 - **同一 SST 内连续 Merge 处理**: `SSTableReader::get` 遇到 `Merge` 时在单表内部连续收集可见 `MergeOperand` 并直接返回与 `MemLookup` 同构的六态 `SstLookup` (`MergeWithBase` / `MergeWithDeletion` / `MergePartial`), 上层读路径无需二次查 `SstReaderCache` 重扫.
 - **`get_pinned` 与 `multi_get`**: `get_pinned` 返回 `PinnableSlice` 避免额外堆拷贝; `multi_get` 复用同一 `SuperVersion` 守卫与已提交序列号快照批处理多个键, 保证整批读处于同一一致性时间点.
+- **`multi_get_pinned_cf` 批量缺块读取**: 多键 (`keys.len() > 1`) 路径为每个键维护 `BatchedLookupCursor`, 首次按 `SuperVersion` 从新到旧推进 `MemTable`/`ImmutableMemTable`/`L0`/`L1+` 查表; `MemTable` 命中, Bloom/索引未命中或 `BlockCache` 命中即时完成; `BlockCache` 未命中时把已定位的 `SstPreparedPoint` 保存到游标并把 SST 数据块请求登记到批次 (`(file_number, offset, size)` 去重), 整轮结束后通过 `FileSystem::read_multi_at` 跨文件一次提交; 批量读回后游标跳过记忆层与更早候选, 直接从原 SST 候选以保存计划调用 `get_batched_prepared` 跳过 Bloom/Index 重扫继续解析, 仅当结果仍需查更旧层时步进到下一候选; 单表 `Merge` 链跨块时复用同一延迟机制. 批量读取仍逐块校验长度, 先验 CRC32C 再解压, 并遵循 `ReadOptions::fill_cache`/`verify_checksums` 与原有 `BlockCache` 语义; 单项读取失败隔离记录于批次结果, 其余键仍完成解析, 最终按原始键顺序返回首个错误, 成功键顺序与返回值不变. 空键集或单键走原同步无锁路径避免额外批次开销.
 
 ## 3. Snapshot 与双向 DBIterator
 

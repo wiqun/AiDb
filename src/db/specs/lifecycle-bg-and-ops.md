@@ -25,6 +25,7 @@ flowchart LR
 - **手动 Compaction 锁内挑选与 `L1+` 输出区间互斥**: `compact_range_cf` 将 `CompactionPicker::pick_manual_compaction` 纳入 `lock_compacting()` 临界区内原子完成 (消除与后台 `TrivialMove` 的 TOCTOU 竞态), 并对 `output_level >= 1` 登记输出键区间互斥锁阻止重叠文件或区间并发落入同层.
 - **严格后置回调与跨 CF 点查**: `CompactionRemovalListener::on_latest_put_removed(cf_id, user_key)` 必须在 `VersionEdit` 落盘且 `SuperVersion` 原子安装**之后**, 且不持有任何内部锁的前提下调用 (直接透传纯净 `UserKey`); `CompactionPointReader::get_cf(cf_id, user_key)` 支持压实过滤器无锁跨列族点查最新已提交版本 (不计入前台 `Get` 指标, 目标列族已删除时返回 `Error::ColumnFamilyDropped`).
 - **显式 WAL 刷盘**: `DB::sync_wal()` 同步补刷非同步轮转遗留的归档 `WAL`, 刷盘当前活跃 `WAL` 并按需 `sync_dir()`, `use_wal = false` 时为空操作, 后台已进入 `BackgroundError` 时直接返回该错误.
+- **多列族刷盘屏障与持久化水位**: `DB::flush_cfs(cfs)` 在单次 `WriteThread` 独占屏障内冻结全部目标列族活跃 `MemTable`, 随后等待各列族落盘并以 `Manifest` 持久化提交; 返回时调用前已提交到目标列族的全部写入均已持久化; `DB::flush_all_cfs()` 对全部存活列族执行同一屏障; `DB::flushed_sequence_cf(cf)` 返回 `Manifest` 中该列族已持久化的 `flushed_seq` 水位, `DB::durable_sequence()` 返回 `Manifest` 已持久化的全局 `last_sequence` 上界.
 - **优雅退出**: `DB::drop` 置关闭标志后, 先释放内部互斥锁再等待后台线程退出, 随后在释放目录 `LOCK` 前执行收尾垃圾回收与优雅关闭 `WALManager`; `create_column_family` 同样遵循先释放元数据版本锁再获取日志与列族表锁的分层加锁顺序, 防止 AB-BA 死锁.
 
 ## 3. 列族管理, Checkpoint 与外部 SST 导入

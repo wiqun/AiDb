@@ -6,8 +6,12 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+use bytes::Bytes;
+
 use crate::common::error::{Error, Result};
-use crate::common::fs::{FileLock, FileSystem, RandomAccessFile, SequentialFile, WritableFile};
+use crate::common::fs::{
+    FileLock, FileSystem, RandomAccessFile, ReadSpan, SequentialFile, WritableFile,
+};
 
 /// 可注入故障规则.
 #[derive(Debug, Clone)]
@@ -126,6 +130,22 @@ impl RandomAccessFile for FaultRandomAccess {
         self.inner.read_exact_at(offset, buf)?;
         apply_read_corruption(&self.state.lock(), &self.path, offset, buf);
         Ok(())
+    }
+
+    fn read_multi_at(&self, spans: &[ReadSpan]) -> Vec<Result<Bytes>> {
+        let results = self.inner.read_multi_at(spans);
+        let state = self.state.lock();
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(idx, result)| {
+                result.map(|bytes| {
+                    let mut buf = bytes.to_vec();
+                    apply_read_corruption(&state, &self.path, spans[idx].offset, &mut buf);
+                    Bytes::from(buf)
+                })
+            })
+            .collect()
     }
 
     fn len(&self) -> Result<u64> {
@@ -474,6 +494,25 @@ mod tests {
         }]);
         let mut wf2 = fault.open_append(&file_path).unwrap();
         assert!(matches!(wf2.sync_all(), Err(Error::Io(_))));
+
+        fault.set_rules(vec![FaultRule::InjectReadCorruption {
+            path_prefix: file_path.clone(),
+            offset: 21,
+            xor_mask: 0x5a,
+        }]);
+        let spans = [
+            ReadSpan::new(0, 8),
+            ReadSpan::new(20, 4),
+            ReadSpan::new(96, 16),
+        ];
+        let out = raf.read_multi_at(&spans);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].as_ref().expect("span0").as_ref(), &[0x11; 8]);
+        assert_eq!(
+            out[1].as_ref().expect("span1").as_ref(),
+            &[0x11, 0x11 ^ 0x5a, 0x11, 0x11]
+        );
+        assert!(matches!(out[2], Err(Error::Io(_))));
     }
 
     #[test]
