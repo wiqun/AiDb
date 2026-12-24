@@ -499,9 +499,21 @@ impl WritableFile for PosixWritableFile {
 
     fn allocate(&mut self, len: u64) -> Result<()> {
         let cur = self.file.metadata()?.len();
-        if len > cur {
-            self.file.set_len(len)?;
+        if len <= cur {
+            return Ok(());
         }
+        self.file.set_len(len)?;
+        // 真实写入零填充以把 ext4 稀疏洞转为已分配/已写 extent, 后续顺序覆盖写不再触发
+        // extent 分配与元数据日志转换; 使用 pwrite 保持文件游标不变, 且全仓无需 unsafe.
+        const ZERO_CHUNK: usize = 1024 * 1024;
+        let zeros = vec![0u8; ZERO_CHUNK];
+        let mut off = cur;
+        while off < len {
+            let take = usize::try_from((len - off).min(ZERO_CHUNK as u64)).unwrap_or(ZERO_CHUNK);
+            self.file.write_all_at(&zeros[..take], off)?;
+            off = off.saturating_add(take as u64);
+        }
+        self.file.sync_all()?;
         Ok(())
     }
 }

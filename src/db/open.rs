@@ -126,7 +126,7 @@ pub(crate) fn open_db(
         let wal_cfg = WalConfig {
             max_wal_size: opts.max_wal_size,
             max_total_wal_size: opts.max_total_wal_size,
-            preallocate_size: 0,
+            preallocate_size: opts.wal_preallocate_size,
             sync_on_write: false,
         };
         let mut mgr = WALManager::open(

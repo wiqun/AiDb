@@ -62,6 +62,8 @@ pub struct DbOptions {
     pub use_wal: bool,
     pub max_wal_size: u64,
     pub max_total_wal_size: u64,
+    /// 活跃 WAL 文件预分配并零填充的字节数 (`0` 禁用). 启用时实际写入已分配块, 降低 ext4 fdatasync 元数据开销.
+    pub wal_preallocate_size: u64,
     pub group_commit_batch_us: u64,
     pub max_manifest_size: usize,
     pub max_background_flushes: usize,
@@ -83,6 +85,7 @@ impl fmt::Debug for DbOptions {
             .field("use_wal", &self.use_wal)
             .field("max_wal_size", &self.max_wal_size)
             .field("max_total_wal_size", &self.max_total_wal_size)
+            .field("wal_preallocate_size", &self.wal_preallocate_size)
             .field("group_commit_batch_us", &self.group_commit_batch_us)
             .field("max_manifest_size", &self.max_manifest_size)
             .field("max_background_flushes", &self.max_background_flushes)
@@ -108,6 +111,7 @@ impl Default for DbOptions {
             use_wal: true,
             max_wal_size: (64 * MIB) as u64,
             max_total_wal_size: (512 * MIB) as u64,
+            wal_preallocate_size: 0,
             group_commit_batch_us: 0,
             max_manifest_size: 64 * MIB,
             max_background_flushes: 2,
@@ -159,6 +163,14 @@ impl DbOptions {
         if self.delayed_write_rate_bytes_per_sec == 0 {
             return Err(Error::InvalidArgument(
                 "delayed_write_rate_bytes_per_sec must be > 0".into(),
+            ));
+        }
+        if self.wal_preallocate_size > 0
+            && self.max_wal_size > 0
+            && self.wal_preallocate_size > self.max_wal_size
+        {
+            return Err(Error::InvalidArgument(
+                "wal_preallocate_size must be <= max_wal_size".into(),
             ));
         }
         Ok(())
@@ -434,6 +446,12 @@ mod tests {
         let mut opts = DbOptions::for_testing();
         opts.delayed_write_rate_bytes_per_sec = 0;
         assert!(matches!(opts.validate(), Err(Error::InvalidArgument(_))));
+
+        let mut opts = DbOptions::for_testing();
+        opts.wal_preallocate_size = opts.max_wal_size + 1;
+        assert!(matches!(opts.validate(), Err(Error::InvalidArgument(_))));
+        opts.wal_preallocate_size = opts.max_wal_size;
+        assert!(opts.validate().is_ok());
     }
 
     #[test]

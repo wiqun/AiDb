@@ -87,5 +87,5 @@ pub trait FileSystem: Send + Sync {
 - **`PosixFs` 并发读**: `RandomAccessFile::read_exact_at` 基于 `std::os::unix::fs::FileExt::read_at` 实现无游标状态并发 `pread`, 读到 `0` 字节未满 `buf` 时返回 `Error::Io(UnexpectedEof)`; `read_multi_at` 按请求顺序返回逐项 `Result<bytes::Bytes>` (单个越界请求失败不吞掉其它请求结果). `PosixRandomAccessFile::read_multi_at` 对单请求直接读, 对输入已按偏移递增且相邻/重叠的请求合并为一次连续 `read_exact_at` 并以 `Bytes::slice` 切回逐项结果, 其余相邻或重叠请求排序合并并在合并组读失败时回退逐项读取以保持逐项错误隔离; 零长度请求返回空 `Bytes`.
 - **批量读聚合**: `RandomAccessFile::read_multi_at` 默认逐项回退 `read_exact_at`; `FileSystem::read_multi_at` 以底层文件句柄身份聚合同文件请求并委托其批量读, 保持跨文件请求的原始顺序与逐项错误隔离, 供外置 `DirectIoFs`/`IoUringFs` 适配器覆盖实现.
 - **`PosixFs` 目录独占锁**: `lock_exclusive` 创建或打开 `LOCK` 文件并调用标准库原生非阻塞排他锁 (`std::fs::File::try_lock()`), `TryLockError::WouldBlock` 冲突统一映射为 `Error::Busy`; 返回的 `Box<dyn FileLock>` 在 `Drop` 时自动解锁并关闭句柄.
-- **`PosixFs` 预分配**: `WritableFile::allocate` 在平台不支持 `fallocate` 或空间不足时提供可控降级或透传错误.
+- **`PosixFs` 预分配**: `WritableFile::allocate` 在长度增长时先 `set_len` 再以 `write_all_at` 零填充并 `sync_all`, 将区间转为已写 extent 且保持文件游标不变; 错误直接透传, 不依赖平台 `fallocate` 或 `unsafe`.
 - **`FaultFs` 可观测性与向量化写语义**: 提供 `set_rules`, `clear_rules`, `sync_count()`, `write_bytes()` 与 `simulate_crash()` 供白盒测试断言落盘时序与崩溃一致性; `FaultWritable::write_all_vectored` 与 `write_all` 保持等价的 `FailAfterBytes` 判定 (`partial_write = false` 原子拒绝不落盘, `partial_write = true` 按剩余配额精确截断后返回 `Error::Io`).

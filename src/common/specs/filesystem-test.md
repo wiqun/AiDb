@@ -25,3 +25,4 @@ cargo test common::
 | `[W] `FaultFs` 部分写与 `ENOSPC`` | 配置 `FailAfterBytes { limit_bytes: 100, partial_write: true }` 写入 `256B` | `write_all` 返回 `Err(Error::Io(_))`, 且下层文件实际落盘恰好 `100B` (torn write) |
 | `[W] `FaultFs` 读比特翻转与 `sync` 失败` | 配置 `InjectReadCorruption` 读取目标偏移; 配置 `FailOnSync` 调用 `sync_all` | 读取字节按 `xor_mask` 翻转; `sync_all` 返回 `Err(Error::Io(_))` |
 | `[W] `FaultFs` 断电丢失未刷盘尾数据` | 配置 `DropUnsyncedOnCrash`, 写入 `100B` 并 `sync_all`, 再写入 `50B` 不 `sync`, 触发 `simulate_crash()` | 重新打开读取文件长度严格回退为 `100B` |
+| `[W] PosixWritableFile::allocate 预零并保持游标` | 新建可写文件后调用 `allocate(128 KiB)` 再顺序写入头部并 `sync_all` | 文件逻辑长度 `128 KiB`, 实际块分配不小于长度, 头部数据完整且其余区域全零, 写入游标从头开始 |
