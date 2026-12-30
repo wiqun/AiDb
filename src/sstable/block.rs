@@ -285,14 +285,21 @@ impl Block {
     ) -> Result<Ordering> {
         let offset = self.restart_offset(index)?;
         let slice = &self.data[offset..self.data_end()];
-        let (shared, n1) = decode_varint32(slice)?;
-        let (non_shared, n2) = decode_varint32(&slice[n1..])?;
-        let (_, n3) = decode_varint32(&slice[n1 + n2..])?;
-        if shared != 0 {
-            return Err(Error::Corruption("non-zero shared at restart point".into()));
-        }
-        let key_start = offset + n1 + n2 + n3;
-        let key_end = key_start + non_shared as usize;
+        // 快路径: 重启点 shared 必为 0, 且短键/短值头各占 1B (< 0x80), 跳过 3 次 varint 解码.
+        let (key_start, key_end) =
+            if slice.len() >= 3 && slice[0] == 0 && slice[1] < 0x80 && slice[2] < 0x80 {
+                let ks = offset + 3;
+                (ks, ks + slice[1] as usize)
+            } else {
+                let (shared, n1) = decode_varint32(slice)?;
+                let (non_shared, n2) = decode_varint32(&slice[n1..])?;
+                let (_, n3) = decode_varint32(&slice[n1 + n2..])?;
+                if shared != 0 {
+                    return Err(Error::Corruption("non-zero shared at restart point".into()));
+                }
+                let ks = offset + n1 + n2 + n3;
+                (ks, ks + non_shared as usize)
+            };
         if key_end > self.data_end() {
             return Err(Error::Corruption("restart key exceeds data_end".into()));
         }

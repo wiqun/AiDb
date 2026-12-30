@@ -345,7 +345,13 @@ impl CompactionPicker {
         compacting_files: &HashSet<u64>,
     ) -> Option<CompactionTask> {
         let mut candidates: Vec<Arc<FileMetaData>> = version.level(input_level).to_vec();
-        candidates.sort_by_key(|f| std::cmp::Reverse(f.file_size));
+        // 优先淘汰高墓碑率 SST (零额外写放大), 同档按文件大小降序.
+        let threshold = opts.tombstone_compaction_ratio;
+        candidates.sort_by(|a, b| {
+            let ah = a.num_entries > 0 && a.tombstone_ratio() >= threshold;
+            let bh = b.num_entries > 0 && b.tombstone_ratio() >= threshold;
+            bh.cmp(&ah).then_with(|| b.file_size.cmp(&a.file_size))
+        });
 
         for seed in candidates {
             if compacting_files.contains(&seed.file_number) {
@@ -376,58 +382,69 @@ impl CompactionPicker {
         now_secs: u64,
     ) -> Option<CompactionTask> {
         let last_level = version.max_levels().saturating_sub(1);
+        let mut best_tomb: Option<(usize, Arc<FileMetaData>, f64)> = None;
+        let mut best_periodic: Option<(usize, Arc<FileMetaData>)> = None;
         for lvl in 0..version.max_levels() {
             for file in version.level(lvl) {
                 if compacting_files.contains(&file.file_number) {
                     continue;
                 }
-                let reason = if file.num_entries > 0
-                    && file.tombstone_ratio() >= opts.tombstone_compaction_ratio
-                {
-                    CompactionReason::TombstoneDensity
-                } else if opts.periodic_compaction_secs > 0
+                if file.num_entries > 0 {
+                    let ratio = file.tombstone_ratio();
+                    if ratio >= opts.tombstone_compaction_ratio
+                        && best_tomb.as_ref().is_none_or(|(_, _, r)| ratio > *r)
+                    {
+                        best_tomb = Some((lvl, Arc::clone(file), ratio));
+                        continue;
+                    }
+                }
+                if best_periodic.is_none()
+                    && opts.periodic_compaction_secs > 0
                     && now_secs.saturating_sub(file.creation_time_secs)
                         >= opts.periodic_compaction_secs
                 {
-                    CompactionReason::PeriodicCompaction
-                } else {
-                    continue;
-                };
-
-                let out_lvl = if lvl == last_level {
-                    last_level
-                } else {
-                    lvl + 1
-                };
-                let inputs = if lvl == 0 {
-                    expand_l0_overlap_closure(version.level(0), std::slice::from_ref(file))
-                } else {
-                    vec![Arc::clone(file)]
-                };
-                let Some((min_k, max_k)) = files_user_key_bounds(&inputs) else {
-                    continue;
-                };
-                let out_files = if out_lvl == lvl {
-                    Vec::new()
-                } else {
-                    overlapping_files(version.level(out_lvl), &min_k, &max_k)
-                };
-                if has_conflict(&inputs, &out_files, compacting_files) {
-                    continue;
+                    best_periodic = Some((lvl, Arc::clone(file)));
                 }
-                let subcompactions = plan_subcompactions(&inputs, &out_files, opts);
-                return Some(CompactionTask {
-                    cf_id,
-                    input_level: lvl,
-                    output_level: out_lvl,
-                    input_files: inputs,
-                    output_level_files: out_files,
-                    reason,
-                    score: 0.5,
-                    is_trivial_move: false,
-                    subcompactions,
-                });
             }
+        }
+        let ordered = [
+            best_tomb.map(|(l, f, r)| (l, f, CompactionReason::TombstoneDensity, r.max(0.5))),
+            best_periodic.map(|(l, f)| (l, f, CompactionReason::PeriodicCompaction, 0.5)),
+        ];
+        for (lvl, file, reason, score) in ordered.into_iter().flatten() {
+            let out_lvl = if lvl == last_level {
+                last_level
+            } else {
+                lvl + 1
+            };
+            let inputs = if lvl == 0 {
+                expand_l0_overlap_closure(version.level(0), std::slice::from_ref(&file))
+            } else {
+                vec![file]
+            };
+            let Some((min_k, max_k)) = files_user_key_bounds(&inputs) else {
+                continue;
+            };
+            let out_files = if out_lvl == lvl {
+                Vec::new()
+            } else {
+                overlapping_files(version.level(out_lvl), &min_k, &max_k)
+            };
+            if has_conflict(&inputs, &out_files, compacting_files) {
+                continue;
+            }
+            let subcompactions = plan_subcompactions(&inputs, &out_files, opts);
+            return Some(CompactionTask {
+                cf_id,
+                input_level: lvl,
+                output_level: out_lvl,
+                input_files: inputs,
+                output_level_files: out_files,
+                reason,
+                score,
+                is_trivial_move: false,
+                subcompactions,
+            });
         }
         None
     }
