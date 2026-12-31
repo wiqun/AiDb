@@ -15,6 +15,7 @@ pub use crate::sstable::block_builder::{
 use crate::sstable::block_builder::{
     COLLISION_BUCKET, EMPTY_BUCKET, HASH_INDEX_BIT, hash_user_key_bucket,
 };
+use crate::sstable::block_scratch::KeyScratch;
 use crate::sstable::format::BlockHandle;
 
 /// 块内 Hash Index 单次探测结果.
@@ -38,6 +39,7 @@ pub struct Block {
     restarts_offset: usize,
     num_restarts: usize,
     hash_index: Option<HashIndexView>,
+    single_entry_restarts: bool,
 }
 
 impl Block {
@@ -82,7 +84,18 @@ impl Block {
             restarts_offset,
             num_restarts,
             hash_index,
+            single_entry_restarts: false,
         })
+    }
+
+    /// 解析已知重启间隔的块 (IndexBlock 固定 `restart_interval = 1` 时启用单条目重启直查).
+    pub(crate) fn from_bytes_with_restart_interval(
+        data: Bytes,
+        restart_interval: usize,
+    ) -> Result<Self> {
+        let mut block = Self::from_bytes(data)?;
+        block.single_entry_restarts = restart_interval == 1;
+        Ok(block)
     }
 
     pub fn data_end(&self) -> usize {
@@ -218,6 +231,32 @@ impl Block {
         if self.num_restarts == 0 || data_end == 0 {
             return Ok(None);
         }
+        if self.single_entry_restarts {
+            let mut left = 0usize;
+            let mut right = self.num_restarts;
+            while left < right {
+                let mid = left + (right - left) / 2;
+                if self.compare_restart_parts(mid, user_key, packed, None)? == Ordering::Less {
+                    left = mid + 1;
+                } else {
+                    right = mid;
+                }
+            }
+            if left >= self.num_restarts {
+                return Ok(None);
+            }
+            let offset = self.restart_offset(left)?;
+            let (shared, non_shared, val_len, header_len) =
+                decode_entry_header(&self.data[offset..data_end])?;
+            if shared != 0 || offset + header_len + non_shared + val_len > data_end {
+                return Err(Error::Corruption("corrupted index entry".into()));
+            }
+            let val_start = offset + header_len + non_shared;
+            let val_end = val_start + val_len;
+            return Ok(Some(
+                BlockHandle::decode_from(&self.data[val_start..val_end])?.0,
+            ));
+        }
         let left = self.binary_search_restart_parts(user_key, packed, None)?;
 
         let mut offset = self.restart_offset(left)?;
@@ -314,6 +353,9 @@ impl Block {
 
 #[inline(always)]
 fn decode_entry_header(slice: &[u8]) -> Result<(usize, usize, usize, usize)> {
+    if slice.len() >= 3 && slice[0] < 0x80 && slice[1] < 0x80 && slice[2] < 0x80 {
+        return Ok((slice[0] as usize, slice[1] as usize, slice[2] as usize, 3));
+    }
     let (shared, n1) = decode_varint32(slice)?;
     let (non_shared, n2) = decode_varint32(&slice[n1..])?;
     let (val_len, n3) = decode_varint32(&slice[n1 + n2..])?;
@@ -353,69 +395,6 @@ fn compare_raw_internal_to_parts(
     match raw.cmp(target_user) {
         Ordering::Equal => 0u64.cmp(&target_packed),
         other => other,
-    }
-}
-
-enum KeyScratch {
-    Stack([u8; 64], usize),
-    Heap(Vec<u8>),
-}
-
-impl KeyScratch {
-    #[inline]
-    fn new() -> Self {
-        Self::Stack([0u8; 64], 0)
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        match self {
-            Self::Stack(_, n) => *n,
-            Self::Heap(v) => v.len(),
-        }
-    }
-
-    #[inline]
-    fn truncate(&mut self, len: usize) {
-        match self {
-            Self::Stack(_, n) => *n = (*n).min(len),
-            Self::Heap(v) => v.truncate(len),
-        }
-    }
-
-    #[inline]
-    fn extend_from_slice(&mut self, data: &[u8]) {
-        match self {
-            Self::Stack(buf, n) => {
-                let next = *n + data.len();
-                if next <= buf.len() {
-                    buf[*n..next].copy_from_slice(data);
-                    *n = next;
-                } else {
-                    let mut v = Vec::with_capacity(next);
-                    v.extend_from_slice(&buf[..*n]);
-                    v.extend_from_slice(data);
-                    *self = Self::Heap(v);
-                }
-            }
-            Self::Heap(v) => v.extend_from_slice(data),
-        }
-    }
-
-    #[inline]
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Stack(buf, n) => &buf[..*n],
-            Self::Heap(v) => v.as_slice(),
-        }
-    }
-
-    #[inline]
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        match self {
-            Self::Stack(buf, n) => &mut buf[..*n],
-            Self::Heap(v) => v.as_mut_slice(),
-        }
     }
 }
 

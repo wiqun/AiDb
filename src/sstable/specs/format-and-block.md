@@ -48,7 +48,7 @@ flowchart LR
 
 ## 4. IndexBlock, FilterPolicy 与元数据块
 
-- **IndexBlock**: 每条索引记录以当前 `DataBlock` 的 `last_key` 与下一 `DataBlock` 的 `first_key` 构造 `find_shortest_separator` 作为键, 值为 `BlockHandle` 编码. 最后一块使用 `find_short_successor`. 分隔键保留完整 `InternalKey` 结构 (`user_key` 缩短 + `MAX_SEQUENCE` (`(1 << 56) - 1`) 与 `ValueType::Put` 序列标签, 不丢失边界语义).
+- **IndexBlock**: 每条索引记录以当前 `DataBlock` 的 `last_key` 与下一 `DataBlock` 的 `first_key` 构造 `find_shortest_separator` 作为键, 值为 `BlockHandle` 编码. 最后一块使用 `find_short_successor`. 分隔键保留完整 `InternalKey` 结构 (`user_key` 缩短 + `MAX_SEQUENCE` (`(1 << 56) - 1`) 与 `ValueType::Put` 序列标签, 不丢失边界语义). IndexBlock 固定 `restart_interval = 1` 且由读取器显式标记, `find_index_handle_parts` 在单条目重启块上直接二分重启点并解码 `BlockHandle`, 不构造 `KeyScratch`/不重复比较; `decode_entry_header` 对三字段均 `< 0x80` 的单字节 varint 走内联快路径.
 - **FilterPolicy 与 BlockedBloomFilterPolicy / BlockedBloom2FilterPolicy**:
   - `FilterPolicy` trait 定义 `name(&self) -> &str`, `create_filter(&self, user_keys: &[&[u8]]) -> Vec<u8>`, `key_may_match(&self, user_key: &[u8], filter: &[u8]) -> bool`, 并支持通过 `start_filter()` 提供流式构建器.
   - `BlockedBloomFilterPolicy` 与 `BlockedBloom2FilterPolicy`: 按 64B (512-bit) cache-line 分块, 默认 `bits_per_key = 10` (`num_probes = 6`), 并支持 `from_false_positive_rate(fpr)` 按 `-ln(fpr) / (ln(2)^2)` 精确换算每键位数. 通过 double-hashing 选定单个 64B block, 全部探测位均落在同一 cache-line 内. 尾字节记录 `num_probes` (`1..=30`), 块数由 `(filter.len() - 1) / 64` 推导.

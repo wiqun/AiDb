@@ -28,8 +28,7 @@ struct CacheEntry {
 }
 
 #[repr(align(64))]
-struct AlignedShard {
-    inner: RwLock<ShardInner>,
+struct AlignedCounters {
     lookups: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -37,15 +36,29 @@ struct AlignedShard {
     evictions: AtomicU64,
 }
 
-impl AlignedShard {
-    fn new(shard_cap: usize, high_pri_ratio: f64, hot_data_ratio: f64) -> Self {
+impl AlignedCounters {
+    fn new() -> Self {
         Self {
-            inner: RwLock::new(ShardInner::new(shard_cap, high_pri_ratio, hot_data_ratio)),
             lookups: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             insertions: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct AlignedShard {
+    inner: RwLock<ShardInner>,
+    counters: AlignedCounters,
+}
+
+impl AlignedShard {
+    fn new(shard_cap: usize, high_pri_ratio: f64, hot_data_ratio: f64) -> Self {
+        Self {
+            inner: RwLock::new(ShardInner::new(shard_cap, high_pri_ratio, hot_data_ratio)),
+            counters: AlignedCounters::new(),
         }
     }
 }
@@ -446,7 +459,7 @@ impl BlockCache {
         priority: BlockPriority,
     ) -> std::result::Result<Arc<T>, Option<Bytes>> {
         let shard = &self.shards[self.shard_index(key)];
-        shard.lookups.fetch_add(1, Ordering::Relaxed);
+        shard.counters.lookups.fetch_add(1, Ordering::Relaxed);
         if self.capacity == 0 {
             self.record_outcome(shard, priority, false);
             return Err(None);
@@ -494,7 +507,7 @@ impl BlockCache {
         f: impl FnOnce(&T) -> R,
     ) -> std::result::Result<R, Option<Bytes>> {
         let shard = &self.shards[self.shard_index(key)];
-        shard.lookups.fetch_add(1, Ordering::Relaxed);
+        shard.counters.lookups.fetch_add(1, Ordering::Relaxed);
         if self.capacity == 0 {
             self.record_outcome(shard, priority, false);
             return Err(None);
@@ -581,7 +594,7 @@ impl BlockCache {
             }
             guard.insert(key, value, parsed, priority, false, max_allowed)
         };
-        shard.insertions.fetch_add(1, Ordering::Relaxed);
+        shard.counters.insertions.fetch_add(1, Ordering::Relaxed);
         self.record_evictions(shard, evicted);
     }
 
@@ -615,7 +628,7 @@ impl BlockCache {
             }
         };
         if in_cache {
-            shard.insertions.fetch_add(1, Ordering::Relaxed);
+            shard.counters.insertions.fetch_add(1, Ordering::Relaxed);
             self.record_evictions(shard, evicted);
         }
         PinGuard {
@@ -650,18 +663,18 @@ impl BlockCache {
     pub fn stats(&self) -> CacheStats {
         let mut out = CacheStats::default();
         for s in &self.shards {
-            out.lookups += s.lookups.load(Ordering::Relaxed);
-            out.hits += s.hits.load(Ordering::Relaxed);
-            out.misses += s.misses.load(Ordering::Relaxed);
-            out.insertions += s.insertions.load(Ordering::Relaxed);
-            out.evictions += s.evictions.load(Ordering::Relaxed);
+            out.lookups += s.counters.lookups.load(Ordering::Relaxed);
+            out.hits += s.counters.hits.load(Ordering::Relaxed);
+            out.misses += s.counters.misses.load(Ordering::Relaxed);
+            out.insertions += s.counters.insertions.load(Ordering::Relaxed);
+            out.evictions += s.counters.evictions.load(Ordering::Relaxed);
         }
         out
     }
 
     fn get_internal(&self, key: &CacheKey, priority: BlockPriority, pin: bool) -> Option<Bytes> {
         let shard = &self.shards[self.shard_index(key)];
-        shard.lookups.fetch_add(1, Ordering::Relaxed);
+        shard.counters.lookups.fetch_add(1, Ordering::Relaxed);
         if self.capacity == 0 {
             self.record_outcome(shard, priority, false);
             return None;
@@ -690,9 +703,9 @@ impl BlockCache {
 
     fn record_outcome(&self, shard: &AlignedShard, priority: BlockPriority, hit: bool) {
         if hit {
-            shard.hits.fetch_add(1, Ordering::Relaxed);
+            shard.counters.hits.fetch_add(1, Ordering::Relaxed);
         } else {
-            shard.misses.fetch_add(1, Ordering::Relaxed);
+            shard.counters.misses.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(ref s) = self.stats {
             let c = match (hit, priority) {
@@ -707,7 +720,10 @@ impl BlockCache {
 
     fn record_evictions(&self, shard: &AlignedShard, evicted: u64) {
         if evicted > 0 {
-            shard.evictions.fetch_add(evicted, Ordering::Relaxed);
+            shard
+                .counters
+                .evictions
+                .fetch_add(evicted, Ordering::Relaxed);
             if let Some(ref s) = self.stats {
                 s.block_cache_evictions
                     .fetch_add(evicted, Ordering::Relaxed);

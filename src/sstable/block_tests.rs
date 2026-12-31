@@ -122,7 +122,9 @@ fn find_index_handle_parts_and_seek_parts_match_legacy_across_boundaries() {
             idx_builder.add(&k, &hbuf);
             handles.push(h);
         }
-        let idx_block = Block::from_bytes(Bytes::from(idx_builder.finish())).expect("idx");
+        let idx_block =
+            Block::from_bytes_with_restart_interval(Bytes::from(idx_builder.finish()), interval)
+                .expect("idx");
         let probes = [
             b"idx_000".to_vec(),
             b"idx_005".to_vec(),

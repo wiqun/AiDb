@@ -111,7 +111,7 @@ impl SSTableReader {
             opts.block_cache_namespace,
             opts.file_number,
         )?;
-        let index_block = Block::from_bytes(index_bytes)?;
+        let index_block = Block::from_bytes_with_restart_interval(index_bytes, 1)?;
 
         let metaindex_bytes = read_block(
             file.as_ref(),

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 pub(crate) mod batch_read;
 pub mod block;
 mod block_builder;
+mod block_scratch;
 pub mod builder;
 pub mod filter;
 pub mod format;

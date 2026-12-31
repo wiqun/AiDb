@@ -17,7 +17,7 @@ flowchart LR
 ```
 
 - **实例级命名空间隔离**: `BlockCache::new_namespace_id(&self) -> u64` 基于实例内 `AtomicU64` 递增分配, 零全局静态变量; 多 `DB` 或多 `ColumnFamily` 通过不同的 `namespace_id` 在同一 `BlockCache` 内安全隔离共享配额.
-- **三段并发分片与读写分离**: 每个分片通过共享读/独占写隔离维护 `high_pri`, `cold_data`, `hot_data` 三条索引式双向链表与分片内统计计数; `hot_data` 与 `high_pri` 命中走只读共享快路径, 仅原子标记 `accessed` 位而无需链表变更; `cold_data` 命中升级独占写并晋升至 `hot_data` 表头.
+- **三段并发分片与读写分离**: 每个分片通过共享读/独占写隔离维护 `high_pri`, `cold_data`, `hot_data` 三条索引式双向链表与分片内统计计数; 分片读写状态结构与统计计数结构分别 64B 对齐, 避免读写状态所在缓存行被统计原子更新污染; `hot_data` 与 `high_pri` 命中走只读共享快路径, 仅原子标记 `accessed` 位而无需链表变更; `cold_data` 命中升级独占写并晋升至 `hot_data` 表头.
 - **防扫描污染策略**:
   - `BlockPriority::High` (Index / Filter / RangeTombstone 块) 准入 `high_pri` 链表, 命中通过 `accessed` 位保留热度;
   - `BlockPriority::Data` 新插入块落入 `cold_data` 表头; 仅当 `cold_data` 中的块被**再次命中**时晋升至 `hot_data` 表头 (`hot_data` 超出 `hot_budget` 时按 Second-Chance 时钟扫描表尾降级回 `cold_data` 表头); 一次性范围扫描或大块读取在冷段末尾被快速淘汰, 不污染热块与索引块.
