@@ -28,6 +28,6 @@ flowchart LR
 
 ## 3. Snapshot 与双向 DBIterator
 
-- 引擎维护活跃 `Snapshot` 序列号引用计数表, `Snapshot::drop` 自动释放引用, 并向 Compaction 提供严格升序的活跃快照序列号列表用于分段隔离.
+- 引擎维护活跃 `Snapshot` 序列号追踪结构 `SnapshotList`: 常规路径为 `256` 个 64B 缓存行对齐原子槽位, `acquire` 循环轮转 `CAS 0 -> seq + 1` 无锁占槽并返回释放令牌, `Snapshot::drop` 校验后 `CAS` 清零立即清理, `Clone` 分配独立槽位; 超出槽位容量时回退受互斥保护的溢出计数表并在释放归零时删除; `active_sequences()` 一次汇总槽位与溢出键后排序去重返回严格升序列表, `active_count()` 统计活跃引用总数; Flush 与 Compaction 启动时一次性采集该列表用于分段隔离 (并发新建/释放快照按其 0/1 生命周期保守保留或淘汰版本, 无 ABA 与泄漏).
 - `DBIterator` 聚合非空活跃 `MemTable`, 不可变 `MemTable` 链, `L0` `SSTableIterator` 与 `L1+` `LevelConcatIterator` 组成 `MergingIterator` (空活跃 `MemTable` 自动跳过, 构造阶段按 `iterate_lower_bound` 与 `iterate_upper_bound` 对 `L0` 与 `L1+` `SSTable` 执行键区间裁剪并按同前缀 `PrefixBloom` 跳过无关文件, 前向扫描热路径支持值切片零拷贝借用并零分配解析序列号与类型), 同时将活跃/不可变内存表与各含墓碑 SST 的 `RangeTombstone` 编译为统一 `FragmentedRangeTombstones`.
 - 迭代严格过滤 `seq > read_seq`, 被 `RangeTombstone` (`rseq > point_seq`) 或 `Delete` 掩盖的键, 对 `Merge` 键折叠后再呈现, 并强制遵守 `iterate_lower_bound` 与 `iterate_upper_bound`.

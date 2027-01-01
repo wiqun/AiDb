@@ -4,7 +4,7 @@
 
 ## 1. 测试代码位置与运行命令
 
-- **代码位置**: `src/db/tests.rs`, `src/db/regression_tests.rs`, `src/db/multicf_regression_tests.rs`, `src/db/super_version_tests.rs` 与 `src/db/batch_read_tests.rs`.
+- **代码位置**: `src/db/snapshot.rs`, `src/db/tests.rs`, `src/db/ops_tests.rs`, `src/db/regression_tests.rs`, `src/db/multicf_regression_tests.rs`, `src/db/super_version_tests.rs` 与 `src/db/batch_read_tests.rs`.
 - **按需执行命令**:
 
 ```sh
@@ -20,6 +20,9 @@ cargo test db::
 | `[W] `DeleteRange` 跨层掩盖与边界保留` | 分别在活跃 `MemTable` 与落盘 SST 内写入 `delete_range`, 并插入新序列号写入 | 点查与双向 `DBIterator` 均屏蔽被覆盖区间, 区间外与更新序列号的新值正常可见 |
 | `[W] `Snapshot` 隔离与双向迭代边界` | 创建 `Snapshot` 后继续写入/删除/覆盖范围, 结合 `iterate_lower_bound` / `iterate_upper_bound` 正反遍历 | 快照严格隔离后续变更; `seek_to_first`/`seek_to_last`/`seek`/`seek_for_prev`/`next`/`prev` 严格遵守上下界 |
 | `[W] 按 CF 启用 `MemTable` Bloom 的点查与账本` | 打开 `memtable_bloom_ratio = 0.05` 的 CF, 写入/删除/Flush 后再写并重开重放, 核对 `WriteBufferManager` 账本 | 全部键值与删除结果一致, 活跃表字节与可写账本包含 Bloom, Flush 后账本归零 |
+| `[W] `SnapshotList` 重复序列/溢出槽位与释放清理` | 同一与不同序列号各持有多份令牌 (含 `0` 序列), 超出 `256` 槽位触发溢出并重复释放 | `active_sequences` 严格升序去重, `active_count` 精确计数; 全部释放后槽位与溢出表归零无泄漏 |
+| `[W] 并发快照创建/释放/汇总线性一致` `[Regression]` | 多线程反复 `acquire`/`release` 同一与不同序列号, 并发线程持续 `active_sequences` 与 `active_count` 并持有锚点快照 | 已返回的持有令牌必出现在后续汇总中, 锚点持续可见, 列表有序无重复, 结束后活跃数为 `0` |
+| `[W] 并发快照/Flush/Compaction/扫描保活旧版本` `[Regression]` | 持有 `v0`/`v1` 快照期间多线程持续写入并 Flush/Compaction, 另外线程持续创建/释放快照点查 | 两个旧快照始终读到精确旧值, 无提前回收导致丢版本, 全部释放后 `num_snapshots == 0` |
 | `[W] 在途迭代器钉住旧 SST` `[Regression]` | 持有旧 `DBIterator` 期间触发 Compaction 与过时文件回收, 遍历后再 `Drop` 迭代器 | 迭代器释放前旧 SST 不被物理删除且可正常遍历; 释放后由 `Drop` 触发延迟补扫回收 |
 | `[W] 保护窗口与删列族延迟回收` `[Regression]` | 开启文件删除保护窗口与执行 `drop_column_family` 安装空视图 | 保护窗口与在途 `SuperVersion` 释放前物理 SST 均不被提前删除, 释放后完成回收 |
 | `[W] `PrefixBloom` 单前缀剪枝与范围墓碑保留` | 配置 `PrefixExtractor` 写入多个前缀 `L0` SST 与跨区间 `RangeTombstone` 后按前缀区间迭代及 `multi_get_pinned_cf` | 无关前缀文件被 `PrefixBloom` 跳过, 范围墓碑遮蔽生效, 零拷贝 `multi_get_pinned_cf` 返回精确结果 |

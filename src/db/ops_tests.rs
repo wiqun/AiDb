@@ -1,6 +1,7 @@
 //! `DB` 生命周期, 运维, 并发刷盘/压实与存储指标测试.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use tempfile::TempDir;
@@ -296,6 +297,101 @@ fn db_storage_metrics_reports_levels_memtables_snapshots_and_bg_counts() {
     assert!(snap_stats.op_counts[crate::common::DbOp::WriteBatch as usize] >= 1);
     assert_eq!(snap_stats.flush_count, m3.flush_count);
     assert_eq!(snap_stats.compaction_count, m3.compaction_count);
+}
+
+#[test]
+fn concurrent_snapshots_compaction_and_scans_preserve_versions_and_cleanup() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cf_opts = ColumnFamilyOptions::for_testing();
+    cf_opts.write_buffer_size = 64 * 1024;
+    let db = Arc::new(
+        DB::open_cf(
+            dir.path(),
+            DbOptions::for_testing(),
+            vec![ColumnFamilyDescriptor::new("default", cf_opts)],
+        )
+        .expect("open"),
+    );
+    let wo = WriteOptions::default();
+    let ro = ReadOptions::default();
+    for i in 0..64u32 {
+        db.put(&wo, format!("k{i:02}").as_bytes(), b"v0")
+            .expect("seed");
+    }
+    db.flush().expect("flush seed");
+    let snap_v0 = db.snapshot();
+    for i in 0..64u32 {
+        db.put(&wo, format!("k{i:02}").as_bytes(), b"v1")
+            .expect("v1");
+    }
+    db.flush().expect("flush v1");
+    let snap_v1 = db.snapshot();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let db = Arc::clone(&db);
+        let stop = Arc::clone(&stop);
+        readers.push(thread::spawn(move || {
+            let ro = ReadOptions::default();
+            let mut round = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                let snap = db.snapshot();
+                let key = format!("k{:02}", round % 64);
+                let _ = snap.get(&ro, key.as_bytes()).expect("reader snapshot get");
+                drop(snap);
+                round += 1;
+            }
+        }));
+    }
+    let writer_db = Arc::clone(&db);
+    let writer = thread::spawn(move || {
+        let wo = WriteOptions::default();
+        for round in 2..8u8 {
+            for i in 0..64u32 {
+                writer_db
+                    .put(
+                        &wo,
+                        format!("k{i:02}").as_bytes(),
+                        format!("v{round}").as_bytes(),
+                    )
+                    .expect("overwrite");
+            }
+            writer_db.flush().expect("flush round");
+            writer_db.compact_range(None, None).expect("compact round");
+        }
+    });
+
+    for _ in 0..16 {
+        for i in 0..64u32 {
+            let key = format!("k{i:02}");
+            assert_eq!(
+                snap_v0.get(&ro, key.as_bytes()).expect("v0"),
+                Some(b"v0".to_vec())
+            );
+            assert_eq!(
+                snap_v1.get(&ro, key.as_bytes()).expect("v1"),
+                Some(b"v1".to_vec())
+            );
+        }
+    }
+    writer.join().expect("writer join");
+    stop.store(true, Ordering::Relaxed);
+    for h in readers {
+        h.join().expect("reader join");
+    }
+    assert_eq!(
+        snap_v0.get(&ro, b"k00").expect("v0 final"),
+        Some(b"v0".to_vec())
+    );
+    assert_eq!(
+        snap_v1.get(&ro, b"k63").expect("v1 final"),
+        Some(b"v1".to_vec())
+    );
+    assert_eq!(db.storage_metrics().num_snapshots, 2);
+    drop(snap_v0);
+    drop(snap_v1);
+    assert_eq!(db.storage_metrics().num_snapshots, 0);
 }
 
 #[test]
