@@ -435,7 +435,12 @@ impl DbInner {
             st.imm_mems.insert(0, imm);
             let mem_id = st.next_mem_id;
             st.next_mem_id += 1;
-            st.active_mem = Arc::new(MemTable::new(mem_id, active_wal));
+            st.active_mem = Arc::new(MemTable::new_with_bloom(
+                mem_id,
+                active_wal,
+                cf.options.memtable_bloom_ratio,
+                cf.options.write_buffer_size,
+            ));
             cf.install_super_version_locked(&mut st);
             (frozen_id, imm_bytes)
         };

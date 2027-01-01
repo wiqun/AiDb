@@ -74,6 +74,95 @@ fn db_cross_cf_atomic_write_batch_and_isolation() {
 }
 
 #[test]
+fn db_memtable_bloom_opt_in_reads_freeze_ledger_and_wal_replay() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cf_opts = ColumnFamilyOptions::for_testing();
+    cf_opts.write_buffer_size = 64 * 1024;
+    cf_opts.memtable_bloom_ratio = 0.05;
+    let opts = DbOptions::for_testing();
+    let wbm = Arc::new(WriteBufferManager::new(8 * 1024 * 1024, false));
+    let resources = DBSharedResources {
+        write_buffer_manager: Some(Arc::clone(&wbm)),
+        ..DBSharedResources::default()
+    };
+    let expected_bloom = (((64 * 1024) as f64 * 0.05).ceil() as usize)
+        .max(8)
+        .div_ceil(8)
+        * 8;
+
+    {
+        let db = DB::open_cf_with_resources(
+            dir.path(),
+            opts.clone(),
+            vec![ColumnFamilyDescriptor::new("default", cf_opts.clone())],
+            resources.clone(),
+        )
+        .expect("open");
+        let wo = WriteOptions::default();
+        let ro = ReadOptions::default();
+        for i in 0..32u32 {
+            let key = format!("bloom:{i:03}");
+            db.put(&wo, key.as_bytes(), format!("value-{i}").as_bytes())
+                .expect("put");
+            assert_eq!(
+                db.get(&ro, key.as_bytes()).expect("get"),
+                Some(format!("value-{i}").into_bytes())
+            );
+        }
+        db.delete(&wo, b"bloom:007").expect("delete");
+        assert_eq!(db.get(&ro, b"bloom:007").expect("deleted"), None);
+        assert_eq!(
+            db.get(&ro, b"bloom:031").expect("latest"),
+            Some(b"value-31".to_vec())
+        );
+        let metrics = db.storage_metrics();
+        assert!(
+            metrics.column_families[0].active_memtable_bytes >= expected_bloom as u64,
+            "active memtable bytes must include bloom"
+        );
+        assert!(wbm.mutable_memtable_usage() >= expected_bloom);
+        assert!(wbm.memory_usage() >= expected_bloom);
+
+        db.flush().expect("flush");
+        assert_eq!(wbm.memory_usage(), 0);
+
+        db.put(&wo, b"bloom:new", b"after-freeze").expect("put new");
+        assert_eq!(
+            db.get(&ro, b"bloom:new").expect("new"),
+            Some(b"after-freeze".to_vec())
+        );
+        assert_eq!(
+            db.get(&ro, b"bloom:001").expect("old"),
+            Some(b"value-1".to_vec())
+        );
+    }
+
+    let db = DB::open_cf_with_resources(
+        dir.path(),
+        opts,
+        vec![ColumnFamilyDescriptor::new("default", cf_opts)],
+        resources,
+    )
+    .expect("reopen replay");
+    let ro = ReadOptions::default();
+    for i in 0..32u32 {
+        let key = format!("bloom:{i:03}");
+        let expected = if i == 7 {
+            None
+        } else if i == 31 {
+            Some(b"value-31".to_vec())
+        } else {
+            Some(format!("value-{i}").into_bytes())
+        };
+        assert_eq!(db.get(&ro, key.as_bytes()).expect("replay get"), expected);
+    }
+    assert_eq!(
+        db.get(&ro, b"bloom:new").expect("replay new"),
+        Some(b"after-freeze".to_vec())
+    );
+}
+
+#[test]
 fn db_snapshot_isolation_and_bidirectional_iterator_bounds() {
     let dir = TempDir::new().expect("tempdir");
     let db = DB::open(dir.path(), DbOptions::for_testing()).expect("open");

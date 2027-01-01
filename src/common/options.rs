@@ -190,6 +190,8 @@ pub struct ColumnFamilyOptions {
     pub compression: CompressionType,
     pub compression_per_level: Vec<CompressionType>,
     pub bloom_false_positive_rate: f64,
+    /// `MemTable` Whole-Key Bloom 位图占 `write_buffer_size` 的字节比例 (`0.0` 禁用, 合法 `(0.0, 0.25]`).
+    pub memtable_bloom_ratio: f64,
     pub max_levels: usize,
     pub level0_compaction_trigger: usize,
     pub level0_slowdown_writes_trigger: usize,
@@ -222,6 +224,7 @@ impl fmt::Debug for ColumnFamilyOptions {
             .field("max_write_buffer_number", &self.max_write_buffer_number)
             .field("block_size", &self.block_size)
             .field("compression", &self.compression)
+            .field("memtable_bloom_ratio", &self.memtable_bloom_ratio)
             .field("max_levels", &self.max_levels)
             .field("level0_compaction_trigger", &self.level0_compaction_trigger)
             .finish()
@@ -240,6 +243,7 @@ impl Default for ColumnFamilyOptions {
             compression: CompressionType::Lz4,
             compression_per_level: Vec::new(),
             bloom_false_positive_rate: 0.01,
+            memtable_bloom_ratio: 0.0,
             max_levels: 7,
             level0_compaction_trigger: 4,
             level0_slowdown_writes_trigger: 8,
@@ -335,6 +339,12 @@ impl ColumnFamilyOptions {
         if fp.is_nan() || (fp != 0.0 && !(0.0..1.0).contains(&fp)) {
             return Err(Error::InvalidArgument(
                 "bloom_false_positive_rate must be 0.0 or in (0.0, 1.0)".into(),
+            ));
+        }
+        let mem_ratio = self.memtable_bloom_ratio;
+        if mem_ratio.is_nan() || !(0.0..=0.25).contains(&mem_ratio) {
+            return Err(Error::InvalidArgument(
+                "memtable_bloom_ratio must be 0.0 or in (0.0, 0.25]".into(),
             ));
         }
         Ok(())
@@ -489,6 +499,20 @@ mod tests {
         assert!(matches!(cf.validate(), Err(Error::InvalidArgument(_))));
         cf.tombstone_compaction_ratio = 1.1;
         assert!(matches!(cf.validate(), Err(Error::InvalidArgument(_))));
+
+        let mut cf = ColumnFamilyOptions::for_testing();
+        assert_eq!(cf.memtable_bloom_ratio, 0.0);
+        cf.memtable_bloom_ratio = 0.02;
+        assert!(cf.validate().is_ok());
+        cf.memtable_bloom_ratio = 0.25;
+        assert!(cf.validate().is_ok());
+        for bad in [-0.01, f64::NAN, 0.26, f64::INFINITY] {
+            cf.memtable_bloom_ratio = bad;
+            assert!(
+                matches!(cf.validate(), Err(Error::InvalidArgument(_))),
+                "ratio {bad} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -513,6 +537,7 @@ mod tests {
         assert_eq!(cf.compression, CompressionType::Snappy);
         assert_eq!(cf.block_size, 8192);
         assert_eq!(cf.max_levels, ColumnFamilyOptions::default().max_levels);
+        assert_eq!(cf.memtable_bloom_ratio, 0.0);
         assert!(cf.merge_operator.is_none());
     }
 }

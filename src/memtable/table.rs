@@ -1,8 +1,8 @@
 //! 并发无锁跳表 `MemTable`, 零拷贝冻结视图 `ImmutableMemTable` 与多版本点查 `MemLookup`.
 
 use std::ops::Bound;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use crossbeam_skiplist::SkipMap;
@@ -12,6 +12,7 @@ use crate::common::{
     Error, FragmentedRangeTombstones, RangeTombstone, Result, SequenceNumber, ValueType,
     check_sequence, range_covers,
 };
+use crate::memtable::bloom::MemTableBloom;
 use crate::memtable::iterator::MemTableIterator;
 use crate::memtable::mem_key::{MemKey, MemKeyLike, MemKeyLookupParts};
 
@@ -31,10 +32,21 @@ pub struct MemTableStats {
     pub max_seq: SequenceNumber,
 }
 
+fn bloom_word_count(ratio: f64, write_buffer_size: usize) -> Option<usize> {
+    if !ratio.is_finite() || ratio <= 0.0 || write_buffer_size == 0 {
+        return None;
+    }
+    let bytes = ((write_buffer_size as f64) * ratio).ceil() as usize;
+    Some(bytes.max(8).div_ceil(8))
+}
+
 struct MemTableCore {
     id: u64,
     log_number: u64,
     map: Arc<SkipMap<MemKey, Bytes>>,
+    bloom_words: Option<usize>,
+    bloom: OnceLock<MemTableBloom>,
+    bloom_accounted: AtomicBool,
     range_tombstones: RwLock<Vec<RangeTombstone>>,
     has_range_tombstones: AtomicBool,
     entry_count: AtomicU64,
@@ -45,11 +57,14 @@ struct MemTableCore {
 }
 
 impl MemTableCore {
-    fn new(id: u64, log_number: u64) -> Self {
+    fn new(id: u64, log_number: u64, bloom_ratio: f64, write_buffer_size: usize) -> Self {
         Self {
             id,
             log_number,
             map: Arc::new(SkipMap::new()),
+            bloom_words: bloom_word_count(bloom_ratio, write_buffer_size),
+            bloom: OnceLock::new(),
+            bloom_accounted: AtomicBool::new(false),
             range_tombstones: RwLock::new(Vec::new()),
             has_range_tombstones: AtomicBool::new(false),
             entry_count: AtomicU64::new(0),
@@ -58,6 +73,14 @@ impl MemTableCore {
             min_seq: AtomicU64::new(0),
             max_seq: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn bloom_for_write(&self) -> Option<(&MemTableBloom, bool)> {
+        let words = self.bloom_words?;
+        let bloom = self.bloom.get_or_init(|| MemTableBloom::new(words));
+        let first = !self.bloom_accounted.swap(true, Ordering::AcqRel);
+        Some((bloom, first))
     }
 
     fn note_sequence_range(&self, min_s: SequenceNumber, max_s: SequenceNumber) {
@@ -98,6 +121,16 @@ impl MemTableCore {
         max_seq: SequenceNumber,
         rt_max_seq: Option<u64>,
     ) -> MemLookup {
+        if self.bloom_words.is_some()
+            && let Some(bloom) = self.bloom.get()
+            && !bloom.may_contain(user_key)
+        {
+            return if rt_max_seq.is_some() {
+                MemLookup::Deleted
+            } else {
+                MemLookup::NotFound
+            };
+        }
         let seek = MemKeyLookupParts::new(user_key, max_seq, ValueType::Put);
         let bound: &dyn MemKeyLike = &seek;
         let mut cur = self
@@ -186,8 +219,23 @@ pub struct MemTable {
 
 impl MemTable {
     pub fn new(id: u64, log_number: u64) -> Self {
+        Self::new_with_bloom(id, log_number, 0.0, 0)
+    }
+
+    /// 按 CF 配置创建内存表; `bloom_ratio` 为 0 时不分配 Bloom, 否则按 `write_buffer_size * ratio` 惰性分配.
+    pub fn new_with_bloom(
+        id: u64,
+        log_number: u64,
+        bloom_ratio: f64,
+        write_buffer_size: usize,
+    ) -> Self {
         Self {
-            core: Arc::new(MemTableCore::new(id, log_number)),
+            core: Arc::new(MemTableCore::new(
+                id,
+                log_number,
+                bloom_ratio,
+                write_buffer_size,
+            )),
             frozen: AtomicBool::new(false),
         }
     }
@@ -406,6 +454,14 @@ impl MemTable {
         self.core.approx_bytes.load(Ordering::Relaxed)
     }
 
+    /// 返回当前已分配 `MemTable` Bloom 的堆内存字节数 (未启用或未写入时为 0).
+    pub fn bloom_memory_bytes(&self) -> usize {
+        self.core
+            .bloom
+            .get()
+            .map_or(0, |bloom| bloom.memory_bytes())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.core.entry_count.load(Ordering::Relaxed) == 0
             && !self.core.has_range_tombstones.load(Ordering::Acquire)
@@ -418,7 +474,13 @@ impl MemTable {
         seq: SequenceNumber,
         vtype: ValueType,
     ) -> usize {
-        let delta = key.len() + 8 + value.len() + SKIPLIST_NODE_OVERHEAD;
+        let mut delta = key.len() + 8 + value.len() + SKIPLIST_NODE_OVERHEAD;
+        if let Some((bloom, first)) = self.core.bloom_for_write() {
+            if first {
+                delta = delta.saturating_add(bloom.memory_bytes());
+            }
+            bloom.insert(key);
+        }
         self.core
             .map
             .insert(MemKey::encode_internal(key, seq, vtype), value);
@@ -508,6 +570,14 @@ impl ImmutableMemTable {
 
     pub fn approximate_memory_usage(&self) -> usize {
         self.core.approx_bytes.load(Ordering::Relaxed)
+    }
+
+    /// 返回冻结视图共享的 `MemTable` Bloom 堆内存字节数.
+    pub fn bloom_memory_bytes(&self) -> usize {
+        self.core
+            .bloom
+            .get()
+            .map_or(0, |bloom| bloom.memory_bytes())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -600,6 +670,91 @@ mod tests {
         );
         assert!(!imm.fragmented_range_tombstones().is_empty());
         assert_eq!(imm.raw_range_tombstones().len(), 1);
+    }
+
+    #[test]
+    fn memtable_bloom_read_path_delete_freeze_and_accounting() {
+        let mem = MemTable::new_with_bloom(10, 1, 0.02, 256 * 1024);
+        assert_eq!(mem.bloom_memory_bytes(), 0);
+        assert_eq!(mem.get(b"alpha", 1), MemLookup::NotFound);
+
+        let delta = mem.put(b"alpha", b"v1", 1).unwrap();
+        let bloom_bytes = mem.bloom_memory_bytes();
+        assert!(bloom_bytes > 0);
+        assert!(delta >= bloom_bytes + b"alpha".len() + 8 + 2 + SKIPLIST_NODE_OVERHEAD);
+        assert!(mem.stats().approximate_memory_bytes >= bloom_bytes);
+        assert_eq!(
+            mem.get(b"alpha", 1),
+            MemLookup::Found(Bytes::from_static(b"v1"))
+        );
+        assert_eq!(mem.get(b"missing", 1), MemLookup::NotFound);
+
+        mem.delete(b"only_del", 2).unwrap();
+        assert_eq!(mem.get(b"only_del", 2), MemLookup::Deleted);
+        assert_eq!(mem.get(b"only_del", 1), MemLookup::NotFound);
+
+        mem.merge(b"m_only", b"op", 3).unwrap();
+        assert_eq!(
+            mem.get(b"m_only", 3),
+            MemLookup::MergePartial {
+                operands: vec![Bytes::from_static(b"op")]
+            }
+        );
+
+        mem.delete_range(b"r_a", b"r_z", 4).unwrap();
+        assert_eq!(mem.get(b"r_m", 4), MemLookup::Deleted);
+        assert_eq!(mem.get(b"r_m", 3), MemLookup::NotFound);
+
+        let imm = mem.freeze();
+        assert_eq!(imm.bloom_memory_bytes(), bloom_bytes);
+        assert_eq!(
+            imm.get(b"alpha", 1),
+            MemLookup::Found(Bytes::from_static(b"v1"))
+        );
+        assert_eq!(imm.get(b"r_m", 4), MemLookup::Deleted);
+        assert_eq!(imm.get(b"absent", 4), MemLookup::NotFound);
+        assert_eq!(
+            imm.approximate_memory_usage(),
+            mem.approximate_memory_usage()
+        );
+    }
+
+    #[test]
+    fn memtable_bloom_disabled_and_concurrent_writers_no_false_negative() {
+        let plain = MemTable::new(11, 1);
+        plain.put(b"k", b"v", 1).unwrap();
+        assert_eq!(plain.bloom_memory_bytes(), 0);
+        assert_eq!(
+            plain.stats().approximate_memory_bytes,
+            1 + 8 + 1 + SKIPLIST_NODE_OVERHEAD
+        );
+
+        let mem = Arc::new(MemTable::new_with_bloom(12, 1, 0.05, 1024 * 1024));
+        let handles: Vec<_> = (0..8u64)
+            .map(|t| {
+                let m = Arc::clone(&mem);
+                thread::spawn(move || {
+                    for i in 0..100u64 {
+                        let seq = t * 100 + i + 1;
+                        let key = format!("bloom_k_{t}_{i}");
+                        m.put(key.as_bytes(), b"val", seq).unwrap();
+                        assert!(matches!(m.get(key.as_bytes(), seq), MemLookup::Found(_)));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let bloom_bytes = mem.bloom_memory_bytes();
+        assert!(bloom_bytes >= 50 * 1024);
+        assert!(mem.stats().approximate_memory_bytes >= bloom_bytes);
+        for t in 0..8u64 {
+            for i in 0..100u64 {
+                let key = format!("bloom_k_{t}_{i}");
+                assert!(matches!(mem.get(key.as_bytes(), 800), MemLookup::Found(_)));
+            }
+        }
     }
 
     #[test]

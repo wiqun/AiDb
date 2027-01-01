@@ -20,7 +20,7 @@ flowchart LR
 
 ## 2. 多层点查与 MergeOperator 折叠
 
-- 查表顺序严格按从新到旧: 活跃 `MemTable` -> 不可变 `MemTable` 链 (从新到旧) -> `L0` (通过 `LevelReaderTable` 直索引按 `file_number` 降序访问并跳过键范围/单前缀 `PrefixBloom` 不相交文件) -> `L1..Lmax` (每层按 `largest_user_key >= user_key` 二分定位首个候选文件并经 `LevelReaderTable` O(1) 读取, 当相邻文件因半开 `RangeTombstone` 上界哨兵重合导致 `smallest_user_key <= user_key` 仍成立时向后步进扫描).
+- 查表顺序严格按从新到旧: 活跃 `MemTable` -> 不可变 `MemTable` 链 (从新到旧) -> `L0` (通过 `LevelReaderTable` 直索引按 `file_number` 降序访问并跳过键范围/单前缀 `PrefixBloom` 不相交文件) -> `L1..Lmax` (每层按 `largest_user_key >= user_key` 二分定位首个候选文件并经 `LevelReaderTable` O(1) 读取, 当相邻文件因半开 `RangeTombstone` 上界哨兵重合导致 `smallest_user_key <= user_key` 仍成立时向后步进扫描); 各层 `MemTable` 启用 Whole-Key Bloom 时在进入跳表前单缓存行短路, 未命中处被范围墓碑覆盖时仍返回 `Deleted`.
 - **全层操作数顺序保证**: 每层内部或跨层收集 `ValueType::Merge` 操作数时, 必须确保最终传给 `MergeOperator::full_merge(user_key, base, &operands)` 的 `operands` 严格按写入时间**从旧到新**排列.
 - **同一 SST 内连续 Merge 处理**: `SSTableReader::get` 遇到 `Merge` 时在单表内部连续收集可见 `MergeOperand` 并直接返回与 `MemLookup` 同构的六态 `SstLookup` (`MergeWithBase` / `MergeWithDeletion` / `MergePartial`), 上层读路径无需二次查 `SstReaderCache` 重扫.
 - **`get_pinned` 与 `multi_get`**: `get_pinned` 返回 `PinnableSlice` 避免额外堆拷贝; `multi_get` 复用同一 `SuperVersion` 守卫与已提交序列号快照批处理多个键, 保证整批读处于同一一致性时间点.

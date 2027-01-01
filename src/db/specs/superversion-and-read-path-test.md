@@ -19,6 +19,7 @@ cargo test db::
 | `[W] 跨全层 `MergeOperator` 折叠` | 同 `user_key` 构造跨越活跃 `MemTable`, 不可变 `MemTable`, `L0` 与 `L1` 的 `Merge` 与基底 `Put` | Flush 前, Flush 后与 Compaction 后点查和扫描均按从旧到新精确折叠 |
 | `[W] `DeleteRange` 跨层掩盖与边界保留` | 分别在活跃 `MemTable` 与落盘 SST 内写入 `delete_range`, 并插入新序列号写入 | 点查与双向 `DBIterator` 均屏蔽被覆盖区间, 区间外与更新序列号的新值正常可见 |
 | `[W] `Snapshot` 隔离与双向迭代边界` | 创建 `Snapshot` 后继续写入/删除/覆盖范围, 结合 `iterate_lower_bound` / `iterate_upper_bound` 正反遍历 | 快照严格隔离后续变更; `seek_to_first`/`seek_to_last`/`seek`/`seek_for_prev`/`next`/`prev` 严格遵守上下界 |
+| `[W] 按 CF 启用 `MemTable` Bloom 的点查与账本` | 打开 `memtable_bloom_ratio = 0.05` 的 CF, 写入/删除/Flush 后再写并重开重放, 核对 `WriteBufferManager` 账本 | 全部键值与删除结果一致, 活跃表字节与可写账本包含 Bloom, Flush 后账本归零 |
 | `[W] 在途迭代器钉住旧 SST` `[Regression]` | 持有旧 `DBIterator` 期间触发 Compaction 与过时文件回收, 遍历后再 `Drop` 迭代器 | 迭代器释放前旧 SST 不被物理删除且可正常遍历; 释放后由 `Drop` 触发延迟补扫回收 |
 | `[W] 保护窗口与删列族延迟回收` `[Regression]` | 开启文件删除保护窗口与执行 `drop_column_family` 安装空视图 | 保护窗口与在途 `SuperVersion` 释放前物理 SST 均不被提前删除, 释放后完成回收 |
 | `[W] `PrefixBloom` 单前缀剪枝与范围墓碑保留` | 配置 `PrefixExtractor` 写入多个前缀 `L0` SST 与跨区间 `RangeTombstone` 后按前缀区间迭代及 `multi_get_pinned_cf` | 无关前缀文件被 `PrefixBloom` 跳过, 范围墓碑遮蔽生效, 零拷贝 `multi_get_pinned_cf` 返回精确结果 |

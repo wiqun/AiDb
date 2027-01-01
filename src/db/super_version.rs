@@ -137,7 +137,12 @@ impl ColumnFamilyData {
         initial_log_number: u64,
         dropped: bool,
     ) -> Self {
-        let active_mem = Arc::new(MemTable::new(1, initial_log_number));
+        let active_mem = Arc::new(MemTable::new_with_bloom(
+            1,
+            initial_log_number,
+            options.memtable_bloom_ratio,
+            options.write_buffer_size,
+        ));
         let level_readers = build_level_readers(&version, None, None);
         let pending_compaction_bytes =
             CompactionPicker::estimate_pending_compaction_bytes(&version, &options);

@@ -87,6 +87,7 @@ pub enum CompressionType {
 | `compression` | `CompressionType` | `Lz4` | 默认块压缩算法; 未开启 `zstd` feature 时指定 `Zstd` 报错 |
 | `compression_per_level` | `Vec<CompressionType>` | `[]` | 按层覆盖压缩算法; 长度超过 `max_levels` 报错 |
 | `bloom_false_positive_rate` | `f64` | `0.01` | Bloom Filter 假阳性率 (`0.0` 禁用, 启用时须在 `(0.0, 1.0)` 内) |
+| `memtable_bloom_ratio` | `f64` | `0.0` | `MemTable` Whole-Key Bloom 位图占 `write_buffer_size` 的字节比例 (`0.0` 禁用, 启用时须在 `(0.0, 0.25]` 内); 位图内存计入 `MemTable` 近似字节与 `WriteBufferManager` |
 | `max_levels` | `usize` | `7` | LSM 最大层级数, 必须 `>= 2` |
 | `level0_compaction_trigger` | `usize` | `4` | L0 触发 Compaction 文件数, 必须 `>= 1` |
 | `level0_slowdown_writes_trigger` | `usize` | `8` | L0 写减速阈值, 必须 `>= level0_compaction_trigger` |
